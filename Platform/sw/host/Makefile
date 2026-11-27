@@ -1,21 +1,30 @@
-# Host (x86) golden model. Builds the SAME TFLM sources + tflm_patches as the
-# board firmware, with the same source fix-ups, into build/host.
+# Host (x86) builds of the SAME TFLM sources + tflm_patches as the board.
 #
-#   make            build build/host/host_golden
-#   make run        public cases, per-node trace -> build/host/host_trace.log
-#   make random     public + 10 random cases, emits hidden-like headers
-#   make dump       public cases, dump every node output -> build/host/dump
+#   FLAVOR=golden (default)  reference kernels only (-DNPU_ENABLE=0)
+#   FLAVOR=cosim             NPU kernels + Verilated hw/srcs/NPU.v
+#
+#   make                 build build/host/host_golden
+#   make run             public cases, per-node trace -> host_trace.log
+#   make random          public + 10 random cases, emits hidden-like headers
+#   make dump            public cases, dump every node output -> build/host/dump
+#   make cosim           build build/host/host_cosim
+#   make cosim-selftest  20000 random dot products, RTL vs C (with AXI stalls)
+#   make cosim-quick     sample 0 up to node 35 (4 FC + 2 BMM), diff vs golden
+#   make cosim-full      all public cases through the RTL, diff vs golden
 #   make clean
 
 SHELL := /bin/bash
 SW_DIR    ?= $(abspath ..)
+HW_SRCS   ?= $(abspath ../../hw/srcs)
 TFLM_ROOT ?= $(abspath ../../../tflite-micro)
 BUILD_DIR ?= $(abspath ../../build/host)
+TOOLS_DIR ?= $(abspath ../../tools)
 MODEL     ?= $(SW_DIR)/models/bert_medium_int8.tflite
+FLAVOR    ?= golden
 
 SRC := $(BUILD_DIR)/src
-OBJ := $(BUILD_DIR)/obj
-BIN := $(BUILD_DIR)/host_golden
+OBJ := $(BUILD_DIR)/obj_$(FLAVOR)
+BIN := $(BUILD_DIR)/host_$(FLAVOR)
 PATCH_DIR := $(SW_DIR)/tflm_patches
 PATCH_FILES := $(shell find $(PATCH_DIR) -type f 2>/dev/null)
 SRC_STAMP := $(BUILD_DIR)/src.stamp
@@ -23,14 +32,32 @@ SRC_STAMP := $(BUILD_DIR)/src.stamp
 HOST_CXX ?= g++
 HOST_CC  ?= gcc
 # -ffp-contract=off: no FMA fusion, so float results match the soft-float board.
-COMMON := -O2 -g -ffp-contract=off -w -MMD -MP \
+# -fno-pie/-no-pie: static data below 4 GB, addressable by the simulated NPU.
+COMMON := -O2 -g -ffp-contract=off -w -MMD -MP -fno-pie \
           -ffunction-sections -fdata-sections \
           -DTFLM_MODEL_ENABLED=1 -DTENSOR_ARENA_SIZE=8000000
-CXXFLAGS := $(COMMON) -std=c++11 -fno-rtti -fno-exceptions -fpermissive
-CFLAGS   := $(COMMON) -std=c11
 INCLUDES := -I$(SW_DIR)/app -I$(SW_DIR)/project -I$(SW_DIR)/models -I$(SRC) \
             -I$(SRC)/third_party/flatbuffers/include \
             -I$(SRC)/third_party/gemmlowp -I$(SRC)/third_party/ruy
+APP_SRCS := $(SW_DIR)/host/host_main.cc $(SW_DIR)/project/tflm_ops.cc \
+            $(SW_DIR)/project/op_tracer.cc
+EXTRA_OBJS :=
+EXTRA_LIBS :=
+
+ifeq ($(FLAVOR),cosim)
+VERILATOR_ROOT ?= $(shell verilator --getenv VERILATOR_ROOT)
+VDIR   := $(BUILD_DIR)/vnpu
+VLIB   := $(VDIR)/libVNPU.a
+RTL    := $(wildcard $(HW_SRCS)/*.v) $(wildcard $(HW_SRCS)/*.sv)
+COMMON += -DNPU_ENABLE=1 -DHOST_COSIM=1
+EXTRA_OBJS := $(OBJ)/npu_cosim.o
+EXTRA_LIBS := $(VLIB) $(VDIR)/libverilated.a -lpthread
+else
+COMMON += -DNPU_ENABLE=0
+endif
+
+CXXFLAGS := $(COMMON) -std=c++11 -fno-rtti -fno-exceptions -fpermissive
+CFLAGS   := $(COMMON) -std=c11
 
 # Same file selection as sw/Makefile.
 TFLM_SRCS := $(shell find $(SRC) -name "*.cc" -o -name "*.c" 2>/dev/null | \
@@ -38,13 +65,10 @@ TFLM_SRCS := $(shell find $(SRC) -name "*.cc" -o -name "*.c" 2>/dev/null | \
 TFLM_SRCS += $(SRC)/third_party/fft2d/fft4g.c
 TFLM_OBJS := $(patsubst $(SRC)/%.cc,$(OBJ)/tflm/%.o,$(filter %.cc,$(TFLM_SRCS)))
 TFLM_OBJS += $(patsubst $(SRC)/%.c,$(OBJ)/tflm/%.o,$(filter %.c,$(TFLM_SRCS)))
-
-APP_SRCS := $(SW_DIR)/host/host_main.cc $(SW_DIR)/project/tflm_ops.cc \
-            $(SW_DIR)/project/op_tracer.cc
 APP_OBJS := $(patsubst $(SW_DIR)/%.cc,$(OBJ)/app/%.o,$(APP_SRCS))
 
 .DEFAULT_GOAL := all
-.PHONY: all link run random dump clean
+.PHONY: all link run random dump clean cosim cosim-selftest cosim-quick cosim-full
 
 # Two passes: the source list only exists after the tree has been prepared.
 all: $(SRC_STAMP)
@@ -63,9 +87,9 @@ $(SRC_STAMP): $(PATCH_FILES)
 	@perl -pi -e 's/AddEthosU/ \/\/ AddEthosU/g; s/AddAudio_Spectrogram/ \/\/ AddAudio_Spectrogram/g; s/AddMFCC/ \/\/ AddMFCC/g' $(SRC)/tensorflow/lite/micro/all_ops_resolver.cc
 	@touch $@
 
-$(BIN): $(APP_OBJS) $(TFLM_OBJS)
+$(BIN): $(APP_OBJS) $(EXTRA_OBJS) $(TFLM_OBJS)
 	@echo ">> [HOST] Linking $@"
-	@$(HOST_CXX) -Wl,--gc-sections -o $@ $^ -lm
+	@$(HOST_CXX) -no-pie -Wl,--gc-sections -o $@ $^ $(EXTRA_LIBS) -lm
 
 $(OBJ)/tflm/%.o: $(SRC)/%.cc $(SRC_STAMP)
 	@mkdir -p $(dir $@)
@@ -77,7 +101,23 @@ $(OBJ)/tflm/%.o: $(SRC)/%.c $(SRC_STAMP)
 
 $(OBJ)/app/%.o: $(SW_DIR)/%.cc $(SRC_STAMP)
 	@mkdir -p $(dir $@)
-	@$(HOST_CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
+	@$(HOST_CXX) $(CXXFLAGS) $(INCLUDES) -I$(SW_DIR)/host -c $< -o $@
+
+ifeq ($(FLAVOR),cosim)
+# Verilate the NPU (every .v/.sv directly under hw/srcs) into a static library.
+$(VLIB): $(RTL)
+	@echo ">> [HOST] Verilating $(notdir $(RTL))"
+	@verilator --cc --build -j 0 -O3 --x-assign fast --x-initial fast \
+	    -Wno-fatal -Wno-lint -Wno-style -Wno-WIDTH -Wno-TIMESCALEMOD \
+	    -CFLAGS "-O2 -fno-pie" --top-module NPU --Mdir $(VDIR) $(RTL) \
+	    > $(BUILD_DIR)/verilator.log 2>&1 || { cat $(BUILD_DIR)/verilator.log; exit 1; }
+
+$(OBJ)/npu_cosim.o: $(SW_DIR)/host/npu_cosim.cc $(SW_DIR)/host/npu_cosim.h $(VLIB)
+	@mkdir -p $(dir $@)
+	@$(HOST_CXX) -O2 -g -std=c++17 -fno-pie -w -I$(VDIR) \
+	    -I$(VERILATOR_ROOT)/include -I$(VERILATOR_ROOT)/include/vltstd \
+	    -I$(SW_DIR)/app -I$(SW_DIR)/host -c $< -o $@
+endif
 
 run: all
 	$(BIN) $(MODEL) | tee $(BUILD_DIR)/host_trace.log
@@ -88,6 +128,29 @@ random: all
 
 dump: all
 	$(BIN) $(MODEL) --no-trace --dump $(BUILD_DIR)/dump
+
+# ---- co-simulation shortcuts (re-enter with FLAVOR=cosim) ----
+GOLDEN_TRACE := $(BUILD_DIR)/host_trace.log
+COSIM_BIN    := $(BUILD_DIR)/host_cosim
+
+cosim:
+	@$(MAKE) --no-print-directory FLAVOR=cosim all
+
+cosim-selftest: cosim
+	$(COSIM_BIN) $(MODEL) --selftest 20000
+	$(COSIM_BIN) $(MODEL) --selftest 20000 --seed 7 --axi-stall 30
+
+cosim-quick: cosim
+	@test -f $(GOLDEN_TRACE) || { echo "run 'make run' first (golden trace missing)"; exit 1; }
+	$(COSIM_BIN) $(MODEL) --until-node 35 > $(BUILD_DIR)/cosim_quick.log
+	@tail -3 $(BUILD_DIR)/cosim_quick.log
+	python3 $(TOOLS_DIR)/trace_diff.py $(GOLDEN_TRACE) $(BUILD_DIR)/cosim_quick.log
+
+cosim-full: cosim
+	@test -f $(GOLDEN_TRACE) || { echo "run 'make run' first (golden trace missing)"; exit 1; }
+	$(COSIM_BIN) $(MODEL) > $(BUILD_DIR)/cosim_full.log
+	@grep -E "Output\[|cosim\]|golden check" $(BUILD_DIR)/cosim_full.log
+	python3 $(TOOLS_DIR)/trace_diff.py $(GOLDEN_TRACE) $(BUILD_DIR)/cosim_full.log
 
 clean:
 	rm -rf $(BUILD_DIR)

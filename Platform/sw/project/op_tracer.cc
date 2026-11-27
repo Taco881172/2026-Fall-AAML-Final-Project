@@ -7,6 +7,14 @@
 
 #include "perf.h"
 
+#if defined(__riscv)
+static inline uint64_t TraceNow() { return perf_get_mcycle64(); }
+#else
+// Host builds: 0 for the golden model, simulated NPU cycles for the co-sim.
+uint64_t host_mcycle64(void);
+static inline uint64_t TraceNow() { return host_mcycle64(); }
+#endif
+
 namespace {
 
 // MicroInterpreter::context() is protected; reach it through a derived class
@@ -74,12 +82,12 @@ void OpTracer::BeginInvoke() {
 uint32_t OpTracer::BeginEvent(const char* tag) {
   int node = next_node_++;
   if (node < kMaxNodes) tag_[node] = tag;
-  start_ = perf_get_mcycle64();
+  start_ = TraceNow();
   return (uint32_t)node;
 }
 
 void OpTracer::EndEvent(uint32_t event_handle) {
-  const uint64_t end = perf_get_mcycle64();  // first: keep our own work out
+  const uint64_t end = TraceNow();  // first: keep our own work out
   const int node = (int)event_handle;
   if (node >= kMaxNodes) return;
   cycles_[node] = end - start_;

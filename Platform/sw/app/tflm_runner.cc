@@ -101,6 +101,9 @@ void tflm_run_inference(void) {
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
+    #if OP_TRACE
+      tracer.BeginInvoke();
+    #endif
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;

@@ -7,7 +7,12 @@
 //
 // Usage:
 //   host_golden <model.tflite> [--random N] [--seed S] [--dump DIR]
-//               [--emit-header PREFIX] [--no-trace]
+//               [--emit-header PREFIX] [--no-trace] [--until-node N]
+//
+// Built a second time as host_cosim (-DHOST_COSIM): the NPU kernels are
+// enabled and every custom instruction runs on the Verilated hw/srcs/NPU.v.
+//   host_cosim <model.tflite> [...] [--selftest N] [--axi-latency C]
+//              [--axi-stall PERCENT]
 
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +30,14 @@
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
 
+#ifdef HOST_COSIM
+#include "npu_api.h"
+#include "npu_cosim.h"
+uint64_t host_mcycle64(void) { return npu_cosim_cycles(); }
+#else
+uint64_t host_mcycle64(void) { return 0; }
+#endif
+
 #ifndef TENSOR_ARENA_SIZE
 #define TENSOR_ARENA_SIZE 8000000
 #endif
@@ -38,6 +51,9 @@ const int kVocab = 30522;
 const float kTolerance = 1e-4f;
 
 alignas(16) uint8_t tensor_arena[TENSOR_ARENA_SIZE];
+// Static (not malloc'ed) so that, in the non-PIE host binary, the weights sit
+// below 4 GB and the simulated NPU can address them with 32 bits.
+alignas(16) uint8_t model_buf[48 * 1024 * 1024];
 
 struct Sample {
   std::string name;
@@ -91,7 +107,21 @@ Sample MakeRandomSample(int index) {
 
 struct DumpCtx {
   std::string dir;  // empty = off
+  int until_node = -1;  // stop the run right after this node
+  OpTracer* tracer = nullptr;
+  const char* label = "";
 };
+
+void PrintCosimStats() {
+#ifdef HOST_COSIM
+  printf("\n[cosim] %llu custom instructions, %llu AXI read beats, "
+         "%llu NPU cycles\n",
+         (unsigned long long)npu_cosim_instructions(),
+         (unsigned long long)npu_cosim_beats(),
+         (unsigned long long)npu_cosim_cycles());
+  npu_cosim_finish();
+#endif
+}
 
 void WriteFile(const std::string& path, const void* data, size_t bytes) {
   FILE* f = fopen(path.c_str(), "wb");
@@ -106,10 +136,19 @@ void WriteFile(const std::string& path, const void* data, size_t bytes) {
 void DumpHook(void* user, int node, const char* op, const TfLiteEvalTensor* out,
               size_t bytes) {
   DumpCtx* ctx = static_cast<DumpCtx*>(user);
-  if (ctx->dir.empty()) return;
-  char name[96];
-  snprintf(name, sizeof(name), "/n%03d_%s.bin", node, op);
-  WriteFile(ctx->dir + name, out->data.data, bytes);
+  if (!ctx->dir.empty()) {
+    char name[96];
+    snprintf(name, sizeof(name), "/n%03d_%s.bin", node, op);
+    WriteFile(ctx->dir + name, out->data.data, bytes);
+  }
+  if (node == ctx->until_node) {
+    // Invoke() cannot be interrupted, so report what we have and leave.
+    ctx->tracer->Report(ctx->label, true);
+    PrintCosimStats();
+    printf("\nstopped after node %d (%s)\n", node, op);
+    fflush(stdout);
+    exit(0);
+  }
 }
 
 void EmitHeader(const std::string& path, const std::vector<Sample>& all,
@@ -147,18 +186,71 @@ void EmitHeader(const std::string& path, const std::vector<Sample>& all,
   printf("wrote %s\n", path.c_str());
 }
 
+#ifdef HOST_COSIM
+// Random dot products against a plain C loop: every length, alignment and
+// offset the kernels can produce, with and without reuse of a[].
+int NpuSelfTest(int count) {
+  static int8_t pool_a[3 * 4096 + 64];
+  static int8_t pool_b[3 * 4096 + 64];
+  for (size_t i = 0; i < sizeof(pool_a); ++i) {
+    pool_a[i] = (int8_t)Rng();
+    pool_b[i] = (int8_t)Rng();
+  }
+  int fail = 0;
+  for (int t = 0; t < count && fail < 10; ++t) {
+    // Bias towards the interesting lengths, otherwise uniform in 1..2048.
+    static const uint32_t kSpecial[] = {1, 2, 3, 4, 5, 63, 64, 65, 125,
+                                        511, 512, 513, 1023, 1024, 1025,
+                                        2045, 2046, 2047, 2048};
+    uint32_t n = (Rng() & 3u) == 0
+                     ? kSpecial[Rng() % (sizeof(kSpecial) / sizeof(kSpecial[0]))]
+                     : 1 + Rng() % NPU_MAX_N;
+    const int8_t* a = pool_a + Rng() % (sizeof(pool_a) - NPU_MAX_N);
+    const int32_t offset = (int32_t)(Rng() % 512u) - 256;
+    // One fresh call, then a few reusing a[] against different b[].
+    const int reuse_calls = (int)(Rng() % 4u);
+    for (int r = 0; r <= reuse_calls; ++r) {
+      const int8_t* b = pool_b + Rng() % (sizeof(pool_b) - NPU_MAX_N);
+      int32_t want = 0;
+      for (uint32_t k = 0; k < n; ++k) want += ((int32_t)a[k] + offset) * b[k];
+      const int32_t got = npu_dot(a, b, offset, n, r != 0);
+      if (got != want) {
+        ++fail;
+        printf("selftest FAIL: n=%u a%%4=%u b%%4=%u offset=%d reuse=%d "
+               "want=%d got=%d\n",
+               n, (unsigned)((uintptr_t)a & 3), (unsigned)((uintptr_t)b & 3),
+               (int)offset, r, (int)want, (int)got);
+      }
+    }
+  }
+  printf("[cosim] selftest: %d cases, %s (%llu instructions, %llu cycles)\n",
+         count, fail == 0 ? "ALL PASS" : "FAIL",
+         (unsigned long long)npu_cosim_instructions(),
+         (unsigned long long)npu_cosim_cycles());
+  npu_cosim_finish();
+  return fail == 0 ? 0 : 1;
+}
+#endif  // HOST_COSIM
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr,
             "usage: %s <model.tflite> [--random N] [--seed S] [--dump DIR] "
-            "[--emit-header PREFIX] [--no-trace]\n",
+            "[--emit-header PREFIX] [--no-trace] [--until-node N]\n"
+            "       co-sim only: [--selftest N] [--axi-latency C] "
+            "[--axi-stall PERCENT]\n",
             argv[0]);
     return 2;
   }
   int n_random = 0;
+  int until_node = -1;
+  int selftest = 0;
   bool trace = true;
+#ifdef HOST_COSIM
+  NpuCosimConfig cosim_cfg;
+#endif
   std::string dump_dir, header_prefix;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -173,11 +265,27 @@ int main(int argc, char** argv) {
       header_prefix = argv[++i];
     } else if (a == "--no-trace") {
       trace = false;
+    } else if (a == "--until-node" && i + 1 < argc) {
+      until_node = atoi(argv[++i]);
+#ifdef HOST_COSIM
+    } else if (a == "--selftest" && i + 1 < argc) {
+      selftest = atoi(argv[++i]);
+    } else if (a == "--axi-latency" && i + 1 < argc) {
+      cosim_cfg.ar_latency = atoi(argv[++i]);
+    } else if (a == "--axi-stall" && i + 1 < argc) {
+      cosim_cfg.stall_percent = atoi(argv[++i]);
+#endif
     } else {
       fprintf(stderr, "unknown argument: %s\n", a.c_str());
       return 2;
     }
   }
+
+#ifdef HOST_COSIM
+  cosim_cfg.seed = rng_state;
+  npu_cosim_configure(cosim_cfg);
+  if (selftest > 0) return NpuSelfTest(selftest);
+#endif
 
   // Load the flatbuffer (16-byte aligned, like g_model on the board).
   FILE* f = fopen(argv[1], "rb");
@@ -188,8 +296,10 @@ int main(int argc, char** argv) {
   fseek(f, 0, SEEK_END);
   const long model_len = ftell(f);
   fseek(f, 0, SEEK_SET);
-  uint8_t* model_buf =
-      static_cast<uint8_t*>(aligned_alloc(16, ((size_t)model_len + 15) & ~(size_t)15));
+  if ((size_t)model_len > sizeof(model_buf)) {
+    fprintf(stderr, "model is larger than model_buf\n");
+    return 1;
+  }
   if (fread(model_buf, 1, (size_t)model_len, f) != (size_t)model_len) {
     fprintf(stderr, "short read on %s\n", argv[1]);
     return 1;
@@ -214,6 +324,8 @@ int main(int argc, char** argv) {
   tracer.Attach(model, &interpreter);
   tracer.set_checksum(true);
   tracer.set_hook(DumpHook, &dump_ctx);
+  dump_ctx.until_node = until_node;
+  dump_ctx.tracer = &tracer;
 
   // Same binding as the board profile: input(0) = attention mask,
   // input(1) = input ids. Verified below by the public golden outputs.
@@ -258,6 +370,7 @@ int main(int argc, char** argv) {
       WriteFile(dump_ctx.dir + "/attention_mask.bin", s.mask, sizeof(s.mask));
     }
 
+    dump_ctx.label = label;
     tracer.BeginInvoke();
     if (interpreter.Invoke() != kTfLiteOk) {
       fprintf(stderr, "Invoke failed on %s\n", s.name.c_str());
@@ -281,6 +394,8 @@ int main(int argc, char** argv) {
     }
     if (trace) tracer.Report(label, true);
   }
+
+  PrintCosimStats();
 
   if (!header_prefix.empty()) {
     // Groups of 5 random samples, each a drop-in for public_testbench.h.
