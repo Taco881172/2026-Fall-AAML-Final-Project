@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <string.h>
 
+#include "attn_chain.h"
 #include "graph_plan.h"
 
 #include <algorithm>
@@ -540,6 +541,62 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
           tflite::micro::GetTensorData<float>(output));
       break;
     case kTfLiteInt8: {
+#if GRAPH_OPT_ENABLE && NPU_ENABLE
+      {
+        const int chain_out = node->outputs->data[kOutputTensor];
+        const int chain_in = node->inputs->data[kInputLhsTensor];
+        attn::MarkVirtual(chain_out, false);
+        // First BATCH_MATMUL of an attention block: hand the scores on.
+        if (!adj_x &&
+            gplan::RoleOf(context, chain_out) == gplan::kChainScores) {
+          attn::BeginCapture();
+          TF_LITE_ENSURE_OK(
+              context, EvalInt8(context, *op_data, lhs_shape, *lhs_tensor,
+                                rhs_shape, *rhs_tensor,
+                                tflite::micro::GetTensorShape(output), output));
+          // In the reference call the operands are swapped: see EvalInt8.
+          const int8_t* q = tflite::micro::GetTensorData<int8_t>(lhs_tensor);
+          const int8_t* k = tflite::micro::GetTensorData<int8_t>(rhs_tensor);
+          const size_t q_bytes = static_cast<size_t>(lhs_shape.FlatSize());
+          const size_t k_bytes = static_cast<size_t>(rhs_shape.FlatSize());
+          if (attn::EndCapture(chain_out, q, q_bytes, k, k_bytes)) {
+            // The scores are computed by the last BATCH_MATMUL: keep a copy
+            // of an operand that some node in between writes over.
+            if (gplan::ChainOverwrites(context, chain_out, q, q_bytes)) {
+              attn::Keep(0);
+            }
+            if (gplan::ChainOverwrites(context, chain_out, k, k_bytes)) {
+              attn::Keep(1);
+            }
+            attn::MarkVirtual(chain_out, true);
+            gplan::SetPeriod(chain_out, 0);
+            gplan::SetGroupRep(chain_out, 0, 0);
+            return kTfLiteOk;
+          }
+          // could not be captured: evaluated normally below
+        }
+        // Last BATCH_MATMUL: its lhs is the pending softmax output.
+        if (attn::PendingProbs(chain_in)) {
+          if (!adj_x) {
+            attn::BeginExec();
+            TF_LITE_ENSURE_OK(
+                context,
+                EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
+                         *rhs_tensor, tflite::micro::GetTensorShape(output),
+                         output));
+            if (attn::EndExec()) {
+              gplan::SetPeriod(chain_out, 0);
+              gplan::SetGroupRep(chain_out, 0, 0);
+              return kTfLiteOk;
+            }
+          }
+          // the NPU could not take it: compute the probabilities for real
+          attn::MaterializeProbs(
+              tflite::micro::GetTensorData<int8_t>(lhs_tensor),
+              static_cast<size_t>(lhs_shape.FlatSize()));
+        }
+      }
+#endif  // GRAPH_OPT_ENABLE && NPU_ENABLE
 #if GRAPH_OPT_ENABLE
       const int out_index = node->outputs->data[kOutputTensor];
       gplan::SetPeriod(out_index, 0);

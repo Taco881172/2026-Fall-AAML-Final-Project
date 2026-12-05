@@ -42,7 +42,8 @@ INCLUDES := -I$(SW_DIR)/app -I$(SW_DIR)/project -I$(SW_DIR)/models -I$(SRC) \
             -I$(SRC)/third_party/flatbuffers/include \
             -I$(SRC)/third_party/gemmlowp -I$(SRC)/third_party/ruy
 APP_SRCS := $(SW_DIR)/host/host_main.cc $(SW_DIR)/project/tflm_ops.cc \
-            $(SW_DIR)/project/op_tracer.cc $(SW_DIR)/project/graph_plan.cc
+            $(SW_DIR)/project/op_tracer.cc $(SW_DIR)/project/graph_plan.cc \
+            $(SW_DIR)/project/attn_chain.cc
 EXTRA_OBJS :=
 EXTRA_LIBS :=
 
@@ -161,6 +162,8 @@ cosim-selftest: cosim
 	$(COSIM_BIN) $(MODEL) --selftest-ew 150 --seed 13 --axi-stall 30
 	$(COSIM_BIN) $(MODEL) --selftest-mat 60
 	$(COSIM_BIN) $(MODEL) --selftest-mat 60 --seed 17 --axi-stall 30
+	$(COSIM_BIN) $(MODEL) --selftest-attn 40
+	$(COSIM_BIN) $(MODEL) --selftest-attn 40 --seed 19 --axi-stall 30
 
 cosim-quick: cosim
 	@test -f $(GOLDEN_TRACE) || { echo "run 'make run' first (golden trace missing)"; exit 1; }

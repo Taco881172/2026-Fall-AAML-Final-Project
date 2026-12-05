@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "attn_chain.h"
 #include "graph_plan.h"
 #include "perf.h"
 
@@ -110,6 +111,10 @@ void OpTracer::EndEvent(uint32_t event_handle) {
   dead_[node] = gplan::IsDeadTensor(out_tensor)
                     ? 1
                     : ((prefix != 0 && prefix < bytes) ? 2 : 0);
+#if NPU_ENABLE
+  // attention chain: this node passed its work on instead of computing
+  if (attn::IsVirtual(out_tensor)) dead_[node] = 1;
+#endif
   if (checksum_ && !dead_[node]) sum_[node] = Fnv1a(out->data.uint8, bytes);
   if (hook_ != nullptr) hook_(hook_user_, node, tag_[node], out, bytes);
 }

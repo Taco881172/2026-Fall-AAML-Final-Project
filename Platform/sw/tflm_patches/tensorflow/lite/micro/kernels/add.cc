@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/lite/kernels/internal/reference/add.h"
 
+#include "attn_chain.h"
 #include "fast_kernel.h"
 #include "graph_plan.h"
 
@@ -143,6 +144,45 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
   bool need_broadcast = reference_ops::ProcessBroadcastShapes(
       tflite::micro::GetTensorShape(input1),
       tflite::micro::GetTensorShape(input2), &op_params);
+
+#if GRAPH_OPT_ENABLE && NPU_ENABLE
+  {
+    // Attention chain: see the note in mul.cc. Here the other operand counts
+    // as a single value when it has one element or is known to be uniform.
+    const int out_index = node->outputs->data[kAddOutputTensor];
+    attn::MarkVirtual(out_index, false);
+    for (int x = 0; x < 2; ++x) {
+      if (!attn::Pending(node->inputs->data[x])) continue;
+      const TfLiteEvalTensor* pending = x == 0 ? input1 : input2;
+      const TfLiteEvalTensor* other = x == 0 ? input2 : input1;
+      const int other_index = node->inputs->data[1 - x];
+      if (output->type == kTfLiteInt8 && other->type == kTfLiteInt8 &&
+          (gplan::NumElements(other->dims) == 1 ||
+           gplan::Period(other_index) == 1)) {
+        const int32_t d256[1] = {256};
+        const int32_t d1[1] = {1};
+        const RuntimeShape s256(1, d256);
+        const RuntimeShape s1(1, d1);
+        const int8_t value = other->data.int8[0];
+        int8_t table_out[256];
+        if (x == 0) {
+          reference_integer_ops::BroadcastAdd4DSlow(
+              op_params, s256, attn::Table(), s1, &value, s256, table_out);
+        } else {
+          reference_integer_ops::BroadcastAdd4DSlow(
+              op_params, s1, &value, s256, attn::Table(), s256, table_out);
+        }
+        attn::SetTable(table_out, out_index);
+        attn::MarkVirtual(out_index, true);
+        gplan::SetPeriod(out_index, 0);
+        return kTfLiteOk;
+      }
+      // cannot continue the chain: compute this input for real
+      attn::MaterializeTable(pending->data.int8,
+                             gplan::NumElements(pending->dims));
+    }
+  }
+#endif  // GRAPH_OPT_ENABLE && NPU_ENABLE
 
 #if GRAPH_OPT_ENABLE
   {

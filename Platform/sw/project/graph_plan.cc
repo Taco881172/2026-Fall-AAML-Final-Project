@@ -9,7 +9,9 @@
 #endif
 
 #include "tensorflow/lite/micro/micro_context.h"
+#include "tensorflow/lite/micro/memory_helpers.h"
 #include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/schema/schema_utils.h"
 
 namespace {
 
@@ -34,6 +36,10 @@ uint8_t uniform_set[kMaxTensors];    // indexed by output tensor
 int8_t uniform_value[kMaxTensors];
 int16_t ignored_plus1[kMaxTensors];  // input the producer never reads, +1
 uint8_t dead[kMaxTensors];
+uint8_t chain_role[kMaxTensors];
+int16_t chain_first[kMaxTensors];  // by scores tensor: node of the first ...
+int16_t chain_last[kMaxTensors];   // ... and of the last BATCH_MATMUL
+const tflite::SubGraph* plan_graph = nullptr;
 // Needed bytes per tensor: 0 = none (dead), kAll = everything, else a prefix.
 const uint32_t kAll = 0xFFFFFFFFu;
 uint32_t needed[kMaxTensors];
@@ -55,6 +61,7 @@ void Reset() {
   memset(uniform_set, 0, sizeof(uniform_set));
   memset(ignored_plus1, 0, sizeof(ignored_plus1));
   memset(dead, 0, sizeof(dead));
+  memset(chain_role, 0, sizeof(chain_role));
   memset(needed, 0, sizeof(needed));
   memset(prefix_in_plus1, 0, sizeof(prefix_in_plus1));
   memset(prefix_bytes, 0, sizeof(prefix_bytes));
@@ -147,6 +154,73 @@ void Finalize(TfLiteContext* context) {
       if (InRange(t)) dead[t] = needed[t] != 0 ? 0 : 1;
     }
   }
+  // Attention chains. consumers[t] counts the nodes that read tensor t;
+  // only_consumer[t] is that node when there is exactly one.
+  static uint16_t consumers[kMaxTensors];
+  static int16_t only_consumer[kMaxTensors];
+  memset(consumers, 0, sizeof(consumers));
+  memset(chain_role, 0, sizeof(chain_role));
+  for (uint32_t n = 0; n < ops->size(); ++n) {
+    const tflite::Operator* op = ops->Get(n);
+    if (op->inputs() == nullptr) continue;
+    for (uint32_t i = 0; i < op->inputs()->size(); ++i) {
+      const int t = op->inputs()->Get(i);
+      if (!InRange(t)) continue;
+      ++consumers[t];
+      only_consumer[t] = static_cast<int16_t>(n);
+    }
+  }
+  if (graph->outputs() != nullptr) {
+    for (uint32_t i = 0; i < graph->outputs()->size(); ++i) {
+      const int t = graph->outputs()->Get(i);
+      if (InRange(t)) consumers[t] = 0xFFFF;  // graph outputs are never deferred
+    }
+  }
+  const auto* codes = model->operator_codes();
+  static const tflite::BuiltinOperator kLinks[] = {
+      tflite::BuiltinOperator_MUL, tflite::BuiltinOperator_ADD,
+      tflite::BuiltinOperator_ADD, tflite::BuiltinOperator_SOFTMAX,
+      tflite::BuiltinOperator_BATCH_MATMUL};
+  for (uint32_t n = 0; n < ops->size(); ++n) {
+    const tflite::Operator* first = ops->Get(n);
+    if (tflite::GetBuiltinCode(codes->Get(first->opcode_index())) !=
+            tflite::BuiltinOperator_BATCH_MATMUL ||
+        first->outputs() == nullptr || first->outputs()->size() != 1) {
+      continue;
+    }
+    int link[5];  // output tensor of each link, link[0] = the scores
+    int last_node = -1;
+    int t = first->outputs()->Get(0);
+    bool ok = InRange(t) && !dead[t];
+    for (int k = 0; ok && k < 5; ++k) {
+      if (consumers[t] != 1) { ok = false; break; }
+      const tflite::Operator* next = ops->Get(only_consumer[t]);
+      last_node = only_consumer[t];
+      if (tflite::GetBuiltinCode(codes->Get(next->opcode_index())) !=
+              kLinks[k] ||
+          next->outputs() == nullptr || next->outputs()->size() != 1) {
+        ok = false;
+        break;
+      }
+      // the last BATCH_MATMUL must take the probabilities as its first input
+      if (k == 4 && next->inputs()->Get(0) != t) { ok = false; break; }
+      link[k] = t;
+      t = next->outputs()->Get(0);
+      if (!InRange(t)) { ok = false; break; }
+      // a constant MUL means the scores are never needed: not a chain
+      if (k == 0 && uniform_set[t]) { ok = false; break; }
+    }
+    if (!ok) continue;
+    chain_role[link[0]] = gplan::kChainScores;
+    chain_first[link[0]] = static_cast<int16_t>(n);
+    chain_last[link[0]] = static_cast<int16_t>(last_node);
+    chain_role[link[1]] = gplan::kChainTable;   // MUL output
+    chain_role[link[2]] = gplan::kChainTable;   // ADD output
+    chain_role[link[3]] = gplan::kChainTable;   // ADD output
+    chain_role[link[4]] = gplan::kChainProbs;   // SOFTMAX output
+  }
+  plan_graph = graph;
+
   usable = true;
 }
 
@@ -219,6 +293,43 @@ bool IsDead(TfLiteContext* context, const TfLiteNode* node) {
 
 bool IsDeadTensor(int tensor) {
   return finalized && usable && InRange(tensor) && dead[tensor] != 0;
+}
+
+ChainRole RoleOf(TfLiteContext* context, int tensor) {
+  if (!finalized) Finalize(context);
+  if (!usable || !InRange(tensor)) return kChainNone;
+  return static_cast<ChainRole>(chain_role[tensor]);
+}
+
+bool ChainOverwrites(TfLiteContext* context, int scores_tensor,
+                     const void* data, size_t bytes) {
+  if (!finalized || !usable || plan_graph == nullptr ||
+      !InRange(scores_tensor) || chain_role[scores_tensor] != kChainScores) {
+    return true;
+  }
+  const auto* ops = plan_graph->operators();
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(data);
+  const uintptr_t hi = lo + bytes;
+  for (int n = chain_first[scores_tensor] + 1; n <= chain_last[scores_tensor];
+       ++n) {
+    const tflite::Operator* op = ops->Get(n);
+    if (op->outputs() == nullptr) continue;
+    for (uint32_t i = 0; i < op->outputs()->size(); ++i) {
+      const int t = op->outputs()->Get(i);
+      if (t < 0) continue;
+      if (!InRange(t)) return true;
+      if (chain_role[t] != kChainNone) continue;  // deferred, not written
+      const TfLiteEvalTensor* e = context->GetEvalTensor(context, t);
+      size_t len = 0;
+      if (e == nullptr || e->data.data == nullptr ||
+          tflite::TfLiteEvalTensorByteLength(e, &len) != kTfLiteOk) {
+        return true;
+      }
+      const uintptr_t a = reinterpret_cast<uintptr_t>(e->data.data);
+      if (a < hi && lo < a + len) return true;
+    }
+  }
+  return false;
 }
 
 uint32_t Period(int tensor) { return InRange(tensor) ? period[tensor] : 0; }

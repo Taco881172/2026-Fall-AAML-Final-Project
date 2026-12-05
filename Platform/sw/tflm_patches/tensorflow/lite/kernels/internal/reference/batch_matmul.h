@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 
+#include "attn_chain.h"
 #include "npu_api.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/compatibility.h"
@@ -242,7 +243,11 @@ inline void BatchMatMul(const FullyConnectedParams& params,
                        accum_depth <= NPU_MAX_N && npu_offset_ok(input_offset);
   if (use_npu) {
     npu_clean_range(lhs_data, static_cast<size_t>(lhs_shape.FlatSize()));
-    npu_clean_range(rhs_data, static_cast<size_t>(rhs_shape.FlatSize()));
+    // In the last BATCH_MATMUL of an attention chain rhs is the softmax
+    // output, which is still pending and is not read from memory.
+    if (!attn::Executing()) {
+      npu_clean_range(rhs_data, static_cast<size_t>(rhs_shape.FlatSize()));
+    }
   }
 #endif  // NPU_ENABLE
 
@@ -260,6 +265,34 @@ inline void BatchMatMul(const FullyConnectedParams& params,
                          lhs_rows * rhs_cols;
 
 #if NPU_ENABLE
+        // Attention chain (attn_chain.h): the first BATCH_MATMUL only records
+        // its matrices, the last one runs the whole block on the NPU.
+        if (use_npu && attn::Capturing()) {
+          NpuMatJob job;
+          job.x = reinterpret_cast<const int8_t*>(rhs_ptr2);
+          job.rows = rhs_cols;
+          job.w = reinterpret_cast<const int8_t*>(lhs_ptr2);
+          job.w_rows = lhs_rows;
+          job.depth = accum_depth;
+          job.out = reinterpret_cast<int8_t*>(out_ptr);
+          job.x_offset = input_offset;
+          job.w_offset = filter_offset;
+          job.output_multiplier = output_multiplier;
+          job.output_shift = output_shift;
+          job.output_offset = output_offset;
+          job.activation_min = output_activation_min;
+          job.activation_max = output_activation_max;
+          attn::CaptureJob(job, npu_mat_supported(job));
+          continue;
+        }
+        if (use_npu && attn::Executing() &&
+            attn::ExecHead(reinterpret_cast<const int8_t*>(lhs_ptr2), lhs_rows,
+                           accum_depth, rhs_cols, input_offset, filter_offset,
+                           output_multiplier, output_shift, output_offset,
+                           output_activation_min, output_activation_max,
+                           reinterpret_cast<int8_t*>(out_ptr))) {
+          continue;
+        }
         if (use_npu) {
           // Matrix engine: this whole matrix in one go. In the engine's terms
           // the stored operand x is rhs (one lane per rhs row j) and the

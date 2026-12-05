@@ -61,6 +61,19 @@ bool IsDeadTensor(int tensor);  // valid once IsDead() has been called
 uint32_t NeededPrefix(TfLiteContext* context, const TfLiteNode* node);
 uint32_t NeededPrefixOfTensor(int tensor);  // valid once finalized
 
+// Attention chain (attn_chain.h), found from the graph:
+//   BATCH_MATMUL -> MUL -> ADD -> ADD -> SOFTMAX -> BATCH_MATMUL
+// where every link has exactly one consumer and the MUL is not constant.
+enum ChainRole { kChainNone = 0, kChainScores, kChainTable, kChainProbs };
+ChainRole RoleOf(TfLiteContext* context, int tensor);
+// The scores of a chain are computed late, by its last node, so their
+// operands must still be in memory then. True when some node between the
+// first and the last one of the chain (the last included, the deferred links
+// excluded) writes its output over [data, data + bytes), or when that cannot
+// be told.
+bool ChainOverwrites(TfLiteContext* context, int scores_tensor,
+                     const void* data, size_t bytes);
+
 // Flat repetition: the tensor data is copies of its first `bytes` bytes.
 // 0 = nothing known. Set by the producer on every Invoke.
 uint32_t Period(int tensor);
@@ -79,6 +92,11 @@ inline void DeclareReadsPrefix(int, int, uint32_t) {}
 inline void DeclareRowLocal(int, uint32_t, int, uint32_t) {}
 inline uint32_t NeededPrefix(TfLiteContext*, const TfLiteNode*) { return 0; }
 inline uint32_t NeededPrefixOfTensor(int) { return 0; }
+enum ChainRole { kChainNone = 0, kChainScores, kChainTable, kChainProbs };
+inline ChainRole RoleOf(TfLiteContext*, int) { return kChainNone; }
+inline bool ChainOverwrites(TfLiteContext*, int, const void*, size_t) {
+  return true;
+}
 inline uint32_t Period(int) { return 0; }
 inline void SetPeriod(int, uint32_t) {}
 inline void SetGroupRep(int, uint32_t, uint32_t) {}

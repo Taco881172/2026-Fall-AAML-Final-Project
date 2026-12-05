@@ -70,6 +70,7 @@ enum {
   NPU_FC_MUL_OFF2 = 20,
   NPU_FC_W_OFF = 21,
   NPU_FC_X_SKIP = 22,
+  NPU_FC_FLAGS = 23,   // attention only (npu_attn.h); 0 for everything else
 };
 
 // OP_MODE values.
@@ -196,6 +197,7 @@ static inline void npu_fc_run(const NpuFcJob& j) {
   npu_prepare_output(j.output, (size_t)j.rows * j.out_depth);
 
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
   cfu_op5(0, NPU_FC_W_OFF, 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
@@ -281,6 +283,7 @@ static inline void npu_mat_run(const NpuMatJob& j) {
   npu_prepare_output(y, (size_t)j.rows * padded);
 
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
   cfu_op5(0, NPU_FC_X_PTR, (uintptr_t)j.x & ~(uintptr_t)3u);
   cfu_op5(0, NPU_FC_X_SKIP, skip);
   cfu_op5(0, NPU_FC_ROWS, j.rows);

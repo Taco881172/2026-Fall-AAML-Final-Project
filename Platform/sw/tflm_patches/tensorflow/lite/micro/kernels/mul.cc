@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <string.h>
 
+#include "attn_chain.h"
 #include "fast_kernel.h"
 #include "graph_plan.h"
 
@@ -124,6 +125,46 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
       tflite::micro::GetEvalInput(context, node, kMulInput2Tensor);
   TfLiteEvalTensor* output =
       tflite::micro::GetEvalOutput(context, node, kMulOutputTensor);
+
+#if GRAPH_OPT_ENABLE && NPU_ENABLE
+  {
+    // Attention chain: this MUL's input is "scores through a table" that has
+    // not been computed. If the other operand is a single value, the MUL is
+    // an int8 -> int8 function: apply the real kernel to the 256 table values
+    // and pass the new table on.
+    const int out_index = node->outputs->data[kMulOutputTensor];
+    attn::MarkVirtual(out_index, false);
+    for (int x = 0; x < 2; ++x) {
+      if (!attn::Pending(node->inputs->data[x])) continue;
+      const TfLiteEvalTensor* pending = x == 0 ? input1 : input2;
+      const TfLiteEvalTensor* other = x == 0 ? input2 : input1;
+      if (output->type == kTfLiteInt8 && other->type == kTfLiteInt8 &&
+          gplan::NumElements(other->dims) == 1 &&
+          attn::ForcedFallback() != 1) {
+        struct {
+          int size;
+          int data[1];
+        } dims256 = {1, {256}};
+        int8_t table_in[256], table_out[256];
+        memcpy(table_in, attn::Table(), 256);
+        TfLiteEvalTensor t_in = {}, t_out = {};
+        t_in.data.int8 = table_in;
+        t_out.data.int8 = table_out;
+        t_in.dims = t_out.dims = reinterpret_cast<TfLiteIntArray*>(&dims256);
+        t_in.type = t_out.type = kTfLiteInt8;
+        EvalMulQuantizedReference(context, node, data, x == 0 ? &t_in : other,
+                                  x == 0 ? other : &t_in, &t_out);
+        attn::SetTable(table_out, out_index);
+        attn::MarkVirtual(out_index, true);
+        gplan::SetPeriod(out_index, 0);
+        return kTfLiteOk;
+      }
+      // cannot continue the chain: compute this input for real
+      attn::MaterializeTable(pending->data.int8,
+                             gplan::NumElements(pending->dims));
+    }
+  }
+#endif  // GRAPH_OPT_ENABLE && NPU_ENABLE
 
 #if GRAPH_OPT_ENABLE
   {

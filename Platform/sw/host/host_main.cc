@@ -12,8 +12,8 @@
 // Built a second time as host_cosim (-DHOST_COSIM): the NPU kernels are
 // enabled and every custom instruction runs on the Verilated hw/srcs/NPU.v.
 //   host_cosim <model.tflite> [...] [--selftest N] [--selftest-fc N]
-//              [--selftest-ew N] [--selftest-mat N] [--axi-latency C]
-//              [--axi-stall PERCENT]
+//              [--selftest-ew N] [--selftest-mat N] [--selftest-attn N]
+//              [--axi-latency C] [--axi-stall PERCENT] [--attn-fallback 1|2]
 
 #include <stdint.h>
 #include <stdio.h>
@@ -35,7 +35,11 @@
 #ifdef HOST_COSIM
 #include "fast_ops.h"
 #include "npu_api.h"
+#include "attn_chain.h"
+#include "npu_attn.h"
 #include "npu_cosim.h"
+#include "tensorflow/lite/kernels/internal/quantization_util.h"
+#include "tensorflow/lite/kernels/internal/reference/softmax.h"
 uint64_t host_mcycle64(void) { return npu_cosim_cycles(); }
 #else
 uint64_t host_mcycle64(void) { return 0; }
@@ -337,6 +341,140 @@ int NpuFcSelfTest(int count) {
   npu_cosim_finish();
   return fail == 0 ? 0 : 1;
 }
+// A whole attention head inside the NPU against the software chain:
+// scores by the plain formula, a random 256-entry table, the REFERENCE
+// tflite::reference_ops::Softmax, and the context by the plain formula.
+int NpuAttnSelfTest(int count) {
+  static int8_t pool_q[125 * 128 + 8192];
+  static int8_t pool_k[125 * 128 + 8192];
+  static int8_t pool_v[128 * 128 + 8192];
+  static int8_t pool_y[125 * 128 + 8192];
+  static int8_t scores[125 * 125], probs[125 * 125], want[125 * 128];
+  static int8_t lut[256];
+  static int32_t exp_acc[256], exp_0[256];
+  const int kGuard = 96;
+  int fail = 0;
+  for (int t = 0; t < count && fail < 5; ++t) {
+    NpuAttnJob j;
+    j.rows = (Rng() & 3u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
+    j.keys = 4 + (int)(Rng() % 122u);
+    j.depth = 4 * (1 + (int)(Rng() % 32u));
+    j.v_rows = 4 * (1 + (int)(Rng() % 32u));
+    if ((Rng() & 3u) == 0) j.v_rows = 1 + (int)(Rng() % 100u);  // padded rows
+    while ((j.v_rows * j.keys) & 3) ++j.v_rows;
+    if (t == 0) { j.rows = 125; j.keys = 125; j.depth = 64; j.v_rows = 64; }
+    int8_t* q = pool_q + (Rng() % 4096u);
+    int8_t* k = pool_k + 4 * (Rng() % 1024u);
+    int8_t* vt = pool_v + 4 * (Rng() % 1024u);
+    int8_t* y = pool_y + kGuard + (Rng() % 4000u);
+    for (int i = 0; i < j.rows * j.depth; ++i) q[i] = (int8_t)Rng();
+    for (int i = 0; i < j.keys * j.depth; ++i) k[i] = (int8_t)Rng();
+    for (int i = 0; i < j.v_rows * j.keys; ++i) vt[i] = (int8_t)Rng();
+    // Tables: either anything, or (like the model) only a few distinct values.
+    const bool few = (Rng() & 1u) != 0;
+    for (int i = 0; i < 256; ++i) {
+      lut[i] = few ? (int8_t)(120 + (int)(Rng() % 4u)) : (int8_t)Rng();
+    }
+    memset(pool_y, 0x5A, sizeof(pool_y));
+
+    // Softmax parameters the way SoftmaxPrepare derives them.
+    tflite::SoftmaxParams sp = {};
+    const double beta = 0.25 + (double)(Rng() % 1000u) / 500.0;
+    const double in_scale = 0.01 + (double)(Rng() % 1000u) / 4000.0;
+    int left_shift = 0;
+    tflite::PreprocessSoftmaxScaling(beta, in_scale, 5, &sp.input_multiplier,
+                                     &left_shift);
+    sp.input_left_shift = left_shift;
+    sp.diff_min = -1 * tflite::CalculateInputRadius(5, left_shift);
+    NpuSoftmaxTables(sp, exp_acc, exp_0);
+
+    j.q = q;
+    j.k = k;
+    j.vt = vt;
+    j.out = y;
+    j.post_lut = lut;
+    j.exp_acc = exp_acc;
+    j.exp_0 = exp_0;
+    j.q_offset = (int32_t)(Rng() % 257u) - 128;
+    j.k_offset = (int32_t)(Rng() % 257u) - 128;
+    j.score_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+    j.score_shift = -(int)(4 + Rng() % 12u);
+    j.score_offset = (int32_t)(Rng() % 256u) - 128;
+    j.score_min = -128;
+    j.score_max = 127;
+    j.p_offset = 128;
+    j.v_offset = (int32_t)(Rng() % 257u) - 128;
+    j.out_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+    j.out_shift = -(int)(4 + Rng() % 12u);
+    j.out_offset = (int32_t)(Rng() % 256u) - 128;
+    j.out_min = -128;
+    j.out_max = 127;
+    if (!NpuAttnSupported(j)) {
+      printf("selftest-attn: generated an unsupported job\n");
+      return 1;
+    }
+
+    for (int r = 0; r < j.rows; ++r) {
+      for (int c = 0; c < j.keys; ++c) {
+        int32_t acc = 0;
+        for (int d = 0; d < j.depth; ++d) {
+          acc += (k[c * j.depth + d] + j.k_offset) *
+                 (q[r * j.depth + d] + j.q_offset);
+        }
+        acc = tflite::MultiplyByQuantizedMultiplier(acc, j.score_multiplier,
+                                                    j.score_shift) +
+              j.score_offset;
+        if (acc < -128) acc = -128;
+        if (acc > 127) acc = 127;
+        scores[r * j.keys + c] = lut[(uint8_t)(int8_t)acc];
+      }
+    }
+    const int32_t dims[2] = {j.rows, j.keys};
+    const tflite::RuntimeShape shape(2, dims);
+    tflite::reference_ops::Softmax(sp, shape, scores, shape, probs);
+    for (int r = 0; r < j.rows; ++r) {
+      for (int c = 0; c < j.v_rows; ++c) {
+        int32_t acc = 0;
+        for (int d = 0; d < j.keys; ++d) {
+          acc += (vt[c * j.keys + d] + j.v_offset) *
+                 (probs[r * j.keys + d] + j.p_offset);
+        }
+        acc = tflite::MultiplyByQuantizedMultiplier(acc, j.out_multiplier,
+                                                    j.out_shift) +
+              j.out_offset;
+        if (acc < -128) acc = -128;
+        if (acc > 127) acc = 127;
+        want[r * j.v_rows + c] = (int8_t)acc;
+      }
+    }
+
+    NpuAttnRun(j, false);
+    const int n = j.rows * j.v_rows;
+    int bad = memcmp(y, want, (size_t)n) != 0;
+    for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+      if ((p < y || p >= y + n) && *p != 0x5A) bad = 2;
+    }
+    if (bad) {
+      ++fail;
+      int first = 0;
+      while (first < n && y[first] == want[first]) ++first;
+      printf("selftest-attn FAIL (%s): rows=%d keys=%d depth=%d v_rows=%d "
+             "few=%d first bad index %d (row %d, col %d) want=%d got=%d\n",
+             bad == 2 ? "wrote outside the output" : "wrong value", j.rows,
+             j.keys, j.depth, j.v_rows, (int)few, first, first / j.v_rows,
+             first % j.v_rows, first < n ? want[first] : 0,
+             first < n ? y[first] : 0);
+    }
+  }
+  printf("[cosim] selftest-attn: %d heads, %s (%llu NPU cycles, %llu "
+         "instructions)\n",
+         count, fail == 0 ? "ALL PASS" : "FAIL",
+         (unsigned long long)npu_cosim_cycles(),
+         (unsigned long long)npu_cosim_instructions());
+  npu_cosim_finish();
+  return fail == 0 ? 0 : 1;
+}
+
 // Random BATCH_MATMUL matrices on the matrix engine against the plain
 // formula: both operands with an offset, row lengths that are not a multiple
 // of four, x and the output starting at any address.
@@ -579,6 +717,7 @@ int main(int argc, char** argv) {
   int selftest_fc = 0;
   int selftest_ew = 0;
   int selftest_mat = 0;
+  int selftest_attn = 0;
   bool trace = true;
 #ifdef HOST_COSIM
   NpuCosimConfig cosim_cfg;
@@ -608,8 +747,13 @@ int main(int argc, char** argv) {
       selftest_ew = atoi(argv[++i]);
     } else if (a == "--selftest-mat" && i + 1 < argc) {
       selftest_mat = atoi(argv[++i]);
+    } else if (a == "--selftest-attn" && i + 1 < argc) {
+      selftest_attn = atoi(argv[++i]);
     } else if (a == "--axi-latency" && i + 1 < argc) {
       cosim_cfg.ar_latency = atoi(argv[++i]);
+    } else if (a == "--attn-fallback" && i + 1 < argc) {
+      // 1: the MUL of an attention chain gives up, 2: its last BATCH_MATMUL
+      attn::SetForcedFallback(atoi(argv[++i]));
     } else if (a == "--axi-stall" && i + 1 < argc) {
       cosim_cfg.stall_percent = atoi(argv[++i]);
 #endif
@@ -626,6 +770,7 @@ int main(int argc, char** argv) {
   if (selftest_fc > 0) return NpuFcSelfTest(selftest_fc);
   if (selftest_ew > 0) return NpuEwSelfTest(selftest_ew);
   if (selftest_mat > 0) return NpuMatSelfTest(selftest_mat);
+  if (selftest_attn > 0) return NpuAttnSelfTest(selftest_attn);
 #endif
 
   // Load the flatbuffer (16-byte aligned, like g_model on the board).

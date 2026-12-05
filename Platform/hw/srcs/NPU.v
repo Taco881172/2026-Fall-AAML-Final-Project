@@ -18,7 +18,8 @@
 //   funct3 = 6  FC_START      rs1[0] = load x into the X store first
 //                             returns 0 when the block has been written back
 //   funct3 = 7  VEC           funct7[0] = 0: write a small memory,
-//                               rs1[11:10] = 0 rowvec, 1 colvec, 2 tab1, 3 tab2
+//                               rs1[12:10] = 0 rowvec, 1 colvec, 2 tab1, 3 tab2,
+//                                            4 rmult, 5 rshift, 6 postlut
 //                               rs1[9:0] = word index, rs2 = data
 //                             funct7[0] = 1: returns row sum rs1[6:0]
 //
@@ -158,7 +159,7 @@ module NPU (
     npu_fc u_fc (
         .clk(clk), .rst_n(rst_n),
         .cfg_we(NPU_start && is_fc_cfg), .cfg_idx(rs1_i[4:0]), .cfg_data(rs2_i),
-        .vec_we(NPU_start && is_vec && !funct7_i[0]), .vec_sel(rs1_i[11:10]),
+        .vec_we(NPU_start && is_vec && !funct7_i[0]), .vec_sel(rs1_i[12:10]),
         .vec_idx(rs1_i[9:0]), .vec_data(rs2_i),
         .rs_idx(rs1_i[6:0]), .rs_data(rs_data),
         .start(NPU_start && is_fc_start), .start_load_x(rs1_i[0]),

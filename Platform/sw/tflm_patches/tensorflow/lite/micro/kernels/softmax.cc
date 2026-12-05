@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <string.h>
 
+#include "attn_chain.h"
 #include "graph_plan.h"
 
 #include "tensorflow/lite/c/builtin_op_data.h"
@@ -64,6 +65,28 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
 
   TFLITE_DCHECK(node->user_data != nullptr);
   SoftmaxParams op_data = *static_cast<SoftmaxParams*>(node->user_data);
+
+#if GRAPH_OPT_ENABLE && NPU_ENABLE
+  {
+    // Attention chain: the input is still pending. Record this softmax (its
+    // exp() tables); the following BATCH_MATMUL runs it on the NPU.
+    const int out_index = node->outputs->data[0];
+    attn::MarkVirtual(out_index, false);
+    if (attn::Pending(node->inputs->data[0])) {
+      if (input->type == kTfLiteInt8 && output->type == kTfLiteInt8 &&
+          gplan::RoleOf(context, out_index) == gplan::kChainProbs) {
+        attn::SetSoftmax(op_data, out_index);
+        attn::MarkVirtual(out_index, true);
+        gplan::SetPeriod(out_index, 0);
+        return kTfLiteOk;
+      }
+      attn::MaterializeTable(
+          tflite::micro::GetTensorData<int8_t>(
+              const_cast<TfLiteEvalTensor*>(input)),
+          gplan::NumElements(input->dims));
+    }
+  }
+#endif  // GRAPH_OPT_ENABLE && NPU_ENABLE
 
 #if GRAPH_OPT_ENABLE
   {
@@ -144,8 +167,36 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
 }
 }  // namespace
 
+#if GRAPH_OPT_ENABLE && NPU_ENABLE
+namespace {
+
+// The exp() tables an attention chain needs (attn_chain.h) are built here,
+// at Prepare, so that Invoke only looks them up.
+TfLiteStatus SoftmaxPrepareWithTables(TfLiteContext* context,
+                                      TfLiteNode* node) {
+  TF_LITE_ENSURE_STATUS(SoftmaxPrepare(context, node));
+  MicroContext* micro_context = GetMicroContext(context);
+  TfLiteTensor* input = micro_context->AllocateTempInputTensor(node, 0);
+  TfLiteTensor* output = micro_context->AllocateTempOutputTensor(node, 0);
+  if (input != nullptr && output != nullptr && input->type == kTfLiteInt8 &&
+      output->type == kTfLiteInt8 && node->user_data != nullptr) {
+    attn::WarmSoftmax(*static_cast<SoftmaxParams*>(node->user_data));
+  }
+  if (input != nullptr) micro_context->DeallocateTempTfLiteTensor(input);
+  if (output != nullptr) micro_context->DeallocateTempTfLiteTensor(output);
+  return kTfLiteOk;
+}
+
+}  // namespace
+
+TfLiteRegistration Register_SOFTMAX() {
+  return tflite::micro::RegisterOp(SoftmaxInit, SoftmaxPrepareWithTables,
+                                   SoftmaxEval);
+}
+#else
 TfLiteRegistration Register_SOFTMAX() {
   return tflite::micro::RegisterOp(SoftmaxInit, SoftmaxPrepare, SoftmaxEval);
 }
+#endif  // GRAPH_OPT_ENABLE && NPU_ENABLE
 
 }  // namespace tflite
