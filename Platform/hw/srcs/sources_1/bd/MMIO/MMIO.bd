@@ -1741,6 +1741,26 @@
             "direction": "I",
             "left": "31",
             "right": "0"
+          },
+          "dcache_addr_o": {
+            "direction": "O",
+            "left": "31",
+            "right": "0"
+          },
+          "dcache_wb_o": {
+            "direction": "O"
+          },
+          "dcache_invalidate_o": {
+            "direction": "O"
+          },
+          "dcache_flush_o": {
+            "direction": "O"
+          },
+          "dcache_idle_i": {
+            "direction": "I"
+          },
+          "dcache_done_i": {
+            "direction": "I"
           }
         },
         "addressing": {
@@ -2090,6 +2110,26 @@
             "direction": "O",
             "left": "31",
             "right": "0"
+          },
+          "npu_dcache_addr": {
+            "direction": "I",
+            "left": "31",
+            "right": "0"
+          },
+          "npu_dcache_wb": {
+            "direction": "I"
+          },
+          "npu_dcache_invalidate": {
+            "direction": "I"
+          },
+          "npu_dcache_flush": {
+            "direction": "I"
+          },
+          "npu_dcache_idle": {
+            "direction": "O"
+          },
+          "npu_dcache_done": {
+            "direction": "O"
           }
         },
         "addressing": {
@@ -2281,6 +2321,18 @@
           "icache_axiBus_bridge_0/mem_addr"
         ]
       },
+      "CPU_0_npu_dcache_done": {
+        "ports": [
+          "CPU_0/npu_dcache_done",
+          "NPU_0/dcache_done_i"
+        ]
+      },
+      "CPU_0_npu_dcache_idle": {
+        "ports": [
+          "CPU_0/npu_dcache_idle",
+          "NPU_0/dcache_idle_i"
+        ]
+      },
       "CPU_0_npu_funct3": {
         "ports": [
           "CPU_0/npu_funct3",
@@ -2332,6 +2384,30 @@
         "ports": [
           "NPU_0/NPU_out",
           "CPU_0/npu_out"
+        ]
+      },
+      "NPU_0_dcache_addr_o": {
+        "ports": [
+          "NPU_0/dcache_addr_o",
+          "CPU_0/npu_dcache_addr"
+        ]
+      },
+      "NPU_0_dcache_flush_o": {
+        "ports": [
+          "NPU_0/dcache_flush_o",
+          "CPU_0/npu_dcache_flush"
+        ]
+      },
+      "NPU_0_dcache_invalidate_o": {
+        "ports": [
+          "NPU_0/dcache_invalidate_o",
+          "CPU_0/npu_dcache_invalidate"
+        ]
+      },
+      "NPU_0_dcache_wb_o": {
+        "ports": [
+          "NPU_0/dcache_wb_o",
+          "CPU_0/npu_dcache_wb"
         ]
       },
       "clk_in_1": {
@@ -2460,10 +2536,10 @@
           "icache_axiBus_bridge_0/aclk",
           "axi_uartlite_0/s_axi_aclk",
           "cpu_psr/slowest_sync_clk",
-          "CPU_0/clk",
           "jtag_axi_0/aclk",
-          "NPU_0/clk",
-          "smartconnect_0/aclk"
+          "smartconnect_0/aclk",
+          "CPU_0/clk",
+          "NPU_0/clk"
         ]
       },
       "mig_7series_0_ui_clk1": {

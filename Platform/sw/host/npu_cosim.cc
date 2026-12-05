@@ -37,6 +37,11 @@ uint32_t w_addr = 0;
 int w_beats_left = 0;
 int b_wait = -1;           // >= 0: cycles until BVALID; -1: nothing to answer
 
+// D-cache request interface: there is no cache on the host, so this only
+// plays the handshake (idle, then done a few cycles after each request).
+int dc_wait = -1;          // >= 0: cycles until dcache_done_i
+uint64_t dc_requests = 0;
+
 [[noreturn]] void Fail(const char* what, uint32_t value) {
   fprintf(stderr, "\n[cosim] FATAL: %s (0x%08x) at NPU cycle %llu\n", what,
           value, (unsigned long long)cycles);
@@ -92,6 +97,8 @@ void Init() {
   top->M_AXI_RRESP = 0;
   top->M_AXI_RLAST = 0;
   top->M_AXI_RID = 0;
+  top->dcache_idle_i = 1;
+  top->dcache_done_i = 0;
   top->eval();
   top->clk = 1;
   top->eval();
@@ -125,7 +132,12 @@ void Tick() {
   top->M_AXI_WREADY = w_ready;
   top->M_AXI_BVALID = b_valid;
   top->M_AXI_BRESP = 0;
+  top->dcache_idle_i = dc_wait < 0 && !Stall();
+  top->dcache_done_i = dc_wait == 0;
   top->eval();
+  const bool dc_req = top->dcache_wb_o || top->dcache_invalidate_o ||
+                      top->dcache_flush_o;
+  if (dc_req && dc_wait >= 0) Fail("D-cache request while one is in flight", 0);
 
   // Handshakes seen at the coming clock edge.
   const bool ar_fire = top->M_AXI_ARVALID && ar_ready;
@@ -186,6 +198,13 @@ void Tick() {
     if (--bursts.front().beats == 0) bursts.pop_front();
   }
   if (ar_fire) bursts.push_back(incoming);
+
+  if (dc_wait == 0) dc_wait = -1;
+  else if (dc_wait > 0) --dc_wait;
+  if (dc_req) {
+    ++dc_requests;
+    dc_wait = 2;
+  }
 
   if (b_wait > 0) --b_wait;
   if (b_fire) b_wait = -1;

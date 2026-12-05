@@ -27,6 +27,13 @@
 #define NPU_OFFSET_MAX 255
 #define NPU_CACHE_LINE 32u
 
+// 1: the NPU walks the D-cache itself (CACHE instruction, hardware cache
+//    coherence). 0: the CPU does it line by line with cbo.clean / cbo.inval.
+#ifndef NPU_HW_CACHE
+#define NPU_HW_CACHE 1
+#endif
+
+#define NPU_FUNCT3_CACHE 1
 #define NPU_FUNCT3_SET_PTR 3
 #define NPU_FUNCT3_RUN 4
 #define NPU_FUNCT3_FC_CFG 5
@@ -92,6 +99,10 @@ enum { NPU_VEC_ROW = 0, NPU_VEC_COL = 1, NPU_VEC_TAB1 = 2, NPU_VEC_TAB2 = 3 };
 // (Model weights never need this: the CPU never writes them.)
 static inline void npu_clean_range(const void* ptr, size_t bytes) {
   if (bytes == 0) return;
+#if NPU_HW_CACHE
+  cfu_op1(0, ptr, bytes);
+  return;
+#endif
   uintptr_t a = (uintptr_t)ptr & ~(uintptr_t)(NPU_CACHE_LINE - 1);
   const uintptr_t end = (uintptr_t)ptr + bytes;
   for (; a < end; a += NPU_CACHE_LINE) {
@@ -121,6 +132,10 @@ static inline int32_t npu_dot(const int8_t* a, const int8_t* b,
 // shared with a neighbouring tensor, so those are written back first.
 static inline void npu_prepare_output(const void* ptr, size_t bytes) {
   if (bytes == 0) return;
+#if NPU_HW_CACHE
+  cfu_op1(1, ptr, bytes);
+  return;
+#endif
   const uintptr_t first = (uintptr_t)ptr & ~(uintptr_t)(NPU_CACHE_LINE - 1);
   const uintptr_t last =
       ((uintptr_t)ptr + bytes - 1) & ~(uintptr_t)(NPU_CACHE_LINE - 1);

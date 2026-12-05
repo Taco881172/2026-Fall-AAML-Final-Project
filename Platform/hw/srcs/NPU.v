@@ -2,6 +2,15 @@
 //////////////////////////////////////////////////////////////////////////////////
 // NPU top level: instruction decode and AXI sharing between two engines.
 //
+//   funct3 = 1  CACHE         rs1 = address, rs2 = byte count: make the D-cache
+//                             consistent with what the NPU is about to do to
+//                             [address, address + count) in memory
+//                               funct7[0] = 0  the NPU will READ it: write every
+//                                              dirty line back (lines stay valid)
+//                               funct7[0] = 1  the NPU will WRITE it: drop every
+//                                              line; the first and last line are
+//                                              written back first (a neighbour
+//                                              may share them)
 //   funct3 = 3  DOT_SET_PTR   rs1 = ptr_a, rs2 = ptr_b              (npu_dot.v)
 //   funct3 = 4  DOT_RUN       rs1 = N, rs2 = offset, funct7[0] = reuse a[]
 //                             returns the dot product
@@ -81,8 +90,17 @@ module NPU (
     input [1:0] M_AXI_RRESP,
     input M_AXI_RLAST,
     input M_AXI_RVALID,
-    output M_AXI_RREADY
+    output M_AXI_RREADY,
+
+    // D-cache request interface (hardware cache coherence, as in Lab 5)
+    output [31:0] dcache_addr_o,       // address inside the cache line to operate on
+    output        dcache_wb_o,         // 1-cycle pulse: write the line back if dirty, keep it valid
+    output        dcache_invalidate_o, // 1-cycle pulse: invalidate the line
+    output        dcache_flush_o,      // 1-cycle pulse: write the line back if dirty, then invalidate it
+    input         dcache_idle_i,       // no CPU memory access in flight and the D-cache is in IDLE
+    input         dcache_done_i        // 1-cycle pulse: the requested operation has finished
 );
+    localparam F_CACHE       = 3'd1;
     localparam F_DOT_SET_PTR = 3'd3;
     localparam F_DOT_RUN     = 3'd4;
     localparam F_FC_CFG      = 3'd5;
@@ -94,6 +112,7 @@ module NPU (
     wire is_fc_cfg    = (f3 == F_FC_CFG);
     wire is_fc_start  = (f3 == F_FC_START);
     wire is_vec       = (f3 == F_VEC);
+    wire is_cache     = (f3 == F_CACHE);
     wire [31:0] rs_data;
 
     // matrix-engine wires (declared first: fc_busy steers the AXI sharing)
@@ -187,17 +206,71 @@ module NPU (
     assign M_AXI_BREADY  = fc_bready;
 
     // ------------------------------------------------------------------
+    // D-cache walker: one request per 32-byte line, while the CACHE
+    // instruction keeps the CPU waiting in EX
+    // ------------------------------------------------------------------
+    localparam C_IDLE = 3'd0, C_WAIT_IDLE = 3'd1, C_REQ = 3'd2,
+               C_WAIT_DONE = 3'd3, C_FIN = 3'd4;
+    reg  [2:0]  c_state;
+    reg  [31:0] c_addr;       // current line
+    reg  [31:0] c_last;       // last line of the range
+    reg         c_prepare;    // 1: range will be written by the NPU
+    reg         c_first;
+    reg         cache_done;
+    wire [31:0] c_end   = rs1_i + rs2_i - 32'd1;
+    wire        c_edge  = c_first || (c_addr == c_last);
+    wire        c_req   = (c_state == C_REQ);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            c_state    <= C_IDLE;
+            cache_done <= 1'b0;
+        end else begin
+            cache_done <= 1'b0;
+            case (c_state)
+                C_IDLE: if (NPU_start && is_cache) begin
+                    c_addr    <= {rs1_i[31:5], 5'd0};
+                    c_last    <= {c_end[31:5], 5'd0};
+                    c_prepare <= funct7_i[0];
+                    c_first   <= 1'b1;
+                    c_state   <= (rs2_i == 32'd0) ? C_FIN : C_WAIT_IDLE;
+                end
+                C_WAIT_IDLE: if (dcache_idle_i) c_state <= C_REQ;
+                C_REQ: c_state <= C_WAIT_DONE;
+                C_WAIT_DONE: if (dcache_done_i) begin
+                    if (c_addr == c_last) begin
+                        c_state <= C_FIN;
+                    end else begin
+                        c_addr  <= c_addr + 32'd32;
+                        c_first <= 1'b0;
+                        c_state <= C_WAIT_IDLE;
+                    end
+                end
+                C_FIN: begin
+                    cache_done <= 1'b1;
+                    c_state    <= C_IDLE;
+                end
+                default: c_state <= C_IDLE;
+            endcase
+        end
+    end
+    assign dcache_addr_o       = c_addr;
+    assign dcache_wb_o         = c_req && !c_prepare;
+    assign dcache_flush_o      = c_req && c_prepare && c_edge;
+    assign dcache_invalidate_o = c_req && c_prepare && !c_edge;
+
+    // ------------------------------------------------------------------
     // completion: one registered NPU_done pulse per instruction
     // ------------------------------------------------------------------
     // Instructions that finish at once: FC_CFG, VEC and any unknown funct3.
-    wire quick = NPU_start && !is_dot && !is_fc_start;
+    wire quick = NPU_start && !is_dot && !is_fc_start && !is_cache;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             NPU_done <= 1'b0;
             NPU_out  <= 32'd0;
         end else begin
-            NPU_done <= dot_done || fc_done || quick;
+            NPU_done <= dot_done || fc_done || cache_done || quick;
             if (dot_done)     NPU_out <= dot_out;
             else if (fc_done) NPU_out <= 32'd0;
             else if (quick)   NPU_out <= (is_vec && funct7_i[0]) ? rs_data : 32'd0;

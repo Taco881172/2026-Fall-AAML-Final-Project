@@ -60,7 +60,15 @@ module CPU(
     output        npu_start,
     input         npu_done,
     output [3:0]  npu_funct3,
-    output [31:0] npu_funct7
+    output [31:0] npu_funct7,
+
+    // NPU <-> D-cache
+    input  [31:0] npu_dcache_addr,
+    input         npu_dcache_wb,
+    input         npu_dcache_invalidate,
+    input         npu_dcache_flush,
+    output        npu_dcache_idle,
+    output        npu_dcache_done
 );
 
     wire        cpu_req_inst;
@@ -172,7 +180,14 @@ module CPU(
         .NPU_start        (npu_start),
         .NPU_done         (npu_done),
         .funct3_o         (npu_funct3),
-        .funct7_o         (npu_funct7)
+        .funct7_o         (npu_funct7),
+
+        .npu_dcache_addr_i       (npu_dcache_addr),
+        .npu_dcache_wb_i         (npu_dcache_wb),
+        .npu_dcache_invalidate_i (npu_dcache_invalidate),
+        .npu_dcache_flush_i      (npu_dcache_flush),
+        .npu_dcache_idle_o       (npu_dcache_idle),
+        .npu_dcache_done_o       (npu_dcache_done)        
     );
 
     assign ibus_req_rm = fe_req_rm & ~cpu_ifetch_hold;

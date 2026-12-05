@@ -63,7 +63,15 @@ module Backend_top (
     output NPU_start, 
 	input NPU_done, 
 	output [ 3:0] funct3_o, 
-	output [31:0] funct7_o
+	output [31:0] funct7_o,
+
+    // NPU <-> D-cache (Lab5: hardware cache coherence)
+    input  [31:0] npu_dcache_addr_i,       // address inside the cache line to operate on
+    input         npu_dcache_wb_i,         // 1-cycle pulse: write the line back if dirty, keep it valid
+    input         npu_dcache_invalidate_i, // 1-cycle pulse: invalidate the line
+    input         npu_dcache_flush_i,      // 1-cycle pulse: write the line back if dirty, then invalidate it
+    output        npu_dcache_idle_o,       // no CPU memory access in flight and the D-cache is in IDLE
+    output        npu_dcache_done_o        // 1-cycle pulse: the requested operation has finished    
 );
 
 wire EX_done, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
@@ -683,16 +691,70 @@ wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
 
+/////////////////////////////////////////////////////////////////////
+// the NPU borrows the D-cache while its RUN instruction blocks EX //
+/////////////////////////////////////////////////////////////////////
+
+// reg npu dcache requests
+reg  [31:0] npu_dcache_addr_r;
+reg         npu_dcache_wb_r; 
+reg         npu_dcache_invalidate_r;
+reg         npu_dcache_flush_r;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        npu_dcache_addr_r       <= 32'd0;
+        npu_dcache_wb_r         <= 1'b0;
+        npu_dcache_invalidate_r <= 1'b0;
+        npu_dcache_flush_r      <= 1'b0;
+    end else begin
+        npu_dcache_addr_r       <= npu_dcache_addr_i;
+        npu_dcache_wb_r         <= npu_dcache_wb_i;
+        npu_dcache_invalidate_r <= npu_dcache_invalidate_i;
+        npu_dcache_flush_r      <= npu_dcache_flush_i;
+    end
+end
+
+// handle npu/mem dcache requests
+// npu/mem dccache requests are mutually exclusive
+wire        npu_dcache_sel     = npu_dcache_wb_r | npu_dcache_invalidate_r | npu_dcache_flush_r;
+wire [31:0] d_cache_daddr      = ( npu_dcache_sel ) ? npu_dcache_addr_r : mem_dcache_daddr;
+wire        d_cache_writeback  = ( mem_dcache_writeback | npu_dcache_wb_r );
+wire        d_cache_invalidate = ( mem_dcache_invalidate | npu_dcache_invalidate_r );
+wire        d_cache_flush      = ( mem_dcache_flush | npu_dcache_flush_r );
+
+// handshake between npu and dcache
+wire dcache_rdy;
+assign npu_dcache_idle_o = dcache_rdy & ~mem_pending_now_or_soon;
+assign npu_dcache_done_o = dcache_in_valid_i;
+
 dcache_pro m_dcache (
-    .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
-    .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
-    .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
-    .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
-    .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .mem_addr          (dbus_rm_addr),
-    .clean_all_i       (mem_dcache_clean_all), .clean_done_o      (dcache_clean_done),
-    .rm_rdy            (dbus_rm_rdy), .rm_data           (dbus_rm_data), .rm_success        (dbus_rm_success),
-    .rm_complete       (dbus_rm_complete), .rm_vld            (dbus_rm_vld), .wm_rdy            (dbus_wm_rdy),
-    .wm_data           (dbus_wm_data), .wm_vld            (dbus_wm_vld), .wm_success        (dbus_wm_success),
+    .clk               (clk), 
+    .rst_n             (rst_n), 
+    .cpu_daddr_i       (d_cache_daddr),
+    .cpu_data_i        (mem_dcache_data), 
+    .mask_i            (mem_dcache_mask), 
+    .cpu_req_wr        (mem_dcache_req_wr),
+    .cpu_req_rd        (mem_dcache_req_rd), 
+    .cpu_data_o        (dcache_in_value_i), 
+    .dcache_rdy_o      (dcache_rdy),
+    .dcache_data_vld_o (dcache_in_valid_i), 
+    .d_exception       (), 
+    .hit_o             (dcache_hit_o), 
+    .invalidate_i      (d_cache_invalidate),
+    .flush_i           (d_cache_flush), 
+    .writeback_i       (d_cache_writeback), 
+    .mem_addr          (dbus_rm_addr),
+    .clean_all_i       (mem_dcache_clean_all), 
+    .clean_done_o      (dcache_clean_done),
+    .rm_rdy            (dbus_rm_rdy), 
+    .rm_data           (dbus_rm_data), 
+    .rm_success        (dbus_rm_success),
+    .rm_complete       (dbus_rm_complete), 
+    .rm_vld            (dbus_rm_vld), 
+    .wm_rdy            (dbus_wm_rdy),
+    .wm_data           (dbus_wm_data), 
+    .wm_vld            (dbus_wm_vld), 
+    .wm_success        (dbus_wm_success),
     .wm_complete       (dbus_wm_complete)
 );
 
