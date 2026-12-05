@@ -14,6 +14,8 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/lite/kernels/internal/reference/transpose.h"
 
+#include "graph_plan.h"
+
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/internal/types.h"
@@ -73,6 +75,9 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  if (gplan::IsDead(context, node)) return kTfLiteOk;  // nobody reads it
+#endif  // GRAPH_OPT_ENABLE
   const TfLiteEvalTensor* perm_tensor =
       tflite::micro::GetEvalInput(context, node, kPermTensor);
   const int32_t* perm_data = perm_tensor->data.i32;
@@ -90,6 +95,24 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       tflite::micro::GetEvalInput(context, node, kInputTensor);
   TfLiteEvalTensor* output =
       tflite::micro::GetEvalOutput(context, node, kOutputTensor);
+
+#if GRAPH_OPT_ENABLE
+  {
+    // [1, H, Q, D] whose rows are the same for every Q, moved to
+    // [1, Q, H, D]: the result repeats every H * D bytes.
+    uint32_t row = 0, reps = 0, period = 0;
+    const TfLiteIntArray* d = input->dims;
+    if (input->type == kTfLiteInt8 && size == 4 && d->size == 4 &&
+        gplan::GroupRep(node->inputs->data[kInputTensor], &row, &reps) &&
+        d->data[0] == 1 && static_cast<uint32_t>(d->data[2]) == reps &&
+        static_cast<uint32_t>(d->data[3]) == row && params.perm[0] == 0 &&
+        params.perm[1] == 2 && params.perm[2] == 1 && params.perm[3] == 3) {
+      period = static_cast<uint32_t>(d->data[1]) * row;
+    }
+    gplan::SetPeriod(node->outputs->data[kOutputTensor], period);
+  }
+#endif  // GRAPH_OPT_ENABLE
+
   switch (input->type) {
     case kTfLiteFloat32:
       reference_ops::Transpose(params, tflite::micro::GetTensorShape(input),

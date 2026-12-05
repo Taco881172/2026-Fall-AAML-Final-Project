@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "graph_plan.h"
 #include "perf.h"
 
 #if defined(__riscv)
@@ -77,6 +78,7 @@ void OpTracer::BeginInvoke() {
   memset(cycles_, 0, sizeof(cycles_));
   memset(sum_, 0, sizeof(sum_));
   memset(bytes_, 0, sizeof(bytes_));
+  memset(dead_, 0, sizeof(dead_));
 }
 
 uint32_t OpTracer::BeginEvent(const char* tag) {
@@ -100,7 +102,15 @@ void OpTracer::EndEvent(uint32_t event_handle) {
   if (out == nullptr || out->data.data == nullptr) return;
   const size_t bytes = TensorBytes(out);
   bytes_[node] = (uint32_t)bytes;
-  if (checksum_) sum_[node] = Fnv1a(out->data.uint8, bytes);
+  // A node the graph plan skipped leaves stale bytes behind: mark it so the
+  // trace comparison ignores it.
+  // 1 = skipped, 2 = only a leading part of it was computed.
+  const int out_tensor = op->outputs()->Get(0);
+  const uint32_t prefix = gplan::NeededPrefixOfTensor(out_tensor);
+  dead_[node] = gplan::IsDeadTensor(out_tensor)
+                    ? 1
+                    : ((prefix != 0 && prefix < bytes) ? 2 : 0);
+  if (checksum_ && !dead_[node]) sum_[node] = Fnv1a(out->data.uint8, bytes);
   if (hook_ != nullptr) hook_(hook_user_, node, tag_[node], out, bytes);
 }
 
@@ -150,7 +160,12 @@ void OpTracer::Report(const char* label, bool per_node) const {
     for (int i = 0; i < n; ++i) {
       printf("@N %s %d %s ", label, i, tag_[i]);
       PrintU64(cycles_[i]);
-      printf(" %08x %u\n", (unsigned)sum_[i], (unsigned)bytes_[i]);
+      if (dead_[i]) {
+        printf(" %s %u\n", dead_[i] == 1 ? "--------" : "~~~~~~~~",
+               (unsigned)bytes_[i]);
+      } else {
+        printf(" %08x %u\n", (unsigned)sum_[i], (unsigned)bytes_[i]);
+      }
     }
   }
 }

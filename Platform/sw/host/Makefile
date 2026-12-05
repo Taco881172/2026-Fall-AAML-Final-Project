@@ -1,12 +1,14 @@
 # Host (x86) builds of the SAME TFLM sources + tflm_patches as the board.
 #
-#   FLAVOR=golden (default)  reference kernels only (-DNPU_ENABLE=0)
-#   FLAVOR=cosim             NPU kernels + Verilated hw/srcs/NPU.v
+#   FLAVOR=golden (default)  pure reference: no NPU, no graph shortcuts
+#   FLAVOR=opt               graph shortcuts on, NPU off (fast, software only)
+#   FLAVOR=cosim             graph shortcuts + NPU kernels + Verilated NPU.v
 #
 #   make                 build build/host/host_golden
 #   make run             public cases, per-node trace -> host_trace.log
 #   make random          public + 10 random cases, emits hidden-like headers
 #   make dump            public cases, dump every node output -> build/host/dump
+#   make opt-check       golden vs opt on public + 30 random cases, node by node
 #   make cosim           build build/host/host_cosim
 #   make cosim-selftest  20000 random dot products, RTL vs C (with AXI stalls)
 #   make cosim-quick     sample 0 up to node 35 (4 FC + 2 BMM), diff vs golden
@@ -40,7 +42,7 @@ INCLUDES := -I$(SW_DIR)/app -I$(SW_DIR)/project -I$(SW_DIR)/models -I$(SRC) \
             -I$(SRC)/third_party/flatbuffers/include \
             -I$(SRC)/third_party/gemmlowp -I$(SRC)/third_party/ruy
 APP_SRCS := $(SW_DIR)/host/host_main.cc $(SW_DIR)/project/tflm_ops.cc \
-            $(SW_DIR)/project/op_tracer.cc
+            $(SW_DIR)/project/op_tracer.cc $(SW_DIR)/project/graph_plan.cc
 EXTRA_OBJS :=
 EXTRA_LIBS :=
 
@@ -49,11 +51,15 @@ VERILATOR_ROOT ?= $(shell verilator --getenv VERILATOR_ROOT)
 VDIR   := $(BUILD_DIR)/vnpu
 VLIB   := $(VDIR)/libVNPU.a
 RTL    := $(wildcard $(HW_SRCS)/*.v) $(wildcard $(HW_SRCS)/*.sv)
-COMMON += -DNPU_ENABLE=1 -DHOST_COSIM=1
+COMMON += -DNPU_ENABLE=1 -DGRAPH_OPT_ENABLE=1 -DHOST_COSIM=1
 EXTRA_OBJS := $(OBJ)/npu_cosim.o
 EXTRA_LIBS := $(VLIB) $(VDIR)/libverilated.a -lpthread
+else ifeq ($(FLAVOR),opt)
+# FAST_OPS_SELFCHECK: every fast binary op is compared against the reference
+# kernel for all 65536 input pairs the first time its node runs.
+COMMON += -DNPU_ENABLE=0 -DGRAPH_OPT_ENABLE=1 -DFAST_OPS_SELFCHECK=1
 else
-COMMON += -DNPU_ENABLE=0
+COMMON += -DNPU_ENABLE=0 -DGRAPH_OPT_ENABLE=0
 endif
 
 CXXFLAGS := $(COMMON) -std=c++11 -fno-rtti -fno-exceptions -fpermissive
@@ -68,7 +74,7 @@ TFLM_OBJS += $(patsubst $(SRC)/%.c,$(OBJ)/tflm/%.o,$(filter %.c,$(TFLM_SRCS)))
 APP_OBJS := $(patsubst $(SW_DIR)/%.cc,$(OBJ)/app/%.o,$(APP_SRCS))
 
 .DEFAULT_GOAL := all
-.PHONY: all link run random dump clean cosim cosim-selftest cosim-quick cosim-full
+.PHONY: all link run random dump clean opt-check cosim cosim-selftest cosim-quick cosim-full
 
 # Two passes: the source list only exists after the tree has been prepared.
 all: $(SRC_STAMP)
@@ -128,6 +134,16 @@ random: all
 
 dump: all
 	$(BIN) $(MODEL) --no-trace --dump $(BUILD_DIR)/dump
+
+# ---- graph shortcuts against the pure reference, software only ----
+opt-check: all
+	@$(MAKE) --no-print-directory FLAVOR=opt all
+	$(BUILD_DIR)/host_golden $(MODEL) --random 30 --seed 3 > $(BUILD_DIR)/golden_random.log
+	$(BUILD_DIR)/host_opt $(MODEL) --random 30 --seed 3 > $(BUILD_DIR)/opt_random.log 2> $(BUILD_DIR)/opt_selfcheck.log
+	@grep -c "pairs ok" $(BUILD_DIR)/opt_selfcheck.log | sed "s/^/selfcheck: nodes verified on all 65536 pairs: /"
+	@grep -c "MISMATCH" $(BUILD_DIR)/opt_selfcheck.log | sed "s/^/selfcheck: mismatches: /"
+	@grep -h "golden check" $(BUILD_DIR)/golden_random.log $(BUILD_DIR)/opt_random.log
+	python3 $(TOOLS_DIR)/trace_diff.py $(BUILD_DIR)/golden_random.log $(BUILD_DIR)/opt_random.log
 
 # ---- co-simulation shortcuts (re-enter with FLAVOR=cosim) ----
 GOLDEN_TRACE := $(BUILD_DIR)/host_trace.log

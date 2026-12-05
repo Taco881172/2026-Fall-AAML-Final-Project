@@ -1,0 +1,200 @@
+/* Copyright 2022 The TensorFlow Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "tensorflow/lite/micro/kernels/mul.h"
+
+#include <string.h>
+
+#include "fast_kernel.h"
+#include "graph_plan.h"
+
+#include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/kernels/internal/quantization_util.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
+#include "tensorflow/lite/kernels/internal/reference/mul.h"
+#include "tensorflow/lite/kernels/internal/reference/process_broadcast_shapes.h"
+#include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
+#include "tensorflow/lite/kernels/kernel_util.h"
+#include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "tensorflow/lite/micro/memory_helpers.h"
+#include "tensorflow/lite/micro/micro_log.h"
+
+namespace tflite {
+
+#if GRAPH_OPT_ENABLE
+namespace {
+
+// Prepare-time check for "int8 MUL by a constant scalar that maps every
+// possible input to the same output". It is decided by running the real
+// kernel (same function, same OpData) on all 256 int8 values, so it cannot
+// disagree with what Eval would have produced.
+void AnalyzeUniformOutput(TfLiteContext* context, TfLiteNode* node) {
+  const OpDataMul* data = static_cast<const OpDataMul*>(node->user_data);
+  MicroContext* micro_context = GetMicroContext(context);
+  TfLiteTensor* input1 =
+      micro_context->AllocateTempInputTensor(node, kMulInput1Tensor);
+  TfLiteTensor* input2 =
+      micro_context->AllocateTempInputTensor(node, kMulInput2Tensor);
+  TfLiteTensor* output =
+      micro_context->AllocateTempOutputTensor(node, kMulOutputTensor);
+
+  if (input1 != nullptr && input2 != nullptr && output != nullptr &&
+      output->type == kTfLiteInt8 && input1->type == kTfLiteInt8 &&
+      input2->type == kTfLiteInt8) {
+    const bool const1 = input1->allocation_type == kTfLiteMmapRo &&
+                        gplan::NumElements(input1->dims) == 1;
+    const bool const2 = input2->allocation_type == kTfLiteMmapRo &&
+                        gplan::NumElements(input2->dims) == 1;
+    if (const1 != const2) {
+      TfLiteTensor* constant = const1 ? input1 : input2;
+      static int8_t all_values[256];
+      static int8_t result[256];
+      for (int i = 0; i < 256; ++i) all_values[i] = static_cast<int8_t>(i - 128);
+      struct {
+        int size;
+        int data[1];
+      } dims256 = {1, {256}};  // same layout as TfLiteIntArray
+
+      TfLiteEvalTensor variable = {};
+      variable.data.int8 = all_values;
+      variable.dims = reinterpret_cast<TfLiteIntArray*>(&dims256);
+      variable.type = kTfLiteInt8;
+      TfLiteEvalTensor scalar = {};
+      scalar.data = constant->data;
+      scalar.dims = constant->dims;
+      scalar.type = constant->type;
+      TfLiteEvalTensor out = {};
+      out.data.int8 = result;
+      out.dims = reinterpret_cast<TfLiteIntArray*>(&dims256);
+      out.type = kTfLiteInt8;
+
+      EvalMulQuantizedReference(context, node, data,
+                                const1 ? &scalar : &variable,
+                                const1 ? &variable : &scalar, &out);
+      bool uniform = true;
+      for (int i = 1; i < 256; ++i) uniform = uniform && result[i] == result[0];
+      if (uniform) {
+        gplan::MarkUniformOutput(node->outputs->data[kMulOutputTensor],
+                                 node->inputs->data[const1 ? kMulInput2Tensor
+                                                           : kMulInput1Tensor],
+                                 result[0]);
+      }
+    }
+  }
+
+  if (input1 != nullptr) micro_context->DeallocateTempTfLiteTensor(input1);
+  if (input2 != nullptr) micro_context->DeallocateTempTfLiteTensor(input2);
+  if (output != nullptr) micro_context->DeallocateTempTfLiteTensor(output);
+}
+
+}  // namespace
+#endif  // GRAPH_OPT_ENABLE
+
+TfLiteStatus MulPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
+  TF_LITE_ENSURE_STATUS(MulPrepare(context, node));
+#if GRAPH_OPT_ENABLE
+  AnalyzeUniformOutput(context, node);
+  fastkernel::DeclareBinary(context, node);
+#endif
+  return kTfLiteOk;
+}
+
+TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
+  TFLITE_DCHECK(node->builtin_data != nullptr);
+  auto* params = reinterpret_cast<TfLiteMulParams*>(node->builtin_data);
+
+  TFLITE_DCHECK(node->user_data != nullptr);
+  const OpDataMul* data = static_cast<const OpDataMul*>(node->user_data);
+
+  const TfLiteEvalTensor* input1 =
+      tflite::micro::GetEvalInput(context, node, kMulInput1Tensor);
+  const TfLiteEvalTensor* input2 =
+      tflite::micro::GetEvalInput(context, node, kMulInput2Tensor);
+  TfLiteEvalTensor* output =
+      tflite::micro::GetEvalOutput(context, node, kMulOutputTensor);
+
+#if GRAPH_OPT_ENABLE
+  {
+    const int out_index = node->outputs->data[kMulOutputTensor];
+    int8_t value = 0;
+    if (output->type == kTfLiteInt8 && gplan::UniformOutput(out_index, &value)) {
+      memset(output->data.int8, value, gplan::NumElements(output->dims));
+      gplan::SetPeriod(out_index, 1);
+      return kTfLiteOk;
+    }
+    gplan::SetPeriod(out_index, 0);
+
+    fastops::Geometry geometry;
+    if (fastkernel::BinarySupported(input1, input2, output, &geometry)) {
+      // Same fields EvalMulQuantizedReference() fills in.
+      tflite::ArithmeticParams op_params = {};
+      op_params.quantized_activation_min = data->output_activation_min;
+      op_params.quantized_activation_max = data->output_activation_max;
+      op_params.input1_offset = -data->input1_zero_point;
+      op_params.input2_offset = -data->input2_zero_point;
+      op_params.output_offset = data->output_zero_point;
+      op_params.output_multiplier = data->output_multiplier;
+      op_params.output_shift = data->output_shift;
+      const fastops::MulOp f = {op_params};
+#if FAST_OPS_SELFCHECK
+      // The reference here is the kernel's own entry point, so a mistake in
+      // the parameter copy above would be caught too.
+      fastkernel::SelfCheck(
+          "MUL", out_index, f,
+          [&](const int8_t* a, const int8_t* b, int8_t* o, int n) {
+            struct {
+              int size;
+              int data[1];
+            } dims = {1, {n}};
+            TfLiteEvalTensor ta = {}, tb = {}, to = {};
+            ta.data.int8 = const_cast<int8_t*>(a);
+            tb.data.int8 = const_cast<int8_t*>(b);
+            to.data.int8 = o;
+            ta.dims = tb.dims = to.dims =
+                reinterpret_cast<TfLiteIntArray*>(&dims);
+            ta.type = tb.type = to.type = kTfLiteInt8;
+            EvalMulQuantizedReference(context, node, data, &ta, &tb, &to);
+          });
+#endif
+      fastkernel::RunBinary(context, node, input1, input2, output, f);
+      return kTfLiteOk;
+    }
+  }
+#endif  // GRAPH_OPT_ENABLE
+
+  switch (input1->type) {
+    case kTfLiteInt8:
+    case kTfLiteInt16:
+    case kTfLiteInt32:
+      EvalMulQuantizedReference(context, node, data, input1, input2, output);
+      break;
+    case kTfLiteFloat32:
+      EvalMulFloatReference(context, node, params, data, input1, input2,
+                            output);
+      break;
+    default:
+      MicroPrintf("Type %s (%d) not supported.",
+                  TfLiteTypeGetName(input1->type), input1->type);
+      return kTfLiteError;
+  }
+
+  return kTfLiteOk;
+}
+
+TfLiteRegistration Register_MUL() {
+  return tflite::micro::RegisterOp(MulInit, MulPrepareWithPlan, MulEval);
+}
+
+}  // namespace tflite

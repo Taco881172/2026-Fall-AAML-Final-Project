@@ -10,7 +10,10 @@ import re
 import sys
 from collections import defaultdict
 
-LINE = re.compile(r"@N (\S+) (\d+) (\S+) (\d+) ([0-9a-f]{8}) (\d+)")
+LINE = re.compile(r"@N (\S+) (\d+) (\S+) (\d+) ([0-9a-f]{8}|-{8}|~{8}) (\d+)")
+# Nodes the graph plan did not (fully) compute; their output is not compared.
+DEAD = "--------"     # skipped: nothing reads the output
+PARTIAL = "~~~~~~~~"  # only the leading rows are read, only those were computed
 
 
 def load(path):
@@ -53,16 +56,26 @@ def diff(ref_path, new_path):
         a, b = ref[label], new[label]
         first = None
         mismatches = 0
+        skipped = 0
+        partial = 0
         for node in sorted(a):
             if node not in b:
+                continue
+            if DEAD in (a[node][2], b[node][2]):
+                skipped += 1
+                continue
+            if PARTIAL in (a[node][2], b[node][2]):
+                partial += 1
                 continue
             if (a[node][0], a[node][2], a[node][3]) != (b[node][0], b[node][2], b[node][3]):
                 mismatches += 1
                 if first is None:
                     first = node
-        checked = len([n for n in a if n in b])
+        checked = len([n for n in a if n in b]) - skipped - partial
         if first is None:
-            print("%s: OK, %d nodes identical" % (label, checked))
+            note = ", %d skipped as dead" % skipped if skipped else ""
+            note += ", %d partial" % partial if partial else ""
+            print("%s: OK, %d nodes identical%s" % (label, checked, note))
         else:
             bad += 1
             print("%s: MISMATCH, %d of %d nodes differ; first is node %d" % (label, mismatches, checked, first))

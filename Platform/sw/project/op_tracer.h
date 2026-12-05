@@ -52,6 +52,7 @@ class OpTracer : public tflite::MicroProfilerInterface {
   uint64_t cycles_[kMaxNodes];
   uint32_t sum_[kMaxNodes];
   uint32_t bytes_[kMaxNodes];
+  uint8_t dead_[kMaxNodes];
 };
 
 #endif  // PLATFORM_SW_PROJECT_OP_TRACER_H_

@@ -15,6 +15,10 @@ limitations under the License.
 
 #include "tensorflow/lite/kernels/internal/reference/batch_matmul.h"
 
+#include <string.h>
+
+#include "graph_plan.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -465,6 +469,9 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 // where output is a C X A column-oriented, which is equivalent to
 // A X C row-oriented.
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  if (gplan::IsDead(context, node)) return kTfLiteOk;  // nobody reads it
+#endif  // GRAPH_OPT_ENABLE
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;
@@ -532,10 +539,55 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
           tflite::micro::GetTensorShape(output),
           tflite::micro::GetTensorData<float>(output));
       break;
-    case kTfLiteInt8:
+    case kTfLiteInt8: {
+#if GRAPH_OPT_ENABLE
+      const int out_index = node->outputs->data[kOutputTensor];
+      gplan::SetPeriod(out_index, 0);
+      gplan::SetGroupRep(out_index, 0, 0);
+      if (!adj_x) {
+        // LHS is row-major [..., A, B]; lhs_shape is its swapped view
+        // [..., B, A]. If the LHS repeats with a period that divides B, all
+        // A rows of each matrix are the same row, so every output row of a
+        // matrix is the same too: compute one row per matrix and fan it out.
+        static int8_t one_row[4096];
+        const int rank = lhs_shape.DimensionsCount();
+        const int rows_a = lhs_shape.Dims(rank - 1);
+        const int cols_b = lhs_shape.Dims(rank - 2);
+        const RuntimeShape out_shape = tflite::micro::GetTensorShape(output);
+        const int out_rank = out_shape.DimensionsCount();
+        const int cols_c = out_shape.Dims(out_rank - 1);
+        const size_t out_total = static_cast<size_t>(out_shape.FlatSize());
+        const uint32_t p = gplan::Period(node->inputs->data[kInputLhsTensor]);
+        if (p > 0 && cols_b % static_cast<int>(p) == 0 && rows_a > 1 &&
+            out_shape.Dims(out_rank - 2) == rows_a &&
+            out_total / rows_a <= sizeof(one_row)) {
+          RuntimeShape lhs_one(lhs_shape);
+          lhs_one.SetDim(rank - 1, 1);
+          RuntimeShape out_one(out_shape);
+          out_one.SetDim(out_rank - 2, 1);
+          TfLiteEvalTensor out_tensor = *output;
+          out_tensor.data.int8 = one_row;
+          TF_LITE_ENSURE_OK(
+              context, EvalInt8(context, *op_data, lhs_one, *lhs_tensor,
+                                rhs_shape, *rhs_tensor, out_one, &out_tensor));
+          int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
+          const size_t matrices = out_total / rows_a / cols_c;
+          for (size_t m = 0; m < matrices; ++m) {
+            for (int a = 0; a < rows_a; ++a) {
+              memcpy(out + (m * rows_a + a) * cols_c, one_row + m * cols_c,
+                     static_cast<size_t>(cols_c));
+            }
+          }
+          gplan::SetGroupRep(out_index, static_cast<uint32_t>(cols_c),
+                             static_cast<uint32_t>(rows_a));
+          return kTfLiteOk;
+        }
+      }
+#endif  // GRAPH_OPT_ENABLE
       return EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
                       *rhs_tensor, tflite::micro::GetTensorShape(output),
                       output);
+    }
     case kTfLiteInt16:
       return EvalInt16(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
                        *rhs_tensor, tflite::micro::GetTensorShape(output),
