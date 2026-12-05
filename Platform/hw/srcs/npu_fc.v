@@ -23,6 +23,19 @@
 //   sum w*(x+off) = sum w*x + off * sum w      (sum w is tracked per row)
 //
 // All pointers must be 4-byte aligned, accum and outc multiples of 4.
+//
+// Element-wise mode (OP_MODE != 0), one element per cycle, rows x cols:
+//   ADD / SUB / SQDIFF   y = requant( f( tab1[a], tab2[b] ) )
+//   MUL                  y = requant( (a + off1) * (b + off2) )
+//   ROWSUM               rsum[r] = sum_c a[r][c]          (no y)
+// The requantisation, Y store and write-back are the ones used by FC.
+// Each operand comes from one of four places:
+//   STREAM  a full rows x cols tensor read from memory while computing
+//   STORE   a full tensor loaded into the X store first
+//   ROW     one value per row,    written by the CPU into rowvec
+//   COL     one value per column, written by the CPU into colvec
+// tab1/tab2 (256 x 32 bit) are written by the CPU: they hold the per-operand
+// fixed-point scaling of ADD/SUB/SQDIFF, computed with the TFLM routine.
 //////////////////////////////////////////////////////////////////////////////////
 
 module npu_xram (
@@ -71,8 +84,16 @@ module npu_fc (
 
     // configuration registers (written one per custom instruction)
     input             cfg_we,
-    input      [3:0]  cfg_idx,
+    input      [4:0]  cfg_idx,
     input      [31:0] cfg_data,
+    // small memories written by the CPU: 0 rowvec, 1 colvec, 2 tab1, 3 tab2
+    input             vec_we,
+    input      [1:0]  vec_sel,
+    input      [9:0]  vec_idx,
+    input      [31:0] vec_data,
+    // row sums of the last ROWSUM
+    input      [6:0]  rs_idx,
+    output     [31:0] rs_data,
     // start a block; load_x = 1 reads x into the X store first
     input             start,
     input             start_load_x,
@@ -105,18 +126,29 @@ module npu_fc (
     // ------------------------------------------------------------------
     // configuration
     // ------------------------------------------------------------------
-    localparam CFG_X_PTR = 4'd0,  CFG_W_PTR = 4'd1,   CFG_B_PTR = 4'd2,
-               CFG_Y_PTR = 4'd3,  CFG_ROWS = 4'd4,    CFG_ACCUM = 4'd5,
-               CFG_OUTC = 4'd6,   CFG_YSTRIDE = 4'd7, CFG_IN_OFF = 4'd8,
-               CFG_MULT = 4'd9,   CFG_RSHIFT = 4'd10, CFG_OUT_OFF = 4'd11,
-               CFG_ACT_MIN = 4'd12, CFG_ACT_MAX = 4'd13,
-               CFG_X_BEATS = 4'd14, CFG_W_BEATS = 4'd15;
+    localparam CFG_X_PTR = 5'd0,  CFG_W_PTR = 5'd1,   CFG_B_PTR = 5'd2,
+               CFG_Y_PTR = 5'd3,  CFG_ROWS = 5'd4,    CFG_ACCUM = 5'd5,
+               CFG_OUTC = 5'd6,   CFG_YSTRIDE = 5'd7, CFG_IN_OFF = 5'd8,
+               CFG_MULT = 5'd9,   CFG_RSHIFT = 5'd10, CFG_OUT_OFF = 5'd11,
+               CFG_ACT_MIN = 5'd12, CFG_ACT_MAX = 5'd13,
+               CFG_X_BEATS = 5'd14, CFG_W_BEATS = 5'd15,
+               CFG_OP_MODE = 5'd16, CFG_SEL_A = 5'd17, CFG_SEL_B = 5'd18,
+               CFG_MUL_OFF1 = 5'd19, CFG_MUL_OFF2 = 5'd20;
+
+    localparam OP_FC = 3'd0, OP_ADD = 3'd1, OP_SUB = 3'd2, OP_SQDIFF = 3'd3,
+               OP_MUL = 3'd4, OP_ROWSUM = 3'd5;
+    localparam SEL_STREAM = 2'd0, SEL_STORE = 2'd1, SEL_ROW = 2'd2,
+               SEL_COL = 2'd3;
 
     reg [31:0] x_ptr, w_ptr, b_ptr, y_ptr;
     reg [7:0]  rows;                 // 1..125
     reg [11:0] accum;                // bytes per weight row, multiple of 4, <= 2048
     reg [11:0] accum_m1;             // accum - 1, registered for the stream compare
     reg [9:0]  outc;                 // output channels in this block, multiple of 4, <= 512
+    reg [9:0]  outc_m1;              // (element-wise: outc is the column count)
+    reg [2:0]  op_mode;
+    reg [1:0]  sel_a, sel_b;
+    reg signed [8:0] mul_off1, mul_off2;
     reg [31:0] y_stride;             // bytes between consecutive y rows
     reg signed [8:0]  in_off;
     reg [31:0] out_mult;             // 0 .. 2^31-1
@@ -137,7 +169,15 @@ module npu_fc (
                     accum    <= cfg_data[11:0];
                     accum_m1 <= cfg_data[11:0] - 12'd1;
                 end
-                CFG_OUTC:    outc       <= cfg_data[9:0];
+                CFG_OUTC: begin
+                    outc    <= cfg_data[9:0];
+                    outc_m1 <= cfg_data[9:0] - 10'd1;
+                end
+                CFG_OP_MODE:  op_mode  <= cfg_data[2:0];
+                CFG_SEL_A:    sel_a    <= cfg_data[1:0];
+                CFG_SEL_B:    sel_b    <= cfg_data[1:0];
+                CFG_MUL_OFF1: mul_off1 <= cfg_data[8:0];
+                CFG_MUL_OFF2: mul_off2 <= cfg_data[8:0];
                 CFG_YSTRIDE: y_stride   <= cfg_data;
                 CFG_IN_OFF:  in_off     <= cfg_data[8:0];
                 CFG_MULT:    out_mult   <= cfg_data;
@@ -147,6 +187,7 @@ module npu_fc (
                 CFG_ACT_MAX: act_max    <= cfg_data[7:0];
                 CFG_X_BEATS: x_beats    <= cfg_data[19:0];
                 CFG_W_BEATS: w_beats    <= cfg_data[19:0];
+                default: ;
             endcase
         end
     end
@@ -155,7 +196,7 @@ module npu_fc (
     // main sequencer
     // ------------------------------------------------------------------
     localparam S_IDLE = 3'd0, S_BIAS = 3'd1, S_XLOAD = 3'd2, S_WSTREAM = 3'd3,
-               S_WFIN = 3'd4, S_YWRITE = 3'd5, S_DONE = 3'd6;
+               S_WFIN = 3'd4, S_YWRITE = 3'd5, S_DONE = 3'd6, S_EW = 3'd7;
     reg [2:0] state;
     reg       load_x_r;
     assign busy = (state != S_IDLE);
@@ -233,7 +274,8 @@ module npu_fc (
     wire        bs_valid = (bcnt != 3'd0);
     wire [7:0]  bs_data  = hold[7:0];
     wire        bs_take;              // set by the active consumer
-    wire        ser_phase = (state == S_XLOAD) || (state == S_WSTREAM);
+    wire        ser_phase = (state == S_XLOAD) || (state == S_WSTREAM) ||
+                            (state == S_EW);
     assign beat_ready = (state == S_BIAS) ? 1'b1
                       : ser_phase ? ((bcnt == 3'd0) || (bcnt == 3'd1 && bs_take))
                       : 1'b0;
@@ -304,7 +346,13 @@ module npu_fc (
     wire        w_last = ({1'b0, wd} == accum_m1);
     reg         fin_pending;              // a finished row is not requantised yet
     wire        w_take = (state == S_WSTREAM) && bs_valid && !(w_last && fin_pending);
-    assign bs_take = x_take || w_take;
+    // element-wise issue (declared here, defined further down)
+    wire        ew_mode   = (op_mode != OP_FC);
+    wire        ew_stream = (op_mode == OP_ROWSUM) || (sel_a == SEL_STREAM) ||
+                            (sel_b == SEL_STREAM);
+    reg         e_active;
+    wire        e_take = (state == S_EW) && e_active && (!ew_stream || bs_valid);
+    assign bs_take = x_take || w_take || (e_take && ew_stream);
 
     // p0: byte taken; p1: X store output valid
     reg        p0_v, p0_first, p0_last;
@@ -342,12 +390,16 @@ module npu_fc (
 
     wire [7:0]         xq  [0:LANES-1];
     wire signed [31:0] acc [0:LANES-1];
+    // the X store is read by column: the weight column for FC, the element
+    // column in element-wise mode
+    (* max_fanout = 32 *) reg [10:0] e0_c_rd;
+    wire [10:0] x_raddr = ew_mode ? e0_c_rd : p0_d;
     genvar gi;
     generate
         for (gi = 0; gi < LANES; gi = gi + 1) begin : lane
             npu_xram u_xram (
                 .clk(clk), .we(xw_en && xw_onehot[gi]), .waddr(xw_addr),
-                .wdata(xw_data), .raddr(p0_d), .rdata(xq[gi]));
+                .wdata(xw_data), .raddr(x_raddr), .rdata(xq[gi]));
             npu_mac_lane u_mac (
                 .clk(clk), .x(xq[gi]), .w(p1_w), .v(p1_v), .first(p1_first),
                 .acc(acc[gi]));
@@ -379,6 +431,132 @@ module npu_fc (
             assign shadow_w[gi] = sh;
         end
     endgenerate
+
+    // ------------------------------------------------------------------
+    // element-wise mode
+    // ------------------------------------------------------------------
+    // small memories written by the CPU
+    reg [31:0] rowvec [0:31];        // 4 row values per word
+    reg [31:0] colvec [0:127];       // 4 column values per word
+    (* ram_style = "block" *) reg [31:0] tab1 [0:255];
+    (* ram_style = "block" *) reg [31:0] tab2 [0:255];
+    reg [31:0] rsum [0:127];
+    assign rs_data = rsum[rs_idx];
+
+    always @(posedge clk) begin
+        if (vec_we && vec_sel == 2'd0) rowvec[vec_idx[4:0]] <= vec_data;
+        if (vec_we && vec_sel == 2'd1) colvec[vec_idx[6:0]] <= vec_data;
+    end
+
+    // element counters
+    reg        e_start;              // one-cycle pulse from the sequencer
+    reg [6:0]  er;
+    reg [8:0]  ec;
+    wire       e_row_last = (ec == outc_m1[8:0]);
+    wire       e_last     = e_row_last && ({1'b0, er} + 8'd1 == rows);
+    reg signed [31:0] rs_acc;
+    wire signed [31:0] rs_next = rs_acc + {{24{bs_data[7]}}, bs_data};
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            e_active <= 1'b0;
+        end else if (e_start) begin
+            e_active <= 1'b1;
+        end else if (e_take && e_last) begin
+            e_active <= 1'b0;
+        end
+    end
+    always @(posedge clk) begin
+        if (e_start) begin
+            er     <= 7'd0;
+            ec     <= 9'd0;
+            rs_acc <= 32'sd0;
+        end else if (e_take) begin
+            if (e_row_last) begin
+                ec <= 9'd0;
+                er <= er + 7'd1;
+            end else begin
+                ec <= ec + 9'd1;
+            end
+            if (op_mode == OP_ROWSUM) begin
+                rs_acc <= e_row_last ? 32'sd0 : rs_next;
+            end
+        end
+        if (e_take && op_mode == OP_ROWSUM && e_row_last) rsum[er] <= rs_next;
+    end
+
+    // e0: element taken        e1: X store / rowvec / colvec read
+    // e2: store byte selected  e3: operands a, b
+    // e4: tables read          e5: combine         e6: value for requant
+    reg        e0_v, e1_v, e2_v, e3_v, e4_v, e5_v, e6_v;
+    reg [6:0]  e0_r, e1_r, e2_r, e3_r, e4_r, e5_r, e6_r;
+    reg [8:0]  e0_c, e1_c, e2_c, e3_c, e4_c, e5_c, e6_c;
+    reg [7:0]  e0_s, e1_s, e2_s;                 // stream byte
+    reg [7:0]  e1_rowb, e2_rowb, e1_colb, e2_colb, e2_st;
+    reg [7:0]  e3_a, e3_b;
+    reg signed [31:0] ta_q, tb_q;
+    reg signed [9:0]  e4_ma, e4_mb;
+    reg signed [31:0] e5_add, e5_sub;
+    reg signed [19:0] e5_mul;
+    reg signed [31:0] e6_x;
+
+    wire [31:0] rowvec_w = rowvec[e0_r[6:2]];
+    wire [31:0] colvec_w = colvec[e0_c[8:2]];
+    wire [7:0]  sel_a_byte = (sel_a == SEL_STREAM) ? e2_s
+                           : (sel_a == SEL_STORE)  ? e2_st
+                           : (sel_a == SEL_ROW)    ? e2_rowb : e2_colb;
+    wire [7:0]  sel_b_byte = (sel_b == SEL_STREAM) ? e2_s
+                           : (sel_b == SEL_STORE)  ? e2_st
+                           : (sel_b == SEL_ROW)    ? e2_rowb : e2_colb;
+    wire signed [17:0] sq_in  = e5_sub[17:0];    // |tab1 - tab2| < 2^17
+    wire signed [35:0] sq_out = sq_in * sq_in;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            e0_v <= 1'b0; e1_v <= 1'b0; e2_v <= 1'b0; e3_v <= 1'b0;
+            e4_v <= 1'b0; e5_v <= 1'b0; e6_v <= 1'b0;
+        end else begin
+            e0_v <= e_take && (op_mode != OP_ROWSUM);
+            e1_v <= e0_v; e2_v <= e1_v; e3_v <= e2_v;
+            e4_v <= e3_v; e5_v <= e4_v; e6_v <= e5_v;
+        end
+    end
+    always @(posedge clk) begin
+        e0_r <= er;  e0_c <= ec;  e0_s <= bs_data;  e0_c_rd <= {2'b00, ec};
+
+        e1_r <= e0_r;  e1_c <= e0_c;  e1_s <= e0_s;
+        e1_rowb <= rowvec_w[8 * e0_r[1:0] +: 8];
+        e1_colb <= colvec_w[8 * e0_c[1:0] +: 8];
+
+        e2_r <= e1_r;  e2_c <= e1_c;  e2_s <= e1_s;
+        e2_rowb <= e1_rowb;  e2_colb <= e1_colb;
+        e2_st <= xq[e1_r];
+
+        e3_r <= e2_r;  e3_c <= e2_c;
+        e3_a <= sel_a_byte;
+        e3_b <= sel_b_byte;
+
+        if (vec_we && vec_sel == 2'd2) tab1[vec_idx[7:0]] <= vec_data;
+        if (vec_we && vec_sel == 2'd3) tab2[vec_idx[7:0]] <= vec_data;
+        ta_q  <= tab1[e3_a];
+        tb_q  <= tab2[e3_b];
+        e4_ma <= {{2{e3_a[7]}}, e3_a} + {mul_off1[8], mul_off1};
+        e4_mb <= {{2{e3_b[7]}}, e3_b} + {mul_off2[8], mul_off2};
+        e4_r  <= e3_r;  e4_c <= e3_c;
+
+        e5_add <= ta_q + tb_q;
+        e5_sub <= ta_q - tb_q;
+        e5_mul <= e4_ma * e4_mb;
+        e5_r   <= e4_r;  e5_c <= e4_c;
+
+        e6_x <= (op_mode == OP_ADD)    ? e5_add
+              : (op_mode == OP_SUB)    ? e5_sub
+              : (op_mode == OP_SQDIFF) ? sq_out[31:0]
+              : {{12{e5_mul[19]}}, e5_mul};
+        e6_r <= e5_r;  e6_c <= e5_c;
+    end
+    wire ew_busy = e_active || e_start || e0_v || e1_v || e2_v || e3_v ||
+                   e4_v || e5_v || e6_v;
 
     // requantisation pipeline
     reg               q0_v;
@@ -432,7 +610,7 @@ module npu_fc (
                 end
             end
 
-            q0_v <= ser_active;
+            q0_v <= ew_mode ? e6_v : ser_active;
             if (ser_active) begin
                 if (ser_t + 8'd1 == rows) begin
                     ser_active  <= 1'b0;
@@ -455,9 +633,9 @@ module npu_fc (
         off_prod   <= in_off * cap_sw;
         row_const  <= cap_bias + {{3{off_prod[28]}}, off_prod};
 
-        q0_x  <= shadow_w[0] + row_const;
-        q0_t  <= ser_t[6:0];
-        q0_oc <= cap_oc[8:0];
+        q0_x  <= ew_mode ? e6_x : (shadow_w[0] + row_const);
+        q0_t  <= ew_mode ? e6_r : ser_t[6:0];
+        q0_oc <= ew_mode ? e6_c : cap_oc[8:0];
 
         // SaturatingRoundingDoublingHighMul(x, mult), mult >= 0
         q1_p <= q0_x * mult_s;        q1_t <= q0_t; q1_oc <= q0_oc;
@@ -596,21 +774,36 @@ module npu_fc (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state <= S_IDLE;
-            done  <= 1'b0;
-            rd_go <= 1'b0;
-            yw_go <= 1'b0;
+            state   <= S_IDLE;
+            done    <= 1'b0;
+            rd_go   <= 1'b0;
+            yw_go   <= 1'b0;
+            e_start <= 1'b0;
         end else begin
-            done  <= 1'b0;
-            rd_go <= 1'b0;
-            yw_go <= 1'b0;
+            done    <= 1'b0;
+            rd_go   <= 1'b0;
+            yw_go   <= 1'b0;
+            e_start <= 1'b0;
             case (state)
                 S_IDLE: if (start) begin
                     load_x_r <= start_load_x;
-                    rd_base  <= b_ptr;
-                    rd_total <= {10'd0, outc};          // one 32-bit bias per channel
-                    rd_go    <= 1'b1;
-                    state    <= S_BIAS;
+                    if (!ew_mode) begin
+                        rd_base  <= b_ptr;
+                        rd_total <= {10'd0, outc};      // one 32-bit bias per channel
+                        rd_go    <= 1'b1;
+                        state    <= S_BIAS;
+                    end else if (start_load_x) begin    // STORE operand first
+                        rd_base  <= x_ptr;
+                        rd_total <= x_beats;
+                        rd_go    <= 1'b1;
+                        state    <= S_XLOAD;
+                    end else begin
+                        rd_base  <= w_ptr;              // STREAM operand, if any
+                        rd_total <= w_beats;
+                        rd_go    <= ew_stream;
+                        e_start  <= 1'b1;
+                        state    <= S_EW;
+                    end
                 end
                 S_BIAS: if (rd_done) begin
                     if (load_x_r) begin
@@ -630,8 +823,20 @@ module npu_fc (
                 S_XLOAD: if (r_state == R_IDLE && !rd_go && !bs_valid && !xw_en) begin
                     rd_base  <= w_ptr;
                     rd_total <= w_beats;
-                    rd_go    <= 1'b1;
-                    state    <= S_WSTREAM;
+                    if (ew_mode) begin
+                        rd_go   <= ew_stream;
+                        e_start <= 1'b1;
+                        state   <= S_EW;
+                    end else begin
+                        rd_go <= 1'b1;
+                        state <= S_WSTREAM;
+                    end
+                end
+                // element-wise: all elements issued and the stream fully used
+                S_EW: if (!e_active && !e_start && r_state == R_IDLE && !rd_go &&
+                          !bs_valid) begin
+                    drain <= 5'd24;
+                    state <= S_WFIN;
                 end
                 S_WSTREAM: if (r_state == R_IDLE && !rd_go && !bs_valid) begin
                     drain <= 5'd24;
@@ -641,10 +846,12 @@ module npu_fc (
                     // every row has been captured and requantised once nothing
                     // is pending and the pipelines have had time to drain
                     if (fin_pending || ser_active || ser_wait != 2'd0 ||
-                        p0_v || p1_v || p2_v || p3_v || p4_cap) begin
+                        p0_v || p1_v || p2_v || p3_v || p4_cap || ew_busy) begin
                         drain <= 5'd24;
                     end else if (drain != 5'd0) begin
                         drain <= drain - 5'd1;
+                    end else if (op_mode == OP_ROWSUM) begin
+                        state <= S_DONE;                // nothing to write back
                     end else begin
                         yw_go <= 1'b1;
                         state <= S_YWRITE;

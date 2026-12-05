@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include "graph_plan.h"
+#include "npu_api.h"
 #include "tensorflow/lite/c/builtin_op_data.h"
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
@@ -307,10 +308,23 @@ TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
           const int32_t output_zero_point = op_data->output_zp;
           const float scale = op_data->input_scale / op_data->output_scale;
           const float bias = -input_zero_point * scale;
+          // Row sums: on the NPU for big tensors, otherwise right here.
+          static int32_t npu_sums[NPU_EW_MAX_ROWS];
+          bool sums_from_npu = false;
+#if NPU_ENABLE
+          if (rows * cols >= 4096 && npu_rowsum_supported(in, rows, cols)) {
+            npu_rowsum(in, rows, cols, npu_sums);
+            sums_from_npu = true;
+          }
+#endif
           for (int r = 0; r < rows; ++r) {
             int32_t sum = 0;
-            for (int c = 0; c < cols; ++c) sum += in[c];
-            in += cols;
+            if (sums_from_npu) {
+              sum = npu_sums[r];
+            } else {
+              for (int c = 0; c < cols; ++c) sum += in[c];
+              in += cols;
+            }
             if (same_quantization) {
               out[r] = static_cast<int8_t>(
                   sum / static_cast<int32_t>(num_elements_in_axis));

@@ -12,7 +12,7 @@
 // Built a second time as host_cosim (-DHOST_COSIM): the NPU kernels are
 // enabled and every custom instruction runs on the Verilated hw/srcs/NPU.v.
 //   host_cosim <model.tflite> [...] [--selftest N] [--selftest-fc N]
-//              [--axi-latency C] [--axi-stall PERCENT]
+//              [--selftest-ew N] [--axi-latency C] [--axi-stall PERCENT]
 
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +32,7 @@
 #include "tflm_ops.h"
 
 #ifdef HOST_COSIM
+#include "fast_ops.h"
 #include "npu_api.h"
 #include "npu_cosim.h"
 uint64_t host_mcycle64(void) { return npu_cosim_cycles(); }
@@ -335,6 +336,145 @@ int NpuFcSelfTest(int count) {
   npu_cosim_finish();
   return fail == 0 ? 0 : 1;
 }
+// Random element-wise jobs (ADD / SUB / SQUARED_DIFFERENCE / MUL with every
+// operand layout, and ROWSUM) against the software fast path, which is itself
+// checked against the reference kernels for all 65536 input pairs.
+int NpuEwSelfTest(int count) {
+  static int8_t pool_1[125 * 512 + 8192];
+  static int8_t pool_2[125 * 512 + 8192];
+  static int8_t pool_y[125 * 512 + 8192];
+  static int8_t want[125 * 512];
+  static int32_t sums[125];
+  const int kGuard = 96;
+  static const char* kNames[] = {"", "ADD", "SUB", "SQDIFF", "MUL", "ROWSUM"};
+  int fail = 0;
+  for (int t = 0; t < count && fail < 5; ++t) {
+    const int op = 1 + (int)(Rng() % 5u);
+    int rows = (Rng() & 7u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
+    int cols = (Rng() & 7u) == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));
+    int8_t* a = pool_1 + 4 * (Rng() % 1024u);
+    int8_t* b = pool_2 + 4 * (Rng() % 1024u);
+    int8_t* y = pool_y + kGuard + 4 * (Rng() % 1000u);
+    for (int i = 0; i < rows * cols; ++i) {
+      a[i] = (int8_t)Rng();
+      b[i] = (int8_t)Rng();
+    }
+
+    if (op == NPU_OP_ROWSUM) {
+      npu_rowsum(a, rows, cols, sums);
+      for (int r = 0; r < rows; ++r) {
+        int32_t s = 0;
+        for (int c = 0; c < cols; ++c) s += a[r * cols + c];
+        if (s != sums[r]) {
+          ++fail;
+          printf("selftest-ew FAIL ROWSUM rows=%d cols=%d row %d want=%d "
+                 "got=%d\n", rows, cols, r, (int)s, (int)sums[r]);
+          break;
+        }
+      }
+      continue;
+    }
+
+    // Operand layouts: 1 full, 2 per row, 3 per column.
+    static const int kKinds[7][2] = {{1, 1}, {1, 1}, {1, 2}, {1, 3},
+                                     {2, 1}, {3, 1}, {2, 3}};
+    const int* kinds = kKinds[Rng() % 7u];
+
+    tflite::ArithmeticParams p = {};
+    p.input1_offset = (int32_t)(Rng() % 257u) - 128;
+    p.input2_offset = (int32_t)(Rng() % 257u) - 128;
+    p.output_offset = (int32_t)(Rng() % 256u) - 128;
+    p.quantized_activation_min = -128;
+    p.quantized_activation_max = 127;
+    if ((Rng() & 3u) == 0) {
+      p.quantized_activation_min = -128 + (int32_t)(Rng() % 100u);
+      p.quantized_activation_max = 127 - (int32_t)(Rng() % 100u);
+    }
+    p.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+    if (op == NPU_OP_MUL) {
+      p.output_shift = -(int)(Rng() % 12u);
+    } else {
+      p.left_shift = op == NPU_OP_SQDIFF ? 7 : 20;
+      p.input1_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      p.input2_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      p.input1_shift = -(int)(Rng() % 3u);
+      p.input2_shift = -(int)(Rng() % 3u);
+      p.output_shift = op == NPU_OP_SQDIFF ? -(int)(Rng() % 20u)
+                                           : -(14 + (int)(Rng() % 8u));
+    }
+
+    fastops::Geometry g;
+    g.rows = rows;
+    g.cols = cols;
+    g.kind1 = static_cast<fastops::Kind>(kinds[0]);
+    g.kind2 = static_cast<fastops::Kind>(kinds[1]);
+
+    NpuEwJob j;
+    j.op = op;
+    j.in1 = a;
+    j.kind1 = kinds[0];
+    j.in2 = b;
+    j.kind2 = kinds[1];
+    j.out = y;
+    j.rows = rows;
+    j.cols = cols;
+    j.table1 = nullptr;
+    j.table2 = nullptr;
+    j.mul_off1 = 0;
+    j.mul_off2 = 0;
+    j.output_multiplier = p.output_multiplier;
+    j.output_shift = p.output_shift;
+    j.output_offset = p.output_offset;
+    j.activation_min = p.quantized_activation_min;
+    j.activation_max = p.quantized_activation_max;
+
+    fastops::ScaleTables tables;
+    if (op == NPU_OP_MUL) {
+      const fastops::MulOp f = {p};
+      fastops::Run(g, rows, a, false, b, false, want, f);
+      j.mul_off1 = p.input1_offset;
+      j.mul_off2 = p.input2_offset;
+    } else {
+      fastops::BuildScaleTables(p, &tables);
+      const fastops::AddLike f = {
+          p, tables,
+          op == NPU_OP_ADD ? fastops::kAdd
+                           : (op == NPU_OP_SUB ? fastops::kSub
+                                               : fastops::kSquaredDifference)};
+      fastops::Run(g, rows, a, false, b, false, want, f);
+      j.table1 = tables.t1;
+      j.table2 = tables.t2;
+    }
+    if (!npu_ew_supported(j)) {
+      printf("selftest-ew: generated an unsupported job\n");
+      return 1;
+    }
+    memset(pool_y, 0x5A, sizeof(pool_y));
+    npu_ew_run(j);
+
+    const int n = rows * cols;
+    int bad = memcmp(y, want, (size_t)n) != 0;
+    for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y); ++q) {
+      if ((q < y || q >= y + n) && *q != 0x5A) bad = 2;
+    }
+    if (bad) {
+      ++fail;
+      int first = 0;
+      while (first < n && y[first] == want[first]) ++first;
+      printf("selftest-ew FAIL (%s): %s rows=%d cols=%d kinds=%d,%d first bad "
+             "index %d (row %d, col %d) want=%d got=%d\n",
+             bad == 2 ? "wrote outside the output" : "wrong value", kNames[op],
+             rows, cols, kinds[0], kinds[1], first, first / cols, first % cols,
+             first < n ? want[first] : 0, first < n ? y[first] : 0);
+    }
+  }
+  printf("[cosim] selftest-ew: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
+         count, fail == 0 ? "ALL PASS" : "FAIL",
+         (unsigned long long)npu_cosim_cycles(),
+         (unsigned long long)npu_cosim_write_beats());
+  npu_cosim_finish();
+  return fail == 0 ? 0 : 1;
+}
 #endif  // HOST_COSIM
 
 }  // namespace
@@ -353,6 +493,7 @@ int main(int argc, char** argv) {
   int until_node = -1;
   int selftest = 0;
   int selftest_fc = 0;
+  int selftest_ew = 0;
   bool trace = true;
 #ifdef HOST_COSIM
   NpuCosimConfig cosim_cfg;
@@ -378,6 +519,8 @@ int main(int argc, char** argv) {
       selftest = atoi(argv[++i]);
     } else if (a == "--selftest-fc" && i + 1 < argc) {
       selftest_fc = atoi(argv[++i]);
+    } else if (a == "--selftest-ew" && i + 1 < argc) {
+      selftest_ew = atoi(argv[++i]);
     } else if (a == "--axi-latency" && i + 1 < argc) {
       cosim_cfg.ar_latency = atoi(argv[++i]);
     } else if (a == "--axi-stall" && i + 1 < argc) {
@@ -394,6 +537,7 @@ int main(int argc, char** argv) {
   npu_cosim_configure(cosim_cfg);
   if (selftest > 0) return NpuSelfTest(selftest);
   if (selftest_fc > 0) return NpuFcSelfTest(selftest_fc);
+  if (selftest_ew > 0) return NpuEwSelfTest(selftest_ew);
 #endif
 
   // Load the flatbuffer (16-byte aligned, like g_model on the board).

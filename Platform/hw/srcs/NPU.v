@@ -8,6 +8,10 @@
 //   funct3 = 5  FC_CFG        rs1 = register index, rs2 = value      (npu_fc.v)
 //   funct3 = 6  FC_START      rs1[0] = load x into the X store first
 //                             returns 0 when the block has been written back
+//   funct3 = 7  VEC           funct7[0] = 0: write a small memory,
+//                               rs1[11:10] = 0 rowvec, 1 colvec, 2 tab1, 3 tab2
+//                               rs1[9:0] = word index, rs2 = data
+//                             funct7[0] = 1: returns row sum rs1[6:0]
 //
 // Only one engine is ever active (every instruction blocks the CPU until
 // NPU_done), so the AXI master signals are simply switched between them.
@@ -83,11 +87,14 @@ module NPU (
     localparam F_DOT_RUN     = 3'd4;
     localparam F_FC_CFG      = 3'd5;
     localparam F_FC_START    = 3'd6;
+    localparam F_VEC         = 3'd7;
 
     wire [2:0] f3     = funct3_i[2:0];
     wire is_dot       = (f3 == F_DOT_SET_PTR) || (f3 == F_DOT_RUN);
     wire is_fc_cfg    = (f3 == F_FC_CFG);
     wire is_fc_start  = (f3 == F_FC_START);
+    wire is_vec       = (f3 == F_VEC);
+    wire [31:0] rs_data;
 
     // matrix-engine wires (declared first: fc_busy steers the AXI sharing)
     wire        fc_busy;
@@ -131,7 +138,10 @@ module NPU (
     // ------------------------------------------------------------------
     npu_fc u_fc (
         .clk(clk), .rst_n(rst_n),
-        .cfg_we(NPU_start && is_fc_cfg), .cfg_idx(rs1_i[3:0]), .cfg_data(rs2_i),
+        .cfg_we(NPU_start && is_fc_cfg), .cfg_idx(rs1_i[4:0]), .cfg_data(rs2_i),
+        .vec_we(NPU_start && is_vec && !funct7_i[0]), .vec_sel(rs1_i[11:10]),
+        .vec_idx(rs1_i[9:0]), .vec_data(rs2_i),
+        .rs_idx(rs1_i[6:0]), .rs_data(rs_data),
         .start(NPU_start && is_fc_start), .start_load_x(rs1_i[0]),
         .busy(fc_busy), .done(fc_done),
         .m_araddr(fc_araddr), .m_arlen(fc_arlen), .m_arvalid(fc_arvalid),
@@ -179,7 +189,7 @@ module NPU (
     // ------------------------------------------------------------------
     // completion: one registered NPU_done pulse per instruction
     // ------------------------------------------------------------------
-    // Instructions that finish at once: FC_CFG and any unknown funct3.
+    // Instructions that finish at once: FC_CFG, VEC and any unknown funct3.
     wire quick = NPU_start && !is_dot && !is_fc_start;
 
     always @(posedge clk or negedge rst_n) begin
@@ -190,7 +200,7 @@ module NPU (
             NPU_done <= dot_done || fc_done || quick;
             if (dot_done)     NPU_out <= dot_out;
             else if (fc_done) NPU_out <= 32'd0;
-            else if (quick)   NPU_out <= 32'd0;
+            else if (quick)   NPU_out <= (is_vec && funct7_i[0]) ? rs_data : 32'd0;
         end
     end
 endmodule
