@@ -10,7 +10,7 @@
 #   make dump            public cases, dump every node output -> build/host/dump
 #   make opt-check       golden vs opt on public + 30 random cases, node by node
 #   make cosim           build build/host/host_cosim
-#   make cosim-selftest  20000 random dot products, RTL vs C (with AXI stalls)
+#   make cosim-selftest  random dot products and FC jobs, RTL vs C (with AXI stalls)
 #   make cosim-quick     sample 0 up to node 35 (4 FC + 2 BMM), diff vs golden
 #   make cosim-full      all public cases through the RTL, diff vs golden
 #   make clean
@@ -155,6 +155,8 @@ cosim:
 cosim-selftest: cosim
 	$(COSIM_BIN) $(MODEL) --selftest 20000
 	$(COSIM_BIN) $(MODEL) --selftest 20000 --seed 7 --axi-stall 30
+	$(COSIM_BIN) $(MODEL) --selftest-fc 40
+	$(COSIM_BIN) $(MODEL) --selftest-fc 40 --seed 11 --axi-stall 30
 
 cosim-quick: cosim
 	@test -f $(GOLDEN_TRACE) || { echo "run 'make run' first (golden trace missing)"; exit 1; }

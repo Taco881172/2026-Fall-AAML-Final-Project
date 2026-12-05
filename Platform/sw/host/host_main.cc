@@ -11,8 +11,8 @@
 //
 // Built a second time as host_cosim (-DHOST_COSIM): the NPU kernels are
 // enabled and every custom instruction runs on the Verilated hw/srcs/NPU.v.
-//   host_cosim <model.tflite> [...] [--selftest N] [--axi-latency C]
-//              [--axi-stall PERCENT]
+//   host_cosim <model.tflite> [...] [--selftest N] [--selftest-fc N]
+//              [--axi-latency C] [--axi-stall PERCENT]
 
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +26,7 @@
 
 #include "op_tracer.h"
 #include "public_testbench.h"
+#include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
@@ -115,9 +116,10 @@ struct DumpCtx {
 void PrintCosimStats() {
 #ifdef HOST_COSIM
   printf("\n[cosim] %llu custom instructions, %llu AXI read beats, "
-         "%llu NPU cycles\n",
+         "%llu AXI write beats, %llu NPU cycles\n",
          (unsigned long long)npu_cosim_instructions(),
          (unsigned long long)npu_cosim_beats(),
+         (unsigned long long)npu_cosim_write_beats(),
          (unsigned long long)npu_cosim_cycles());
   npu_cosim_finish();
 #endif
@@ -230,6 +232,109 @@ int NpuSelfTest(int count) {
   npu_cosim_finish();
   return fail == 0 ? 0 : 1;
 }
+// Random FULLY_CONNECTED jobs on the matrix engine against the plain formula:
+// every row count, odd weight-row lengths, more than one 512-channel block,
+// with and without bias, pointers that straddle 4 KB boundaries.
+int NpuFcSelfTest(int count) {
+  static int8_t pool_x[125 * 2048 + 8192];
+  static int8_t pool_w[640 * 512 + 8192];
+  static int32_t pool_b[640 + 2048];
+  static int8_t pool_y[125 * 640 + 8192];
+  static int8_t want[125 * 640];
+  const int kGuard = 96;
+  int fail = 0;
+  for (int t = 0; t < count && fail < 5; ++t) {
+    static const int kAccum[] = {4, 8, 12, 64, 124, 128, 256, 508, 512};
+    NpuFcJob j;
+    j.rows = (Rng() & 7u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
+    j.accum_depth = kAccum[Rng() % (sizeof(kAccum) / sizeof(kAccum[0]))];
+    // Keep the weight matrix inside pool_w and the run time reasonable.
+    const int max_out = (640 * 512 / j.accum_depth) & ~3;
+    j.out_depth = 4 * (1 + (int)(Rng() % 160u));
+    if (j.out_depth > max_out) j.out_depth = max_out;
+    if (t == 0) {  // the largest shape the model uses, 2048-byte rows
+      j.rows = 125;
+      j.accum_depth = 2048;
+      j.out_depth = 16;
+    }
+    if (t == 1) {  // two blocks of output channels
+      j.rows = 7;
+      j.accum_depth = 64;
+      j.out_depth = 640;
+    }
+    int8_t* x = pool_x + 4 * (Rng() % 1024u);
+    int8_t* w = pool_w + 4 * (Rng() % 1024u);
+    int32_t* b = pool_b + (Rng() % 1024u);
+    int8_t* y = pool_y + kGuard + 4 * (Rng() % 1000u);
+    for (int i = 0; i < j.rows * j.accum_depth; ++i) x[i] = (int8_t)Rng();
+    for (int i = 0; i < j.out_depth * j.accum_depth; ++i) w[i] = (int8_t)Rng();
+    for (int i = 0; i < j.out_depth; ++i) {
+      b[i] = (int32_t)(Rng() % 2000001u) - 1000000;
+    }
+    memset(pool_y, 0x5A, sizeof(pool_y));
+    j.input = x;
+    j.filter = w;
+    j.bias = (Rng() & 3u) == 0 ? nullptr : b;
+    j.output = y;
+    j.input_offset = (int32_t)(Rng() % 257u) - 128;
+    j.output_multiplier = (Rng() & 1u) ? (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu)
+                                       : (int32_t)(Rng() % 0x7FFFFFFFu);
+    j.output_shift = -(int)(Rng() % 14u);
+    j.output_offset = (int32_t)(Rng() % 256u) - 128;
+    j.activation_min = -128;
+    j.activation_max = 127;
+    if ((Rng() & 3u) == 0) {
+      j.activation_min = -128 + (int32_t)(Rng() % 100u);
+      j.activation_max = 127 - (int32_t)(Rng() % 100u);
+    }
+    if (!npu_fc_supported(j)) {
+      printf("selftest-fc: generated an unsupported job\n");
+      return 1;
+    }
+    for (int r = 0; r < j.rows; ++r) {
+      for (int c = 0; c < j.out_depth; ++c) {
+        int32_t acc = 0;
+        for (int d = 0; d < j.accum_depth; ++d) {
+          acc += w[c * j.accum_depth + d] *
+                 (x[r * j.accum_depth + d] + j.input_offset);
+        }
+        if (j.bias != nullptr) acc += j.bias[c];
+        acc = tflite::MultiplyByQuantizedMultiplier(acc, j.output_multiplier,
+                                                    j.output_shift);
+        acc += j.output_offset;
+        if (acc < j.activation_min) acc = j.activation_min;
+        if (acc > j.activation_max) acc = j.activation_max;
+        want[r * j.out_depth + c] = (int8_t)acc;
+      }
+    }
+    npu_fc_run(j);
+    const int n = j.rows * j.out_depth;
+    int bad = memcmp(y, want, (size_t)n) != 0;
+    for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+      if ((p < y || p >= y + n) && *p != 0x5A) bad = 2;
+    }
+    if (bad) {
+      ++fail;
+      int first = 0;
+      while (first < n && y[first] == want[first]) ++first;
+      printf("selftest-fc FAIL (%s): rows=%d accum=%d out=%d bias=%d in_off=%d "
+             "mult=%d shift=%d out_off=%d act=[%d,%d] first bad index %d "
+             "(row %d, channel %d) want=%d got=%d\n",
+             bad == 2 ? "wrote outside the output" : "wrong value", j.rows,
+             j.accum_depth, j.out_depth, j.bias != nullptr, (int)j.input_offset,
+             (int)j.output_multiplier, j.output_shift, (int)j.output_offset,
+             (int)j.activation_min, (int)j.activation_max, first,
+             first / j.out_depth, first % j.out_depth,
+             first < n ? want[first] : 0, first < n ? y[first] : 0);
+    }
+  }
+  printf("[cosim] selftest-fc: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
+         count, fail == 0 ? "ALL PASS" : "FAIL",
+         (unsigned long long)npu_cosim_cycles(),
+         (unsigned long long)npu_cosim_write_beats());
+  npu_cosim_finish();
+  return fail == 0 ? 0 : 1;
+}
 #endif  // HOST_COSIM
 
 }  // namespace
@@ -247,6 +352,7 @@ int main(int argc, char** argv) {
   int n_random = 0;
   int until_node = -1;
   int selftest = 0;
+  int selftest_fc = 0;
   bool trace = true;
 #ifdef HOST_COSIM
   NpuCosimConfig cosim_cfg;
@@ -270,6 +376,8 @@ int main(int argc, char** argv) {
 #ifdef HOST_COSIM
     } else if (a == "--selftest" && i + 1 < argc) {
       selftest = atoi(argv[++i]);
+    } else if (a == "--selftest-fc" && i + 1 < argc) {
+      selftest_fc = atoi(argv[++i]);
     } else if (a == "--axi-latency" && i + 1 < argc) {
       cosim_cfg.ar_latency = atoi(argv[++i]);
     } else if (a == "--axi-stall" && i + 1 < argc) {
@@ -285,6 +393,7 @@ int main(int argc, char** argv) {
   cosim_cfg.seed = rng_state;
   npu_cosim_configure(cosim_cfg);
   if (selftest > 0) return NpuSelfTest(selftest);
+  if (selftest_fc > 0) return NpuFcSelfTest(selftest_fc);
 #endif
 
   // Load the flatbuffer (16-byte aligned, like g_model on the board).

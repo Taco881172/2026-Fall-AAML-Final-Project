@@ -137,10 +137,33 @@ inline void FullyConnected(
   const int accum_depth = filter_shape.Dims(filter_dim_count - 1);
 
 #if NPU_ENABLE
-  // NPU path: one burst dot product per output element. The input row is the
-  // buffered operand (read once per batch row, reused for every out_c); the
-  // weight row is streamed from DDR. Anything the NPU cannot express falls
-  // through to the reference loop below.
+  // Matrix engine: the whole layer in hardware (weights streamed once, all
+  // batch rows in parallel, requantisation included).
+  if (filter_offset == 0) {
+    NpuFcJob job;
+    job.input = input_data;
+    job.filter = filter_data;
+    job.bias = bias_data;
+    job.output = output_data;
+    job.rows = batches;
+    job.accum_depth = accum_depth;
+    job.out_depth = output_depth;
+    job.input_offset = input_offset;
+    job.output_multiplier = output_multiplier;
+    job.output_shift = output_shift;
+    job.output_offset = output_offset;
+    job.activation_min = output_activation_min;
+    job.activation_max = output_activation_max;
+    if (npu_fc_supported(job)) {
+      npu_fc_run(job);
+      return;
+    }
+  }
+
+  // Dot-product engine: one burst dot product per output element. The input
+  // row is the buffered operand (read once per batch row, reused for every
+  // out_c); the weight row is streamed from DDR. Anything the NPU cannot
+  // express falls through to the reference loop below.
   if (filter_offset == 0 && accum_depth >= 1 && accum_depth <= NPU_MAX_N &&
       npu_offset_ok(input_offset)) {
     npu_clean_range(input_data, static_cast<size_t>(batches) * accum_depth);
