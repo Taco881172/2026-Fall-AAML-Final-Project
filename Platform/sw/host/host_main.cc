@@ -12,7 +12,8 @@
 // Built a second time as host_cosim (-DHOST_COSIM): the NPU kernels are
 // enabled and every custom instruction runs on the Verilated hw/srcs/NPU.v.
 //   host_cosim <model.tflite> [...] [--selftest N] [--selftest-fc N]
-//              [--selftest-ew N] [--axi-latency C] [--axi-stall PERCENT]
+//              [--selftest-ew N] [--selftest-mat N] [--axi-latency C]
+//              [--axi-stall PERCENT]
 
 #include <stdint.h>
 #include <stdio.h>
@@ -336,6 +337,89 @@ int NpuFcSelfTest(int count) {
   npu_cosim_finish();
   return fail == 0 ? 0 : 1;
 }
+// Random BATCH_MATMUL matrices on the matrix engine against the plain
+// formula: both operands with an offset, row lengths that are not a multiple
+// of four, x and the output starting at any address.
+int NpuMatSelfTest(int count) {
+  static int8_t pool_x[125 * 320 + 8192];
+  static int8_t pool_w[512 * 320 + 8192];
+  static int8_t pool_y[125 * 512 + 8192];
+  static int8_t want[125 * 512];
+  const int kGuard = 96;
+  int fail = 0;
+  for (int t = 0; t < count && fail < 5; ++t) {
+    NpuMatJob j;
+    j.rows = (Rng() & 3u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
+    j.depth = 4 + (int)(Rng() % 300u);
+    j.w_rows = 1 + (int)(Rng() % 200u);
+    if ((Rng() & 3u) == 0) j.w_rows = 4 * (1 + (int)(Rng() % 128u));
+    // the weight stream must be a whole number of words
+    while ((j.w_rows * j.depth) & 3) ++j.w_rows;
+    if (t == 0) { j.rows = 125; j.depth = 64;  j.w_rows = 125; }  // Q.K^T
+    if (t == 1) { j.rows = 125; j.depth = 125; j.w_rows = 64; }   // P.V
+    int8_t* x = pool_x + (Rng() % 4096u);            // any alignment
+    int8_t* w = pool_w + 4 * (Rng() % 1024u);
+    int8_t* y = pool_y + kGuard + (Rng() % 4000u);   // any alignment
+    for (int i = 0; i < j.rows * j.depth; ++i) x[i] = (int8_t)Rng();
+    for (int i = 0; i < j.w_rows * j.depth; ++i) w[i] = (int8_t)Rng();
+    memset(pool_y, 0x5A, sizeof(pool_y));
+    j.x = x;
+    j.w = w;
+    j.out = y;
+    j.x_offset = (int32_t)(Rng() % 257u) - 128;
+    j.w_offset = (int32_t)(Rng() % 257u) - 128;
+    j.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+    j.output_shift = -(int)(Rng() % 16u);
+    j.output_offset = (int32_t)(Rng() % 256u) - 128;
+    j.activation_min = -128;
+    j.activation_max = 127;
+    if (!npu_mat_supported(j)) {
+      printf("selftest-mat: generated an unsupported job\n");
+      return 1;
+    }
+    for (int r = 0; r < j.rows; ++r) {
+      for (int c = 0; c < j.w_rows; ++c) {
+        int32_t acc = 0;
+        for (int d = 0; d < j.depth; ++d) {
+          acc += (w[c * j.depth + d] + j.w_offset) *
+                 (x[r * j.depth + d] + j.x_offset);
+        }
+        acc = tflite::MultiplyByQuantizedMultiplier(acc, j.output_multiplier,
+                                                    j.output_shift);
+        acc += j.output_offset;
+        if (acc < j.activation_min) acc = j.activation_min;
+        if (acc > j.activation_max) acc = j.activation_max;
+        want[r * j.w_rows + c] = (int8_t)acc;
+      }
+    }
+    npu_mat_run(j);
+    const int n = j.rows * j.w_rows;
+    int bad = memcmp(y, want, (size_t)n) != 0;
+    for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y); ++q) {
+      if ((q < y || q >= y + n) && *q != 0x5A) bad = 2;
+    }
+    if (bad) {
+      ++fail;
+      int first = 0;
+      while (first < n && y[first] == want[first]) ++first;
+      printf("selftest-mat FAIL (%s): rows=%d depth=%d w_rows=%d x%%4=%u "
+             "out%%4=%u x_off=%d w_off=%d first bad index %d (row %d, col %d) "
+             "want=%d got=%d\n",
+             bad == 2 ? "wrote outside the output" : "wrong value", j.rows,
+             j.depth, j.w_rows, (unsigned)((uintptr_t)x & 3),
+             (unsigned)((uintptr_t)y & 3), (int)j.x_offset, (int)j.w_offset,
+             first, first / j.w_rows, first % j.w_rows,
+             first < n ? want[first] : 0, first < n ? y[first] : 0);
+    }
+  }
+  printf("[cosim] selftest-mat: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
+         count, fail == 0 ? "ALL PASS" : "FAIL",
+         (unsigned long long)npu_cosim_cycles(),
+         (unsigned long long)npu_cosim_write_beats());
+  npu_cosim_finish();
+  return fail == 0 ? 0 : 1;
+}
+
 // Random element-wise jobs (ADD / SUB / SQUARED_DIFFERENCE / MUL with every
 // operand layout, and ROWSUM) against the software fast path, which is itself
 // checked against the reference kernels for all 65536 input pairs.
@@ -494,6 +578,7 @@ int main(int argc, char** argv) {
   int selftest = 0;
   int selftest_fc = 0;
   int selftest_ew = 0;
+  int selftest_mat = 0;
   bool trace = true;
 #ifdef HOST_COSIM
   NpuCosimConfig cosim_cfg;
@@ -521,6 +606,8 @@ int main(int argc, char** argv) {
       selftest_fc = atoi(argv[++i]);
     } else if (a == "--selftest-ew" && i + 1 < argc) {
       selftest_ew = atoi(argv[++i]);
+    } else if (a == "--selftest-mat" && i + 1 < argc) {
+      selftest_mat = atoi(argv[++i]);
     } else if (a == "--axi-latency" && i + 1 < argc) {
       cosim_cfg.ar_latency = atoi(argv[++i]);
     } else if (a == "--axi-stall" && i + 1 < argc) {
@@ -538,6 +625,7 @@ int main(int argc, char** argv) {
   if (selftest > 0) return NpuSelfTest(selftest);
   if (selftest_fc > 0) return NpuFcSelfTest(selftest_fc);
   if (selftest_ew > 0) return NpuEwSelfTest(selftest_ew);
+  if (selftest_mat > 0) return NpuMatSelfTest(selftest_mat);
 #endif
 
   // Load the flatbuffer (16-byte aligned, like g_model on the board).

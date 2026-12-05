@@ -24,6 +24,14 @@
 //
 // All pointers must be 4-byte aligned, accum and outc multiples of 4.
 //
+// The same engine does BATCH_MATMUL, where the "weights" are activations too:
+//   - W_OFF is added to every streamed byte (a weight offset), so the lanes
+//     multiply an 8-bit x with a 9-bit w;
+//   - X_SKIP drops the first 0..3 bytes of the x stream, so x itself may start
+//     at any address (rows of 125 bytes are not word aligned);
+//   - the row length (accum) can be any number of bytes, only the total
+//     weight stream must be a whole number of words.
+//
 // Element-wise mode (OP_MODE != 0), one element per cycle, rows x cols:
 //   ADD / SUB / SQDIFF   y = requant( f( tab1[a], tab2[b] ) )
 //   MUL                  y = requant( (a + off1) * (b + off2) )
@@ -57,14 +65,14 @@ endmodule
 module npu_mac_lane (
     input                    clk,
     input      signed [7:0]  x,
-    input      signed [7:0]  w,
+    input      signed [8:0]  w,       // weight, already offset
     input                    v,       // x/w valid
     input                    first,   // first element of a row: restart the sum
     output reg signed [31:0] acc
 );
     (* use_dsp = "yes" *) reg signed [7:0]  a_r;
-    (* use_dsp = "yes" *) reg signed [7:0]  b_r;
-    (* use_dsp = "yes" *) reg signed [15:0] m_r;
+    (* use_dsp = "yes" *) reg signed [8:0]  b_r;
+    (* use_dsp = "yes" *) reg signed [16:0] m_r;
     reg v1, v2, f1, f2;
     always @(posedge clk) begin
         a_r <= x;
@@ -74,7 +82,7 @@ module npu_mac_lane (
         m_r <= a_r * b_r;
         v2  <= v1;
         f2  <= f1;
-        if (v2) acc <= f2 ? {{16{m_r[15]}}, m_r} : acc + {{16{m_r[15]}}, m_r};
+        if (v2) acc <= f2 ? {{15{m_r[16]}}, m_r} : acc + {{15{m_r[16]}}, m_r};
     end
 endmodule
 
@@ -133,7 +141,8 @@ module npu_fc (
                CFG_ACT_MIN = 5'd12, CFG_ACT_MAX = 5'd13,
                CFG_X_BEATS = 5'd14, CFG_W_BEATS = 5'd15,
                CFG_OP_MODE = 5'd16, CFG_SEL_A = 5'd17, CFG_SEL_B = 5'd18,
-               CFG_MUL_OFF1 = 5'd19, CFG_MUL_OFF2 = 5'd20;
+               CFG_MUL_OFF1 = 5'd19, CFG_MUL_OFF2 = 5'd20,
+               CFG_W_OFF = 5'd21, CFG_X_SKIP = 5'd22;
 
     localparam OP_FC = 3'd0, OP_ADD = 3'd1, OP_SUB = 3'd2, OP_SQDIFF = 3'd3,
                OP_MUL = 3'd4, OP_ROWSUM = 3'd5;
@@ -149,6 +158,8 @@ module npu_fc (
     reg [2:0]  op_mode;
     reg [1:0]  sel_a, sel_b;
     reg signed [8:0] mul_off1, mul_off2;
+    reg signed [8:0] w_off;          // added to every streamed weight byte
+    reg [1:0]  x_skip;               // leading bytes of the x stream to drop
     reg [31:0] y_stride;             // bytes between consecutive y rows
     reg signed [8:0]  in_off;
     reg [31:0] out_mult;             // 0 .. 2^31-1
@@ -178,6 +189,8 @@ module npu_fc (
                 CFG_SEL_B:    sel_b    <= cfg_data[1:0];
                 CFG_MUL_OFF1: mul_off1 <= cfg_data[8:0];
                 CFG_MUL_OFF2: mul_off2 <= cfg_data[8:0];
+                CFG_W_OFF:    w_off    <= cfg_data[8:0];
+                CFG_X_SKIP:   x_skip   <= cfg_data[1:0];
                 CFG_YSTRIDE: y_stride   <= cfg_data;
                 CFG_IN_OFF:  in_off     <= cfg_data[8:0];
                 CFG_MULT:    out_mult   <= cfg_data;
@@ -314,6 +327,8 @@ module npu_fc (
     // X store: load (row major stream -> one RAM per token)
     // ------------------------------------------------------------------
     wire             x_take = (state == S_XLOAD) && bs_valid;
+    reg  [1:0]       xskip_cnt;          // leading bytes still to drop
+    wire             x_store = x_take && (xskip_cnt == 2'd0);
     reg  [10:0]      xd;                 // column being written
     reg  [LANES-1:0] xt_onehot;          // token being written
     reg              xw_en;
@@ -322,14 +337,16 @@ module npu_fc (
     (* max_fanout = 32 *) reg [7:0]  xw_data;
 
     always @(posedge clk) begin
-        xw_en     <= x_take;
+        xw_en     <= x_store;
         xw_onehot <= xt_onehot;
         xw_addr   <= xd;
         xw_data   <= bs_data;
+        if (state != S_XLOAD)                    xskip_cnt <= x_skip;
+        else if (x_take && xskip_cnt != 2'd0)    xskip_cnt <= xskip_cnt - 2'd1;
         if (state != S_XLOAD) begin
             xd        <= 11'd0;
             xt_onehot <= {{(LANES-1){1'b0}}, 1'b1};
-        end else if (x_take) begin
+        end else if (x_store) begin
             if ({1'b0, xd} == accum_m1) begin
                 xd        <= 11'd0;
                 xt_onehot <= {xt_onehot[LANES-2:0], 1'b0};
@@ -359,13 +376,13 @@ module npu_fc (
     reg [7:0]  p0_w;
     (* max_fanout = 32 *) reg [10:0] p0_d;
     reg        p1_v, p1_first, p1_last;
-    (* max_fanout = 32 *) reg [7:0] p1_w;
+    (* max_fanout = 32 *) reg signed [8:0] p1_w;   // weight + W_OFF
     reg        p2_v, p2_first, p2_last;
-    reg signed [7:0] p2_w;
+    reg signed [8:0] p2_w;
     reg        p3_v, p3_first, p3_last;
-    reg signed [7:0] p3_w;
+    reg signed [8:0] p3_w;
     reg        p4_cap;                    // lane sums are final for one row
-    reg signed [19:0] sum_w;              // sum of the weights of the row
+    reg signed [20:0] sum_w;              // sum of the (offset) weights of the row
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -380,10 +397,11 @@ module npu_fc (
     end
     always @(posedge clk) begin
         p0_w <= bs_data;  p0_d <= wd;  p0_first <= (wd == 11'd0);  p0_last <= w_last;
-        p1_w <= p0_w;     p1_first <= p0_first;  p1_last <= p0_last;
+        p1_w <= {p0_w[7], p0_w} + w_off;
+        p1_first <= p0_first;  p1_last <= p0_last;
         p2_w <= p1_w;     p2_first <= p1_first;  p2_last <= p1_last;
         p3_w <= p2_w;     p3_first <= p2_first;  p3_last <= p2_last;
-        if (p3_v) sum_w <= p3_first ? {{12{p3_w[7]}}, p3_w} : sum_w + {{12{p3_w[7]}}, p3_w};
+        if (p3_v) sum_w <= p3_first ? {{12{p3_w[8]}}, p3_w} : sum_w + {{12{p3_w[8]}}, p3_w};
         if (state != S_WSTREAM) wd <= 11'd0;
         else if (w_take) wd <= w_last ? 11'd0 : wd + 11'd1;
     end
@@ -412,12 +430,12 @@ module npu_fc (
     wire signed [31:0] shadow_w [0:LANES];   // shift chain, [0] is the next token
     reg  [9:0]  oc_cnt;                  // row (output channel) being accumulated
     reg  [9:0]  cap_oc;
-    reg signed [19:0] cap_sw;
+    reg signed [20:0] cap_sw;
     reg signed [31:0] cap_bias;
     reg  [1:0]  ser_wait;
     reg         ser_active;
     reg  [7:0]  ser_t;                   // token being serialised
-    reg signed [28:0] off_prod;
+    reg signed [29:0] off_prod;
     reg signed [31:0] row_const;         // bias + in_off * sum_w
 
     assign shadow_w[LANES] = 32'sd0;
@@ -631,7 +649,7 @@ module npu_fc (
         // capture and the first token, and then stay put for the whole row.
         bias_raddr <= oc_cnt[8:0];
         off_prod   <= in_off * cap_sw;
-        row_const  <= cap_bias + {{3{off_prod[28]}}, off_prod};
+        row_const  <= cap_bias + {{2{off_prod[29]}}, off_prod};
 
         q0_x  <= ew_mode ? e6_x : (shadow_w[0] + row_const);
         q0_t  <= ew_mode ? e6_r : ser_t[6:0];

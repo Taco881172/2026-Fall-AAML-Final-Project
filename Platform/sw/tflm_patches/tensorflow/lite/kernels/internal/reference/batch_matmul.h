@@ -261,6 +261,29 @@ inline void BatchMatMul(const FullyConnectedParams& params,
 
 #if NPU_ENABLE
         if (use_npu) {
+          // Matrix engine: this whole matrix in one go. In the engine's terms
+          // the stored operand x is rhs (one lane per rhs row j) and the
+          // streamed "weights" are the lhs rows i, with their own offset.
+          NpuMatJob job;
+          job.x = reinterpret_cast<const int8_t*>(rhs_ptr2);
+          job.rows = rhs_cols;
+          job.w = reinterpret_cast<const int8_t*>(lhs_ptr2);
+          job.w_rows = lhs_rows;
+          job.depth = accum_depth;
+          job.out = reinterpret_cast<int8_t*>(out_ptr);
+          job.x_offset = input_offset;
+          job.w_offset = filter_offset;
+          job.output_multiplier = output_multiplier;
+          job.output_shift = output_shift;
+          job.output_offset = output_offset;
+          job.activation_min = output_activation_min;
+          job.activation_max = output_activation_max;
+          if (npu_mat_supported(job)) {
+            npu_mat_run(job);
+            continue;
+          }
+        }
+        if (use_npu) {
           // sum (l + fo)(r + io) = sum l*(r + io)  +  fo * sum (r + io)
           //                        `-- NPU ------'     `-- per-j constant --'
           // The rhs row j is the buffered operand (reused across i), the lhs

@@ -4,6 +4,7 @@
 // Software side of the NPU (hw/srcs/NPU.v):
 //   - npu_dot():    AXI-burst dot product          (hw/srcs/npu_dot.v)
 //   - npu_fc_run(): whole FULLY_CONNECTED blocks   (hw/srcs/npu_fc.v)
+//   - npu_mat_run(): one BATCH_MATMUL matrix on the same engine
 //   - npu_ew_run(): element-wise ADD/SUB/SQDIFF/MUL on rows x cols tensors
 //   - npu_rowsum(): per-row sums (for MEAN)
 // Header-only on purpose: the TFLM kernels that include it are compiled
@@ -60,6 +61,8 @@ enum {
   NPU_FC_SEL_B = 18,
   NPU_FC_MUL_OFF1 = 19,
   NPU_FC_MUL_OFF2 = 20,
+  NPU_FC_W_OFF = 21,
+  NPU_FC_X_SKIP = 22,
 };
 
 // OP_MODE values.
@@ -178,6 +181,8 @@ static inline void npu_fc_run(const NpuFcJob& j) {
   npu_prepare_output(j.output, (size_t)j.rows * j.out_depth);
 
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+  cfu_op5(0, NPU_FC_W_OFF, 0);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
   cfu_op5(0, NPU_FC_ROWS, j.rows);
   cfu_op5(0, NPU_FC_ACCUM, j.accum_depth);
@@ -200,6 +205,93 @@ static inline void npu_fc_run(const NpuFcJob& j) {
     cfu_op5(0, NPU_FC_OUTC, outc);
     cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
     cfu_op6(0, c0 == 0 ? 1 : 0, 0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// BATCH_MATMUL (one matrix of the batch)
+// ---------------------------------------------------------------------------
+//   out[r][c] = clamp(MultiplyByQuantizedMultiplier(
+//       sum_d (w[c][d] + w_offset) * (x[r][d] + x_offset),
+//       output_multiplier, output_shift) + output_offset)
+// x: rows x depth, any address. w: w_rows x depth, word aligned.
+// out: rows x w_rows, row-major, any address.
+struct NpuMatJob {
+  const int8_t* x;
+  int rows;
+  const int8_t* w;
+  int w_rows;
+  int depth;
+  int8_t* out;
+  int32_t x_offset;
+  int32_t w_offset;
+  int32_t output_multiplier;
+  int output_shift;
+  int32_t output_offset;
+  int32_t activation_min;
+  int32_t activation_max;
+};
+
+// Rows are written 4 bytes at a time. When a row of the real output is not a
+// whole number of aligned words, the NPU writes padded rows here and the CPU
+// copies the useful part of each row.
+#define NPU_MAT_SCRATCH_BYTES (NPU_FC_MAX_ROWS * NPU_FC_MAX_OUTC)
+static inline int8_t* npu_mat_scratch(void) {
+  static int8_t scratch[NPU_MAT_SCRATCH_BYTES] __attribute__((aligned(32)));
+  return scratch;
+}
+
+static inline bool npu_mat_supported(const NpuMatJob& j) {
+  const int padded = (j.w_rows + 3) & ~3;
+  return j.rows >= 1 && j.rows <= NPU_FC_MAX_ROWS && j.depth >= 4 &&
+         j.depth <= NPU_FC_MAX_ACCUM && j.w_rows >= 1 &&
+         padded <= NPU_FC_MAX_OUTC && ((j.w_rows * j.depth) & 3) == 0 &&
+         ((uintptr_t)j.w & 3u) == 0 && npu_offset_ok(j.x_offset) &&
+         npu_offset_ok(j.w_offset) && j.output_multiplier >= 0 &&
+         j.output_shift <= 0 && j.output_shift >= -31 &&
+         j.output_offset >= -256 && j.output_offset <= 255 &&
+         j.activation_min >= -128 && j.activation_max <= 127 &&
+         j.activation_min <= j.activation_max;
+}
+
+// The caller has already written x and w back to DDR (npu_clean_range).
+static inline void npu_mat_run(const NpuMatJob& j) {
+  const int padded = (j.w_rows + 3) & ~3;
+  const bool direct = padded == j.w_rows && ((uintptr_t)j.out & 3u) == 0;
+  int8_t* y = direct ? j.out : npu_mat_scratch();
+  const uint32_t skip = (uint32_t)((uintptr_t)j.x & 3u);
+  const int32_t* zeros = npu_zero_bias();
+
+  npu_clean_range(zeros, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+  npu_prepare_output(y, (size_t)j.rows * padded);
+
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+  cfu_op5(0, NPU_FC_X_PTR, (uintptr_t)j.x & ~(uintptr_t)3u);
+  cfu_op5(0, NPU_FC_X_SKIP, skip);
+  cfu_op5(0, NPU_FC_ROWS, j.rows);
+  cfu_op5(0, NPU_FC_ACCUM, j.depth);
+  cfu_op5(0, NPU_FC_X_BEATS, (skip + (uint32_t)(j.rows * j.depth) + 3u) / 4u);
+  cfu_op5(0, NPU_FC_W_PTR, j.w);
+  cfu_op5(0, NPU_FC_W_OFF, j.w_offset);
+  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(j.w_rows * j.depth) / 4u);
+  cfu_op5(0, NPU_FC_B_PTR, zeros);
+  cfu_op5(0, NPU_FC_OUTC, padded);
+  cfu_op5(0, NPU_FC_Y_PTR, y);
+  cfu_op5(0, NPU_FC_YSTRIDE, padded);
+  cfu_op5(0, NPU_FC_IN_OFF, j.x_offset);
+  cfu_op5(0, NPU_FC_MULT, j.output_multiplier);
+  cfu_op5(0, NPU_FC_RSHIFT, -j.output_shift);
+  cfu_op5(0, NPU_FC_OUT_OFF, j.output_offset);
+  cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
+  cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
+  cfu_op6(0, 1, 0);
+
+  if (!direct) {
+    for (int r = 0; r < j.rows; ++r) {
+      const int8_t* src = y + (size_t)r * padded;
+      int8_t* dst = j.out + (size_t)r * j.w_rows;
+      for (int c = 0; c < j.w_rows; ++c) dst[c] = src[c];
+    }
   }
 }
 
@@ -269,6 +361,7 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   bool load_store = false;
 
   cfu_op5(0, NPU_FC_OP_MODE, j.op);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_ROWS, j.rows);
   cfu_op5(0, NPU_FC_OUTC, j.cols);
   cfu_op5(0, NPU_FC_YSTRIDE, j.cols);
