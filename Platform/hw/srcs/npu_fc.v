@@ -208,13 +208,45 @@ module npu_requant #(
     input      signed [7:0]  act_max,
     output reg signed [7:0]  y
 );
-    reg signed [XW-1:0] r0_x;
-    (* use_dsp = "yes" *) reg signed [XW+32:0] r1_p;   // a narrow x needs fewer DSPs
-    reg signed [63:0] r2_p, r3_p, r4_n;
+    wire signed [32:0] mult_s = {1'b0, mult};
+    wire signed [63:0] r3_w;             // x * mult, four cycles after x
+    generate
+        if (XW <= 25) begin : narrow
+            // x fits the A port of one DSP48E1, so Vivado builds the product
+            // from two DSPs that share A through the ACIN cascade. Left free
+            // to pack the registers below into them, it produced (in the full
+            // design only) a second DSP without its A registers: the upper
+            // partial product then ran two cycles ahead of the lower one. The
+            // RTL simulation cannot show that; the board did. dont_touch keeps
+            // these registers as plain flip-flops and the DSPs combinational.
+            (* dont_touch = "true" *) reg signed [XW-1:0] r0_x;
+            (* use_dsp = "yes", dont_touch = "true" *) reg signed [XW+32:0] r1_p;
+            (* dont_touch = "true" *) reg signed [XW+32:0] r2_p, r3_p;
+            always @(posedge clk) begin
+                r0_x <= x;
+                r1_p <= r0_x * mult_s;
+                r2_p <= r1_p;
+                r3_p <= r2_p;
+            end
+            assign r3_w = r3_p;          // sign-extended to 64 bits
+        end else begin : wide
+            reg signed [XW-1:0] r0_x;
+            (* use_dsp = "yes" *) reg signed [XW+32:0] r1_p;
+            reg signed [63:0] r2_p, r3_p;
+            wire signed [63:0] r1_ext = r1_p;   // sign-extended (or exact) to 64 bits
+            always @(posedge clk) begin
+                r0_x <= x;
+                r1_p <= r0_x * mult_s;
+                r2_p <= r1_ext;
+                r3_p <= r2_p;
+            end
+            assign r3_w = r3_p;
+        end
+    endgenerate
+
+    reg signed [63:0] r4_n;
     reg signed [31:0] r5_h, r6_r;
-    wire signed [32:0] mult_s    = {1'b0, mult};
-    wire signed [63:0] r1_ext    = r1_p;          // sign-extended (or exact) to 64 bits
-    wire signed [63:0] nudge     = r3_p[63] ? -64'sd1073741823 : 64'sd1073741824;
+    wire signed [63:0] nudge     = r3_w[63] ? -64'sd1073741823 : 64'sd1073741824;
     wire signed [63:0] r4_trunc  = r4_n[63] ? (r4_n + 64'sd2147483647) : r4_n;
     wire        [31:0] rd_mask   = (32'd1 << rshift) - 32'd1;
     wire        [31:0] rd_rem    = r5_h & rd_mask;
@@ -224,11 +256,7 @@ module npu_requant #(
     wire signed [31:0] act_min_x = {{24{act_min[7]}}, act_min};
     wire signed [31:0] act_max_x = {{24{act_max[7]}}, act_max};
     always @(posedge clk) begin
-        r0_x <= x;
-        r1_p <= r0_x * mult_s;
-        r2_p <= r1_ext;
-        r3_p <= r2_p;
-        r4_n <= r3_p + nudge;
+        r4_n <= r3_w + nudge;
         r5_h <= r4_trunc[62:31];
         r6_r <= rd_shift + ((rd_rem > rd_thr) ? 32'sd1 : 32'sd0);
         y    <= (r6_off < act_min_x) ? act_min

@@ -175,6 +175,27 @@ void Tick() {
   top->dcache_idle_i = dc_wait < 0 && !Stall();
   top->dcache_done_i = dc_wait == 0;
   top->eval();
+  // NPU_VEC_DUMP=<file>: one line per clock cycle, the inputs before the
+  // edge and the outputs after it (for replaying against a synthesized
+  // netlist, tools/netlist_replay).
+  static FILE* vec = nullptr;
+  static bool vec_checked = false;
+  if (!vec_checked) {
+    vec_checked = true;
+    const char* path = getenv("NPU_VEC_DUMP");
+    if (path != nullptr && path[0] != 0) vec = fopen(path, "w");
+  }
+  if (vec != nullptr) {
+    const unsigned in_flags =
+        (unsigned)top->NPU_start | (unsigned)aw_ready << 1 |
+        (unsigned)w_ready << 2 | (unsigned)b_valid << 3 |
+        (unsigned)ar_ready << 4 | (unsigned)r_valid << 5 |
+        (unsigned)top->M_AXI_RLAST << 6 | (unsigned)top->dcache_idle_i << 7 |
+        (unsigned)top->dcache_done_i << 8;
+    fprintf(vec, "%x %x %x %x %x %x ", in_flags, (unsigned)top->funct3_i,
+            (unsigned)top->funct7_i, (unsigned)top->rs1_i,
+            (unsigned)top->rs2_i, (unsigned)top->M_AXI_RDATA);
+  }
   const bool dc_req = top->dcache_wb_o || top->dcache_invalidate_o ||
                       top->dcache_flush_o;
   if (dc_req && dc_wait >= 0) Fail("D-cache request while one is in flight", 0);
@@ -236,6 +257,20 @@ void Tick() {
   top->clk = 0;
   top->eval();
   ++cycles;
+  if (vec != nullptr) {
+    const unsigned out_flags =
+        (unsigned)top->NPU_done | (unsigned)top->M_AXI_AWVALID << 1 |
+        (unsigned)top->M_AXI_WVALID << 2 | (unsigned)top->M_AXI_WLAST << 3 |
+        (unsigned)top->M_AXI_BREADY << 4 | (unsigned)top->M_AXI_ARVALID << 5 |
+        (unsigned)top->M_AXI_RREADY << 6 | (unsigned)top->dcache_wb_o << 7 |
+        (unsigned)top->dcache_invalidate_o << 8 |
+        (unsigned)top->dcache_flush_o << 9;
+    fprintf(vec, "%x %x %x %x %x %x %x %x\n", out_flags,
+            (unsigned)top->NPU_out, (unsigned)top->M_AXI_AWADDR,
+            (unsigned)top->M_AXI_AWLEN, (unsigned)top->M_AXI_WDATA,
+            (unsigned)top->M_AXI_ARADDR, (unsigned)top->M_AXI_ARLEN,
+            (unsigned)top->dcache_addr_o);
+  }
 
   if (!bursts.empty() && bursts.front().wait > 0) --bursts.front().wait;
   if (r_fire) {

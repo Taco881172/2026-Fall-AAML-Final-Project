@@ -83,6 +83,22 @@ uint32_t Rng() {
   return rng_state = x;
 }
 
+// NPU_SELFTEST_SMALL=1: short jobs (a few thousand NPU cycles each), for
+// replaying against a gate-level netlist, where a simulated cycle is slow.
+static bool SmallJobs() {
+  static const bool small = getenv("NPU_SELFTEST_SMALL") != nullptr;
+  return small;
+}
+// 1..9 rows, or all 125 (then `*wide` is cleared: keep the other sizes tiny)
+static int SmallRows(bool* wide) {
+  if ((Rng() % 3u) == 0) {
+    *wide = false;
+    return 125;
+  }
+  *wide = true;
+  return 1 + (int)(Rng() % 9u);
+}
+
 // [CLS] tokens... [SEP] then padding, like the public cases.
 Sample MakeRandomSample(int index) {
   Sample s;
@@ -260,7 +276,13 @@ int NpuFcSelfTest(int count) {
     const int max_out = (640 * 512 / j.accum_depth) & ~3;
     j.out_depth = 4 * (1 + (int)(Rng() % 160u));
     if (j.out_depth > max_out) j.out_depth = max_out;
-    if (t == 0) {  // the largest shape the model uses, 2048-byte rows
+    if (SmallJobs()) {
+      bool wide;
+      j.rows = SmallRows(&wide);
+      static const int kSmallAccum[] = {4, 8, 12, 64};
+      j.accum_depth = kSmallAccum[Rng() % (wide ? 4u : 3u)];
+      j.out_depth = 4 * (1 + (int)(Rng() % (wide ? 6u : 3u)));
+    } else if (t == 0) {  // the largest shape the model uses, 2048-byte rows
       j.rows = 125;
       j.accum_depth = 2048;
       j.out_depth = 16;
@@ -430,6 +452,14 @@ int NpuAttnSelfTest(int count) {
     if ((Rng() & 3u) == 0) j.v_rows = 1 + (int)(Rng() % 100u);  // padded rows
     while ((j.v_rows * j.keys) & 3) ++j.v_rows;
     if (t == 0) { j.rows = 125; j.keys = 125; j.depth = 64; j.v_rows = 64; }
+    if (SmallJobs()) {
+      bool wide;
+      j.rows = SmallRows(&wide);
+      j.keys = 4 + (int)(Rng() % 8u);
+      j.depth = 4 * (1 + (int)(Rng() % 2u));
+      j.v_rows = 4 * (1 + (int)(Rng() % 2u));
+      while ((j.v_rows * j.keys) & 3) ++j.v_rows;
+    }
     int8_t* q = pool_q + (Rng() % 4096u);
     int8_t* k = pool_k + 4 * (Rng() % 1024u);
     int8_t* vt = pool_v + 4 * (Rng() % 1024u);
@@ -555,8 +585,13 @@ int NpuLnTailSelfTest(int count) {
   const int kGuard = 96;
   int fail = 0;
   for (int t = 0; t < count && fail < 5; ++t) {
-    const int rows = (Rng() & 3u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
-    const int cols = (Rng() & 3u) == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));
+    int rows = (Rng() & 3u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
+    int cols = (Rng() & 3u) == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));
+    if (SmallJobs()) {
+      bool wide;
+      rows = SmallRows(&wide);
+      cols = 4 * (1 + (int)(Rng() % (wide ? 12u : 3u)));
+    }
     int8_t* x = pool_x + 4 * (Rng() % 1024u);
     int8_t* y = pool_y + kGuard + 4 * (Rng() % 1000u);
     for (int i = 0; i < rows * cols; ++i) x[i] = (int8_t)Rng();
@@ -690,6 +725,13 @@ int NpuMatSelfTest(int count) {
     while ((j.w_rows * j.depth) & 3) ++j.w_rows;
     if (t == 0) { j.rows = 125; j.depth = 64;  j.w_rows = 125; }  // Q.K^T
     if (t == 1) { j.rows = 125; j.depth = 125; j.w_rows = 64; }   // P.V
+    if (SmallJobs()) {
+      bool wide;
+      j.rows = SmallRows(&wide);
+      j.depth = 4 + (int)(Rng() % (wide ? 28u : 8u));
+      j.w_rows = 1 + (int)(Rng() % 8u);
+      while ((j.w_rows * j.depth) & 3) ++j.w_rows;
+    }
     int8_t* x = pool_x + (Rng() % 4096u);            // any alignment
     int8_t* w = pool_w + 4 * (Rng() % 1024u);
     int8_t* y = pool_y + kGuard + (Rng() % 4000u);   // any alignment
@@ -769,6 +811,11 @@ int NpuEwSelfTest(int count) {
     const int op = 1 + (int)(Rng() % 5u);
     int rows = (Rng() & 7u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
     int cols = (Rng() & 7u) == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));
+    if (SmallJobs()) {
+      bool wide;
+      rows = SmallRows(&wide);
+      cols = 4 * (1 + (int)(Rng() % (wide ? 12u : 3u)));
+    }
     int8_t* a = pool_1 + 4 * (Rng() % 1024u);
     int8_t* b = pool_2 + 4 * (Rng() % 1024u);
     int8_t* y = pool_y + kGuard + 4 * (Rng() % 1000u);

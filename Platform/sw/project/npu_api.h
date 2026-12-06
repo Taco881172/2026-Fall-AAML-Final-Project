@@ -32,15 +32,14 @@
 // (Two weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
-// The RTL in hw/srcs has all of 3, but the software stays at 2: on the board
-// OP_LNTAIL gives wrong results. Vivado packs the pipeline registers of the
-// 20-bit npu_requant instances into two cascaded DSP48E1s and, in the full
-// design, leaves the second one without its A registers, so the upper partial
-// product runs two cycles ahead of the lower one. The RTL simulation
-// (co-simulation) is correct and cannot show this. Everything else of 3 is
-// verified on the board with NPU_REV 2.
+// History: the first RTL with 3 computed OP_LNTAIL wrongly on the board although
+// the co-simulation was right. Vivado had packed the pipeline registers of the
+// 20-bit npu_requant instances into two cascaded DSP48E1s and left the second
+// one without its A registers. npu_requant now keeps those registers out of the
+// DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
+// RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 2
+#define NPU_REV 3
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (a[] buffer in the NPU)
