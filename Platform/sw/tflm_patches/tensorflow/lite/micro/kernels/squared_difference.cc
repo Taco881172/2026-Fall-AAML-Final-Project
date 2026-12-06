@@ -231,12 +231,14 @@ TfLiteStatus SquaredDifferenceEval(TfLiteContext* context, TfLiteNode* node) {
 #if GRAPH_OPT_ENABLE
     {
       const int out_index = node->outputs->data[kOutputTensor];
+      gplan::ResetForm(out_index);
       gplan::SetPeriod(out_index, 0);
       const ArithmeticParams& op_params = data->arithmetic_params;
       fastops::Geometry geometry;
       if (fastkernel::BinarySupported(input1, input2, output, &geometry)) {
-        fastops::ScaleTables tables;
-        fastops::BuildScaleTables(op_params, &tables);
+        fastops::ScaleTables scratch_tables;
+        const fastops::ScaleTables& tables =
+            fastkernel::ScaleTablesFor(out_index, op_params, &scratch_tables);
         const fastops::AddLike f = {op_params, tables,
                                     fastops::kSquaredDifference};
 #if FAST_OPS_SELFCHECK
@@ -273,6 +275,12 @@ TfLiteStatus SquaredDifferencePrepareWithPlan(TfLiteContext* context,
   TF_LITE_ENSURE_STATUS(SquaredDifferencePrepare(context, node));
 #if GRAPH_OPT_ENABLE
   fastkernel::DeclareBinary(context, node);
+  if (node->user_data != nullptr) {
+    // Build this node's scale tables now, outside Invoke.
+    fastkernel::WarmScaleTables(
+        node->outputs->data[kOutputTensor],
+        static_cast<const OpData*>(node->user_data)->arithmetic_params);
+  }
 #endif
   return kTfLiteOk;
 }

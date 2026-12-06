@@ -285,12 +285,16 @@ inline void BatchMatMul(const FullyConnectedParams& params,
           attn::CaptureJob(job, npu_mat_supported(job));
           continue;
         }
-        if (use_npu && attn::Executing() &&
-            attn::ExecHead(reinterpret_cast<const int8_t*>(lhs_ptr2), lhs_rows,
-                           accum_depth, rhs_cols, input_offset, filter_offset,
-                           output_multiplier, output_shift, output_offset,
-                           output_activation_min, output_activation_max,
-                           reinterpret_cast<int8_t*>(out_ptr))) {
+        if (use_npu && attn::Executing()) {
+          // Either this head runs as part of the chain, or the chain has
+          // given up: then the caller computes the probabilities for real
+          // and evaluates the whole node again, so there is nothing to do
+          // here (rhs is not valid yet, it must not be read).
+          attn::ExecHead(reinterpret_cast<const int8_t*>(lhs_ptr2), lhs_rows,
+                         accum_depth, rhs_cols, input_offset, filter_offset,
+                         output_multiplier, output_shift, output_offset,
+                         output_activation_min, output_activation_max,
+                         reinterpret_cast<int8_t*>(out_ptr));
           continue;
         }
         if (use_npu) {

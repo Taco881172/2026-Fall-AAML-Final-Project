@@ -359,6 +359,67 @@ TfLiteStatus SqrtEval(TfLiteContext* context, TfLiteNode* node) {
   return EvalNumeric(context, node, std::sqrt);
 }
 
+#if GRAPH_OPT_ENABLE
+// int8 RSQRT is a function of one int8: tabulate it per node at Prepare with
+// the kernel's own routine (RsqrtEvalQuantized), so Invoke only looks up.
+struct RsqrtTable {
+  int tensor;
+  int32_t input_offset;
+  int32_t output_offset;
+  int32_t multiplier;
+  int32_t shift;
+  int8_t lut[256];  // index (uint8_t)input; only inputs >= input_offset
+};
+const int kRsqrtPool = 32;
+const int kRsqrtMaxTensors = 1024;
+RsqrtTable rsqrt_pool[kRsqrtPool];
+int16_t rsqrt_slot_plus1[kRsqrtMaxTensors];
+int rsqrt_used = 0;
+
+const RsqrtTable* FindRsqrtTable(int out_tensor, const OpDataAbsRsqrt* op) {
+  if (out_tensor < 0 || out_tensor >= kRsqrtMaxTensors ||
+      rsqrt_slot_plus1[out_tensor] == 0) {
+    return nullptr;
+  }
+  const RsqrtTable* t = &rsqrt_pool[rsqrt_slot_plus1[out_tensor] - 1];
+  if (t->tensor != out_tensor || t->input_offset != op->input_offset ||
+      t->output_offset != op->output_offset ||
+      t->multiplier != op->multiplier || t->shift != op->shift) {
+    return nullptr;
+  }
+  return t;
+}
+
+TfLiteStatus RsqrtPrepareWithTable(TfLiteContext* context, TfLiteNode* node) {
+  TF_LITE_ENSURE_STATUS(
+      (PrepareAbsRsqrt<IsRsqrtSupportedType, kRsrqtNameId>(context, node)));
+  const auto* op = static_cast<const OpDataAbsRsqrt*>(node->user_data);
+  const int out_tensor = node->outputs->data[0];
+  if (op->input_type != kTfLiteInt8 || out_tensor < 0 ||
+      out_tensor >= kRsqrtMaxTensors) {
+    return kTfLiteOk;
+  }
+  if (rsqrt_slot_plus1[out_tensor] == 0) {
+    if (rsqrt_used >= kRsqrtPool) return kTfLiteOk;
+    rsqrt_slot_plus1[out_tensor] = static_cast<int16_t>(++rsqrt_used);
+  }
+  RsqrtTable* t = &rsqrt_pool[rsqrt_slot_plus1[out_tensor] - 1];
+  t->tensor = -1;
+  for (int v = -128; v < 128; ++v) {
+    t->lut[static_cast<uint8_t>(v)] =
+        v >= op->input_offset
+            ? RsqrtEvalQuantized<int8_t>(context, node, static_cast<int8_t>(v))
+            : 0;
+  }
+  t->input_offset = op->input_offset;
+  t->output_offset = op->output_offset;
+  t->multiplier = op->multiplier;
+  t->shift = op->shift;
+  t->tensor = out_tensor;
+  return kTfLiteOk;
+}
+#endif  // GRAPH_OPT_ENABLE
+
 TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
   const auto* op_data = static_cast<const OpDataAbsRsqrt*>(node->user_data);
   TfLiteType type = op_data->input_type;
@@ -368,6 +429,28 @@ TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
           context, node, [](float f) { return 1.f / std::sqrt(f); },
           /*validate_input_func=*/nullptr, type);
     case kTfLiteInt8:
+#if GRAPH_OPT_ENABLE
+    {
+      const RsqrtTable* table = FindRsqrtTable(node->outputs->data[0], op_data);
+      const TfLiteEvalTensor* input =
+          tflite::micro::GetEvalInput(context, node, 0);
+      if (table != nullptr && input->type == kTfLiteInt8) {
+        TfLiteEvalTensor* output =
+            tflite::micro::GetEvalOutput(context, node, 0);
+        size_t n = ElementCount(*input->dims);
+        const size_t needed = gplan::NeededPrefix(context, node);
+        if (needed != 0 && needed < n) n = needed;
+        const int8_t* in = tflite::micro::GetTensorData<int8_t>(input);
+        int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
+        size_t i = 0;
+        for (; i < n && in[i] >= op_data->input_offset; ++i) {
+          out[i] = table->lut[static_cast<uint8_t>(in[i])];
+        }
+        if (i == n) return kTfLiteOk;
+        // an input the kernel rejects: let the kernel report it
+      }
+    }
+#endif  // GRAPH_OPT_ENABLE
       return EvalImplQuantized<int8_t>(context, node,
                                        elementwise::RsqrtEvalQuantized,
                                        elementwise::validate_input_func, type);
@@ -423,11 +506,17 @@ TfLiteRegistration Register_SQRT() {
 }
 
 TfLiteRegistration Register_RSQRT() {
+#if GRAPH_OPT_ENABLE
+  return tflite::micro::RegisterOp(elementwise::ElementWiseAbsRsqrtInit,
+                                   elementwise::RsqrtPrepareWithTable,
+                                   elementwise::RsqrtEval);
+#else
   return tflite::micro::RegisterOp(
       elementwise::ElementWiseAbsRsqrtInit,
       elementwise::PrepareAbsRsqrt<elementwise::IsRsqrtSupportedType,
                                    elementwise::kRsrqtNameId>,
       elementwise::RsqrtEval);
+#endif
 }
 
 TfLiteRegistration Register_SQUARE() {

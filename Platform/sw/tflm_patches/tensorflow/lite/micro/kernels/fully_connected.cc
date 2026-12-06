@@ -119,19 +119,35 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     case kTfLiteInt8: {
       switch (filter->type) {
         case kTfLiteInt8: {
+          const FullyConnectedParams op_params =
+              FullyConnectedParamsQuantized(data);
+          const int8_t* filter_data =
+              tflite::micro::GetTensorData<int8_t>(filter);
+          const int32_t* bias_data =
+              tflite::micro::GetOptionalTensorData<int32_t>(bias);
+          int8_t* out_data = tflite::micro::GetTensorData<int8_t>(output);
+          const int8_t* in_data = tflite::micro::GetTensorData<int8_t>(input);
 #if GRAPH_OPT_ENABLE
           {
-            // Every batch row of the input is the same row: compute one
-            // output row with the normal routine and replicate it.
             const int out_index = node->outputs->data[kFullyConnectedOutputTensor];
+            const int in_index = node->inputs->data[kFullyConnectedInputTensor];
+            gplan::ResetForm(out_index);
+            // Head of a reshape/transpose chain into a BATCH_MATMUL?
+            gplan::SplitRole split;
+            const bool has_split =
+                gplan::SplitRoleOf(context, out_index, &split);
+            if (has_split) {
+              gplan::ResetForm(split.end_tensor);
+              gplan::SetPeriod(split.end_tensor, 0);
+            }
+
             const RuntimeShape filter_shape = tflite::micro::GetTensorShape(filter);
             const RuntimeShape out_shape = tflite::micro::GetTensorShape(output);
             const int accum_depth =
                 filter_shape.Dims(filter_shape.DimensionsCount() - 1);
             const int out_depth = out_shape.Dims(out_shape.DimensionsCount() - 1);
             const int batches = out_shape.FlatSize() / out_depth;
-            const uint32_t p =
-                gplan::Period(node->inputs->data[kFullyConnectedInputTensor]);
+            const uint32_t p = gplan::Period(in_index);
             // Rows that anything will read (see Prepare's declaration).
             const uint32_t prefix = gplan::NeededPrefix(context, node);
             int rows = batches;
@@ -140,52 +156,165 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                   static_cast<int>((prefix + out_depth - 1) / out_depth);
               if (needed_rows < rows) rows = needed_rows;
             }
-            if (rows < batches &&
-                !(p > 0 && accum_depth % static_cast<int>(p) == 0 && rows > 1)) {
+            // Every batch row of the input is the same row?
+            const bool one_row =
+                p > 0 && accum_depth % static_cast<int>(p) == 0 && rows > 1;
+            if (rows < batches && !one_row) {
               const int32_t in_dims[2] = {rows, accum_depth};
               const int32_t out_dims[2] = {rows, out_depth};
+              in_data = gplan::PrefixOf(
+                  in_index, input, static_cast<size_t>(rows) * accum_depth);
               tflite::reference_integer_ops::FullyConnected(
-                  FullyConnectedParamsQuantized(data), RuntimeShape(2, in_dims),
-                  tflite::micro::GetTensorData<int8_t>(input), filter_shape,
-                  tflite::micro::GetTensorData<int8_t>(filter),
-                  tflite::micro::GetTensorShape(bias),
-                  tflite::micro::GetOptionalTensorData<int32_t>(bias),
-                  RuntimeShape(2, out_dims),
-                  tflite::micro::GetTensorData<int8_t>(output));
+                  op_params, RuntimeShape(2, in_dims), in_data, filter_shape,
+                  filter_data, tflite::micro::GetTensorShape(bias), bias_data,
+                  RuntimeShape(2, out_dims), out_data);
               gplan::SetPeriod(out_index, 0);
               break;
             }
-            if (p > 0 && accum_depth % static_cast<int>(p) == 0 && rows > 1) {
+            if (one_row) {
+              // Compute one output row with the normal routine; the others
+              // are copies of it.
               const int32_t in_dims[2] = {1, accum_depth};
               const int32_t out_dims[2] = {1, out_depth};
+              in_data = gplan::PrefixOf(in_index, input,
+                                        static_cast<size_t>(accum_depth));
               tflite::reference_integer_ops::FullyConnected(
-                  FullyConnectedParamsQuantized(data), RuntimeShape(2, in_dims),
-                  tflite::micro::GetTensorData<int8_t>(input), filter_shape,
-                  tflite::micro::GetTensorData<int8_t>(filter),
-                  tflite::micro::GetTensorShape(bias),
-                  tflite::micro::GetOptionalTensorData<int32_t>(bias),
-                  RuntimeShape(2, out_dims),
-                  tflite::micro::GetTensorData<int8_t>(output));
-              gplan::Replicate(tflite::micro::GetTensorData<int8_t>(output),
-                               static_cast<size_t>(out_depth),
-                               static_cast<size_t>(rows) * out_depth);
-              gplan::SetPeriod(out_index,
-                               rows == batches
-                                   ? static_cast<uint32_t>(out_depth)
-                                   : 0);
+                  op_params, RuntimeShape(2, in_dims), in_data, filter_shape,
+                  filter_data, tflite::micro::GetTensorShape(bias), bias_data,
+                  RuntimeShape(2, out_dims), out_data);
+              if (rows == batches &&
+                  gplan::ConsumersAware(context, out_index)) {
+                gplan::SetCompact(out_index, static_cast<uint32_t>(out_depth));
+              } else {
+                gplan::Replicate(out_data, static_cast<size_t>(out_depth),
+                                 static_cast<size_t>(rows) * out_depth);
+                gplan::SetPeriod(out_index,
+                                 rows == batches
+                                     ? static_cast<uint32_t>(out_depth)
+                                     : 0);
+              }
               break;
             }
             gplan::SetPeriod(out_index, 0);
+            in_data = gplan::FullDataOf(in_index, input);
+#if NPU_ENABLE
+            // An input the NPU wrote itself needs no write-back walk.
+            NpuPromiseScope promises;
+            if (gplan::InDdr(in_index)) npu_promise_in_ddr(in_data);
+            *npu_last_fc_output() = nullptr;
+#endif
+
+            if (has_split && rows == batches &&
+                split.heads * split.depth == out_depth) {
+              // The BATCH_MATMUL's other operand is one repeated value: it
+              // only needs the column sums of this output (graph_plan.h).
+              if (split.bmm_operand == 1 && !split.bmm_adj_x &&
+                  !split.bmm_adj_y && gplan::Period(split.bmm_lhs) == 1 &&
+                  gplan::MergeEndOf(context, split.bmm_out) >= 0 &&
+                  out_depth <= gplan::kMaxColumnSums && batches <= 257) {
+#if NPU_ENABLE
+                // The NPU sums every output channel on the side: run the
+                // layer there without writing the output at all.
+                NpuFcJob sum_job;
+                sum_job.input = in_data;
+                sum_job.filter = filter_data;
+                sum_job.bias = bias_data;
+                sum_job.output = out_data;
+                sum_job.rows = batches;
+                sum_job.accum_depth = accum_depth;
+                sum_job.out_depth = out_depth;
+                sum_job.input_offset = op_params.input_offset;
+                sum_job.output_multiplier = op_params.output_multiplier;
+                sum_job.output_shift = op_params.output_shift;
+                sum_job.output_offset = op_params.output_offset;
+                sum_job.activation_min = op_params.quantized_activation_min;
+                sum_job.activation_max = op_params.quantized_activation_max;
+                if (NPU_REV >= 2 && op_params.weights_offset == 0 &&
+                    npu_fc_supported(sum_job) &&
+                    npu_fc_colsums_supported(sum_job)) {
+                  npu_fc_run_colsums(sum_job, gplan::ColumnSumBuffer());
+                  gplan::SetColumnSums(split.end_tensor, out_depth);
+                  gplan::SetProvided(split.end_tensor);
+                  gplan::SetVirtual(out_index);
+                  break;
+                }
+#endif  // NPU_ENABLE
+                const int32_t in_dims[2] = {batches, accum_depth};
+                const int32_t out_dims[2] = {batches, out_depth};
+                tflite::reference_integer_ops::FullyConnected(
+                    op_params, RuntimeShape(2, in_dims), in_data, filter_shape,
+                    filter_data, tflite::micro::GetTensorShape(bias),
+                    bias_data, RuntimeShape(2, out_dims), out_data);
+                gplan::SumColumns(out_data, batches, out_depth,
+                                  gplan::ColumnSumBuffer());
+                gplan::SetColumnSums(split.end_tensor, out_depth);
+                gplan::SetProvided(split.end_tensor);
+                break;
+              }
+#if NPU_ENABLE
+              // Write what the nodes after this one would make of the output,
+              // straight from the NPU:
+              //  - rhs of a BATCH_MATMUL that transposes it: RESHAPE +
+              //    TRANSPOSE + that transposition, into the BATCH_MATMUL's
+              //    own buffer;
+              //  - otherwise RESHAPE + TRANSPOSE, into an alias buffer.
+              const size_t out_bytes = static_cast<size_t>(batches) * out_depth;
+              int8_t* transposed =
+                  (NPU_REV >= 2 && split.bmm_operand == 1 && !split.bmm_adj_y)
+                      ? gplan::TransposedBuffer(split.end_tensor, out_bytes)
+                      : nullptr;
+              int8_t* dst = transposed != nullptr
+                                ? transposed
+                                : gplan::SlotBuffer(split.slot, out_bytes);
+              NpuFcJob job;
+              job.input = in_data;
+              job.filter = filter_data;
+              job.bias = bias_data;
+              job.output = dst;
+              job.rows = batches;
+              job.accum_depth = accum_depth;
+              job.out_depth = out_depth;
+              job.input_offset = op_params.input_offset;
+              job.output_multiplier = op_params.output_multiplier;
+              job.output_shift = op_params.output_shift;
+              job.output_offset = op_params.output_offset;
+              job.activation_min = op_params.quantized_activation_min;
+              job.activation_max = op_params.quantized_activation_max;
+              if (dst != nullptr && op_params.weights_offset == 0 &&
+                  npu_fc_supported(job) &&
+                  npu_fc_split_supported(job, split.heads, split.depth, dst)) {
+                npu_fc_run_split(job, split.heads, split.depth, dst,
+                                 transposed != nullptr);
+                if (transposed != nullptr) {
+                  gplan::SetTransposedReady(split.end_tensor);
+                } else {
+                  gplan::SetAlias(split.end_tensor, dst);
+                }
+                gplan::SetProvided(split.end_tensor);
+                gplan::SetVirtual(out_index);
+                break;
+              }
+#endif  // NPU_ENABLE
+            }
+            // Whole layer, plain output.
+            tflite::reference_integer_ops::FullyConnected(
+                op_params, tflite::micro::GetTensorShape(input), in_data,
+                tflite::micro::GetTensorShape(filter), filter_data,
+                tflite::micro::GetTensorShape(bias), bias_data,
+                tflite::micro::GetTensorShape(output), out_data);
+#if NPU_ENABLE
+            // (the matrix engine wrote it straight to DDR)
+            if (rows == batches && *npu_last_fc_output() == out_data) {
+              gplan::SetInDdr(out_index);
+            }
+#endif
+            break;
           }
 #endif  // GRAPH_OPT_ENABLE
           tflite::reference_integer_ops::FullyConnected(
-              FullyConnectedParamsQuantized(data),
-              tflite::micro::GetTensorShape(input),
-              tflite::micro::GetTensorData<int8_t>(input),
-              tflite::micro::GetTensorShape(filter),
-              tflite::micro::GetTensorData<int8_t>(filter),
-              tflite::micro::GetTensorShape(bias),
-              tflite::micro::GetOptionalTensorData<int32_t>(bias),
+              op_params, tflite::micro::GetTensorShape(input), in_data,
+              tflite::micro::GetTensorShape(filter), filter_data,
+              tflite::micro::GetTensorShape(bias), bias_data,
               tflite::micro::GetTensorShape(output),
               tflite::micro::GetTensorData<int8_t>(output));
           break;

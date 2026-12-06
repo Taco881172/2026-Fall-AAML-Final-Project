@@ -13,7 +13,8 @@
 // enabled and every custom instruction runs on the Verilated hw/srcs/NPU.v.
 //   host_cosim <model.tflite> [...] [--selftest N] [--selftest-fc N]
 //              [--selftest-ew N] [--selftest-mat N] [--selftest-attn N]
-//              [--axi-latency C] [--axi-stall PERCENT] [--attn-fallback 1|2]
+//              [--selftest-ln N] [--axi-latency C] [--axi-stall PERCENT]
+//              [--attn-fallback 1|2] [--ln-cpu] [--loose-ddr]
 
 #include <stdint.h>
 #include <stdio.h>
@@ -36,6 +37,7 @@
 #include "fast_ops.h"
 #include "npu_api.h"
 #include "attn_chain.h"
+#include "ln_chain.h"
 #include "npu_attn.h"
 #include "npu_cosim.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
@@ -333,6 +335,71 @@ int NpuFcSelfTest(int count) {
              first / j.out_depth, first % j.out_depth,
              first < n ? want[first] : 0, first < n ? y[first] : 0);
     }
+#if NPU_REV >= 2
+    // By-products and output options of the same job.
+    static int32_t col_sums[NPU_FC_MAX_OUTC];
+    const char* what = nullptr;
+    if (j.out_depth <= NPU_FC_MAX_OUTC) {
+      // column sums left behind by the run above
+      npu_read_colsums(j.out_depth, col_sums);
+      for (int c = 0; c < j.out_depth && what == nullptr; ++c) {
+        int32_t s = 0;
+        for (int r = 0; r < j.rows; ++r) s += want[r * j.out_depth + c];
+        if (s != col_sums[c]) what = "column sums";
+      }
+      // column sums only: nothing may be written
+      memset(pool_y, 0x5A, sizeof(pool_y));
+      memset(col_sums, 0, sizeof(col_sums));
+      npu_fc_run_colsums(j, col_sums);
+      for (int c = 0; c < j.out_depth && what == nullptr; ++c) {
+        int32_t s = 0;
+        for (int r = 0; r < j.rows; ++r) s += want[r * j.out_depth + c];
+        if (s != col_sums[c]) what = "column sums (sums only)";
+      }
+      for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+        if (*p != 0x5A && what == nullptr) what = "sums-only run wrote memory";
+      }
+    }
+    // head by head, plain and transposed
+    static const int kHeads[] = {8, 4, 2, 1};
+    for (int k = 0; k < 4 && what == nullptr; ++k) {
+      const int heads = kHeads[(k + t) & 3];
+      const int depth = j.out_depth / heads;
+      if (j.out_depth % heads != 0 ||
+          !npu_fc_split_supported(j, heads, depth, y)) {
+        continue;
+      }
+      for (int transposed = 0; transposed < 2 && what == nullptr; ++transposed) {
+        memset(pool_y, 0x5A, sizeof(pool_y));
+        npu_fc_run_split(j, heads, depth, y, transposed != 0);
+        for (int h = 0; h < heads && what == nullptr; ++h) {
+          for (int r = 0; r < j.rows && what == nullptr; ++r) {
+            for (int d = 0; d < depth; ++d) {
+              const int8_t got =
+                  transposed ? y[(h * depth + d) * j.rows + r]
+                             : y[(h * j.rows + r) * depth + d];
+              if (got != want[r * j.out_depth + h * depth + d]) {
+                what = transposed ? "transposed head-split output"
+                                  : "head-split output";
+                break;
+              }
+            }
+          }
+        }
+        for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+          if ((p < y || p >= y + n) && *p != 0x5A && what == nullptr) {
+            what = "head-split run wrote outside the output";
+          }
+        }
+      }
+      break;  // one factorisation per job is enough
+    }
+    if (what != nullptr) {
+      ++fail;
+      printf("selftest-fc FAIL (%s): rows=%d accum=%d out=%d\n", what, j.rows,
+             j.accum_depth, j.out_depth);
+    }
+#endif  // NPU_REV >= 2
   }
   printf("[cosim] selftest-fc: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
          count, fail == 0 ? "ALL PASS" : "FAIL",
@@ -396,14 +463,14 @@ int NpuAttnSelfTest(int count) {
     j.exp_acc = exp_acc;
     j.exp_0 = exp_0;
     j.q_offset = (int32_t)(Rng() % 257u) - 128;
-    j.k_offset = (int32_t)(Rng() % 257u) - 128;
+    j.k_offset = (int32_t)(Rng() % 256u) - 127;
     j.score_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
     j.score_shift = -(int)(4 + Rng() % 12u);
     j.score_offset = (int32_t)(Rng() % 256u) - 128;
     j.score_min = -128;
     j.score_max = 127;
     j.p_offset = 128;
-    j.v_offset = (int32_t)(Rng() % 257u) - 128;
+    j.v_offset = (int32_t)(Rng() % 256u) - 127;
     j.out_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
     j.out_shift = -(int)(4 + Rng() % 12u);
     j.out_offset = (int32_t)(Rng() % 256u) - 128;
@@ -475,6 +542,134 @@ int NpuAttnSelfTest(int count) {
   return fail == 0 ? 0 : 1;
 }
 
+#if NPU_REV >= 3
+// The LayerNorm tail in one pass against the five operators run one after
+// the other in software (fast_ops.h, themselves checked against the
+// reference kernels).
+int NpuLnTailSelfTest(int count) {
+  static int8_t pool_x[125 * 512 + 8192];
+  static int8_t pool_y[125 * 512 + 8192];
+  static int8_t want[125 * 512];
+  static int8_t r[125], mean[125], gamma[512], beta[512];
+  static int32_t beta_scaled[512], sums[125];
+  const int kGuard = 96;
+  int fail = 0;
+  for (int t = 0; t < count && fail < 5; ++t) {
+    const int rows = (Rng() & 3u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
+    const int cols = (Rng() & 3u) == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));
+    int8_t* x = pool_x + 4 * (Rng() % 1024u);
+    int8_t* y = pool_y + kGuard + 4 * (Rng() % 1000u);
+    for (int i = 0; i < rows * cols; ++i) x[i] = (int8_t)Rng();
+    for (int i = 0; i < rows; ++i) {
+      r[i] = (int8_t)Rng();
+      mean[i] = (int8_t)Rng();
+    }
+    for (int i = 0; i < cols; ++i) {
+      gamma[i] = (int8_t)Rng();
+      beta[i] = (int8_t)Rng();
+    }
+    // Five nodes' parameters: three MULs, a SUB, an ADD.
+    tflite::ArithmeticParams p[5];
+    for (int k = 0; k < 5; ++k) {
+      p[k] = tflite::ArithmeticParams();
+      p[k].input1_offset = (int32_t)(Rng() % 257u) - 128;
+      p[k].input2_offset = (int32_t)(Rng() % 257u) - 128;
+      p[k].output_offset = (int32_t)(Rng() % 256u) - 128;
+      p[k].quantized_activation_min = -128;
+      p[k].quantized_activation_max = 127;
+      if ((Rng() & 3u) == 0) {
+        p[k].quantized_activation_min = -128 + (int32_t)(Rng() % 100u);
+        p[k].quantized_activation_max = 127 - (int32_t)(Rng() % 100u);
+      }
+      p[k].output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      if (k < 3) {
+        p[k].output_shift = -(int)(Rng() % 12u);
+      } else {
+        p[k].left_shift = 20;
+        p[k].input1_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+        p[k].input2_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+        p[k].input1_shift = -(int)(Rng() % 3u);
+        p[k].input2_shift = -(int)(Rng() % 3u);
+        p[k].output_shift = -(14 + (int)(Rng() % 8u));
+      }
+    }
+    static fastops::ScaleTables t_sub, t_add;
+    fastops::BuildScaleTables(p[3], &t_sub);
+    fastops::BuildScaleTables(p[4], &t_add);
+    const fastops::MulOp f1 = {p[0]}, f2 = {p[1]}, f3 = {p[2]};
+    const fastops::AddLike f4 = {p[3], t_sub, fastops::kSub};
+    const fastops::AddLike f5 = {p[4], t_add, fastops::kAdd};
+    for (int i = 0; i < rows; ++i) {
+      for (int c = 0; c < cols; ++c) {
+        const int8_t s = f1(r[i], gamma[c]);
+        const int8_t a = f2(x[i * cols + c], s);
+        const int8_t m = f3(mean[i], s);
+        const int8_t d = f4(beta[c], m);
+        want[i * cols + c] = f5(a, d);
+      }
+    }
+    NpuLnTailJob j;
+    j.x = x;
+    j.rows = rows;
+    j.cols = cols;
+    j.r = r;
+    j.mean = mean;
+    j.gamma = gamma;
+    for (int c = 0; c < cols; ++c) {
+      beta_scaled[c] = t_sub.t1[static_cast<uint8_t>(beta[c])];
+    }
+    j.beta_scaled = beta_scaled;
+    j.sub_table2 = t_sub.t2;
+    j.add_table_a = t_add.t1;
+    j.add_table_d = t_add.t2;
+    for (int k = 0; k < 5; ++k) {
+      j.stage[k].multiplier = p[k].output_multiplier;
+      j.stage[k].shift = p[k].output_shift;
+      j.stage[k].output_offset = p[k].output_offset;
+      j.stage[k].activation_min = p[k].quantized_activation_min;
+      j.stage[k].activation_max = p[k].quantized_activation_max;
+      j.stage[k].off_a = k < 3 ? p[k].input1_offset : 0;
+      j.stage[k].off_b = k < 3 ? p[k].input2_offset : 0;
+    }
+    j.out = y;
+    if (!npu_lntail_supported(j)) {
+      printf("selftest-ln: generated an unsupported job\n");
+      return 1;
+    }
+    memset(pool_y, 0x5A, sizeof(pool_y));
+    npu_lntail_run(j);
+    const int n = rows * cols;
+    const char* what = memcmp(y, want, (size_t)n) != 0 ? "wrong value" : nullptr;
+    for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y); ++q) {
+      if ((q < y || q >= y + n) && *q != 0x5A && what == nullptr) {
+        what = "wrote outside the output";
+      }
+    }
+    npu_read_rowsums(rows, sums);
+    for (int i = 0; i < rows && what == nullptr; ++i) {
+      int32_t s = 0;
+      for (int c = 0; c < cols; ++c) s += want[i * cols + c];
+      if (s != sums[i]) what = "row sums";
+    }
+    if (what != nullptr) {
+      ++fail;
+      int first = 0;
+      while (first < n && y[first] == want[first]) ++first;
+      printf("selftest-ln FAIL (%s): rows=%d cols=%d first bad index %d (row "
+             "%d, col %d) want=%d got=%d\n",
+             what, rows, cols, first, first / cols, first % cols,
+             first < n ? want[first] : 0, first < n ? y[first] : 0);
+    }
+  }
+  printf("[cosim] selftest-ln: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
+         count, fail == 0 ? "ALL PASS" : "FAIL",
+         (unsigned long long)npu_cosim_cycles(),
+         (unsigned long long)npu_cosim_write_beats());
+  npu_cosim_finish();
+  return fail == 0 ? 0 : 1;
+}
+#endif  // NPU_REV >= 3
+
 // Random BATCH_MATMUL matrices on the matrix engine against the plain
 // formula: both operands with an offset, row lengths that are not a multiple
 // of four, x and the output starting at any address.
@@ -505,7 +700,7 @@ int NpuMatSelfTest(int count) {
     j.w = w;
     j.out = y;
     j.x_offset = (int32_t)(Rng() % 257u) - 128;
-    j.w_offset = (int32_t)(Rng() % 257u) - 128;
+    j.w_offset = (int32_t)(Rng() % 256u) - 127;
     j.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
     j.output_shift = -(int)(Rng() % 16u);
     j.output_offset = (int32_t)(Rng() % 256u) - 128;
@@ -689,6 +884,33 @@ int NpuEwSelfTest(int count) {
              rows, cols, kinds[0], kinds[1], first, first / cols, first % cols,
              first < n ? want[first] : 0, first < n ? y[first] : 0);
     }
+#if NPU_REV >= 2
+    // Row sums of the result, left behind by the run above; then the same
+    // job asking for the sums only, which must not write anything.
+    const char* what = nullptr;
+    for (int pass = 0; pass < 2 && what == nullptr; ++pass) {
+      if (pass == 1) {
+        memset(pool_y, 0x5A, sizeof(pool_y));
+        j.sums_only = true;
+        npu_ew_run(j);
+        for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y); ++q) {
+          if (*q != 0x5A && what == nullptr) what = "sums-only run wrote memory";
+        }
+      }
+      memset(sums, 0, sizeof(sums));
+      npu_read_rowsums(rows, sums);
+      for (int r = 0; r < rows && what == nullptr; ++r) {
+        int32_t s = 0;
+        for (int c = 0; c < cols; ++c) s += want[r * cols + c];
+        if (s != sums[r]) what = pass ? "row sums (sums only)" : "row sums";
+      }
+    }
+    if (what != nullptr) {
+      ++fail;
+      printf("selftest-ew FAIL (%s): %s rows=%d cols=%d kinds=%d,%d\n", what,
+             kNames[op], rows, cols, kinds[0], kinds[1]);
+    }
+#endif  // NPU_REV >= 2
   }
   printf("[cosim] selftest-ew: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
          count, fail == 0 ? "ALL PASS" : "FAIL",
@@ -718,6 +940,8 @@ int main(int argc, char** argv) {
   int selftest_ew = 0;
   int selftest_mat = 0;
   int selftest_attn = 0;
+  int selftest_ln = 0;
+  bool loose_ddr = false;
   bool trace = true;
 #ifdef HOST_COSIM
   NpuCosimConfig cosim_cfg;
@@ -749,11 +973,20 @@ int main(int argc, char** argv) {
       selftest_mat = atoi(argv[++i]);
     } else if (a == "--selftest-attn" && i + 1 < argc) {
       selftest_attn = atoi(argv[++i]);
+    } else if (a == "--selftest-ln" && i + 1 < argc) {
+      selftest_ln = atoi(argv[++i]);
+    } else if (a == "--loose-ddr") {
+      loose_ddr = true;  // no strict DDR model (npu_cosim.h)
     } else if (a == "--axi-latency" && i + 1 < argc) {
       cosim_cfg.ar_latency = atoi(argv[++i]);
     } else if (a == "--attn-fallback" && i + 1 < argc) {
       // 1: the MUL of an attention chain gives up, 2: its last BATCH_MATMUL
       attn::SetForcedFallback(atoi(argv[++i]));
+#if NPU_REV >= 3
+    } else if (a == "--ln-cpu") {
+      // LayerNorm tails computed on the CPU instead of the NPU (ln_chain.h)
+      lnchain::ForcedCpu() = 1;
+#endif
     } else if (a == "--axi-stall" && i + 1 < argc) {
       cosim_cfg.stall_percent = atoi(argv[++i]);
 #endif
@@ -771,6 +1004,9 @@ int main(int argc, char** argv) {
   if (selftest_ew > 0) return NpuEwSelfTest(selftest_ew);
   if (selftest_mat > 0) return NpuMatSelfTest(selftest_mat);
   if (selftest_attn > 0) return NpuAttnSelfTest(selftest_attn);
+#if NPU_REV >= 3
+  if (selftest_ln > 0) return NpuLnTailSelfTest(selftest_ln);
+#endif
 #endif
 
   // Load the flatbuffer (16-byte aligned, like g_model on the board).
@@ -791,6 +1027,13 @@ int main(int argc, char** argv) {
     return 1;
   }
   fclose(f);
+
+#if defined(HOST_COSIM) && NPU_HW_CACHE
+  // From here on the co-simulation checks that the NPU never reads memory
+  // the CPU wrote without writing it back (npu_cosim.h). The model itself is
+  // part of the image on the board, so it counts as already in DDR.
+  if (!loose_ddr) npu_cosim_snapshot_ddr();
+#endif
 
   const tflite::Model* model = tflite::GetModel(model_buf);
   ProjectOpResolver resolver;

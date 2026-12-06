@@ -395,6 +395,16 @@ TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
   TfLiteStatus status =
       ReshapeOutputTensor(context, node, extended_lhs_shape, extended_rhs_shape,
                           adj_x, adj_y, output_rank, output);
+#if GRAPH_OPT_ENABLE
+  // Let the producer of the rhs fill the transposed copy directly.
+  if (status == kTfLiteOk && !adj_y && rhs_data->type == kTfLiteInt8 &&
+      op_data->rhs_transposed_tensor != nullptr &&
+      !op_data->rhs_is_constant_tensor) {
+    gplan::SetTransposedBuffer(node->inputs->data[kInputRhsTensor],
+                               op_data->rhs_transposed_tensor->data.data,
+                               static_cast<size_t>(NumElements(rhs_data)));
+  }
+#endif  // GRAPH_OPT_ENABLE
   return status;
 }
 
@@ -475,14 +485,74 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 #endif  // GRAPH_OPT_ENABLE
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
-  const TfLiteEvalTensor* lhs = op_context.lhs;
-  const TfLiteEvalTensor* rhs = op_context.rhs;
   TfLiteEvalTensor* output = op_context.output;
-  RuntimeShape orig_lhs_shape = tflite::micro::GetTensorShape(lhs);
-  RuntimeShape orig_rhs_shape = tflite::micro::GetTensorShape(rhs);
-
   bool adj_y = op_context.params->adj_y;
   bool adj_x = op_context.params->adj_x;
+#if GRAPH_OPT_ENABLE
+  // The operands may be compact or live in an alias buffer (graph_plan.h,
+  // forms): work on copies of the tensor headers that point at the data.
+  TfLiteEvalTensor lhs_view = *op_context.lhs;
+  TfLiteEvalTensor rhs_view = *op_context.rhs;
+  int merge_end = -1;  // end of the transpose/reshape chain after this node
+  {
+    const int out_index = node->outputs->data[kOutputTensor];
+    const int lhs_index = node->inputs->data[kInputLhsTensor];
+    const int rhs_index = node->inputs->data[kInputRhsTensor];
+    gplan::ResetForm(out_index);
+    if (lhs_view.type == kTfLiteInt8) {
+      merge_end = gplan::MergeEndOf(context, out_index);
+      if (merge_end >= 0) {
+        gplan::ResetForm(merge_end);
+        gplan::SetPeriod(merge_end, 0);
+      }
+      // The lhs is one repeated value p and the producer of the rhs handed
+      // over its column sums S instead of the tensor:
+      //   out[h][r][j] = requant((p + p_off) * (S[h][j] + C * v_off))
+      // for every row r. The 125 identical rows of every head, transposed
+      // and reshaped, are one block of H*D bytes repeated: deliver that.
+      int count = 0;
+      const int32_t* sums = gplan::ColumnSums(rhs_index, &count);
+      if (sums != nullptr) {
+        const TfLiteIntArray* rd = rhs_view.dims;
+        int8_t* block = gplan::SlotBuffer(gplan::kMergeSlot, count);
+        TF_LITE_ENSURE(context, merge_end >= 0 && block != nullptr &&
+                                    !adj_x && !adj_y && rd->size >= 2 &&
+                                    gplan::Period(lhs_index) == 1 &&
+                                    op_data->quantization != nullptr);
+        const QuantizationOpData& q = *op_data->quantization;
+        const int32_t keys = rd->data[rd->size - 2];
+        const int32_t p_term =
+            gplan::PrefixOf(lhs_index, &lhs_view, 1)[0] - q.lhs_zero_point;
+        const int32_t v_term = -keys * q.rhs_zero_point;
+        for (int i = 0; i < count; ++i) {
+          int32_t v = MultiplyByQuantizedMultiplier(
+                          p_term * (sums[i] + v_term), q.output_multiplier,
+                          q.output_shift) +
+                      q.output_zero_point;
+          v = std::max(v, q.output_activation_min);
+          v = std::min(v, q.output_activation_max);
+          block[i] = static_cast<int8_t>(v);
+        }
+        gplan::SetAlias(merge_end, block);
+        gplan::SetCompact(merge_end, static_cast<uint32_t>(count));
+        gplan::SetProvided(merge_end);
+        gplan::SetVirtual(out_index);
+        return kTfLiteOk;
+      }
+      lhs_view.data.int8 = const_cast<int8_t*>(
+          gplan::FullDataOf(lhs_index, op_context.lhs));
+      rhs_view.data.int8 = const_cast<int8_t*>(
+          gplan::FullDataOf(rhs_index, op_context.rhs));
+    }
+  }
+  const TfLiteEvalTensor* lhs = &lhs_view;
+  const TfLiteEvalTensor* rhs = &rhs_view;
+#else
+  const TfLiteEvalTensor* lhs = op_context.lhs;
+  const TfLiteEvalTensor* rhs = op_context.rhs;
+#endif  // GRAPH_OPT_ENABLE
+  RuntimeShape orig_lhs_shape = tflite::micro::GetTensorShape(lhs);
+  RuntimeShape orig_rhs_shape = tflite::micro::GetTensorShape(rhs);
 
   // Compress BatchMatMul when third from last RHS dimension is one.
   int32_t rhs_dims_count = orig_rhs_shape.DimensionsCount();
@@ -516,9 +586,17 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE(context, rhs_tensor != nullptr);
   TF_LITE_ENSURE(context, lhs_tensor != nullptr);
   if (!adj_y) {
+#if GRAPH_OPT_ENABLE
+    // The producer of the rhs wrote the transposed copy itself (graph_plan.h).
+    const bool ready =
+        gplan::TransposedReady(node->inputs->data[kInputRhsTensor]);
+#else
+    const bool ready = false;
+#endif
     // TODO(b/154760341): Constant tensors should already be transposed, but
     // we transpose once if necessary for now.
-    if (!(op_data->rhs_is_constant_tensor && op_data->rhs_is_transposed)) {
+    if (!ready &&
+        !(op_data->rhs_is_constant_tensor && op_data->rhs_is_transposed)) {
       TransposeRowsColumns(*rhs, rhs_tensor);
       op_data->rhs_is_transposed = true;
     }
@@ -578,7 +656,19 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
         // Last BATCH_MATMUL: its lhs is the pending softmax output.
         if (attn::PendingProbs(chain_in)) {
           if (!adj_x) {
-            attn::BeginExec();
+            // With a transpose/reshape chain behind this node, the NPU writes
+            // the end of that chain ([row][head][d]) into an alias buffer.
+            const RuntimeShape os = tflite::micro::GetTensorShape(output);
+            int8_t* merged = nullptr;
+            if (merge_end >= 0 && os.DimensionsCount() == 4 &&
+                os.Dims(0) == 1) {
+              merged = gplan::SlotBuffer(gplan::kMergeSlot,
+                                         static_cast<size_t>(os.FlatSize()));
+            }
+            attn::BeginExec(merged, os.DimensionsCount() == 4
+                                        ? os.Dims(1) * os.Dims(3)
+                                        : 0,
+                            static_cast<size_t>(os.FlatSize()));
             TF_LITE_ENSURE_OK(
                 context,
                 EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
@@ -587,6 +677,11 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
             if (attn::EndExec()) {
               gplan::SetPeriod(chain_out, 0);
               gplan::SetGroupRep(chain_out, 0, 0);
+              if (attn::ExecWasMerged()) {
+                gplan::SetAlias(merge_end, merged);
+                gplan::SetProvided(merge_end);
+                gplan::SetVirtual(chain_out);
+              }
               return kTfLiteOk;
             }
           }

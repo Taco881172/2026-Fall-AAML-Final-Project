@@ -1,0 +1,301 @@
+#ifndef PLATFORM_SW_PROJECT_LN_CHAIN_H_
+#define PLATFORM_SW_PROJECT_LN_CHAIN_H_
+
+// Joins the five nodes that end a layer normalisation into one pass through
+// the NPU (npu_api.h, npu_lntail_run):
+//
+//   n1  S = MUL(R, G)        n2  A = MUL(X, S)       n3  M = MUL(Mean, S)
+//   n4  D = SUB(B, M)        n5  Y = ADD(A, D)
+//
+// Which nodes form such a group is decided from the graph (graph_plan.h,
+// LnRoleOf). At run time n1..n4 only record their parameters and operands;
+// n5 computes Y from X in one go. The NPU runs every stage with the node's
+// own parameters, so Y is the same as when the five kernels run one after the
+// other. When the NPU cannot take the job, n5 computes the same thing on the
+// CPU with the element functions of fast_ops.h.
+//
+// Header-only: the state is shared between mul.cc, sub.cc and add.cc through
+// the function-local static of State().
+
+#include <stdint.h>
+#include <string.h>
+
+#include "fast_kernel.h"
+#include "fast_ops.h"
+#include "graph_plan.h"
+#include "npu_api.h"
+#include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/kernels/internal/types.h"
+
+// 1: diagnostic build. Every tail is computed three times (NPU as usual, NPU
+// again from / to buffers of its own, CPU), the differences are printed and
+// the CPU result is used.
+#ifndef LN_CHAIN_VERIFY
+#define LN_CHAIN_VERIFY 0
+#endif
+#if LN_CHAIN_VERIFY
+#include "tensorflow/lite/micro/micro_log.h"
+#endif
+
+#if GRAPH_OPT_ENABLE && NPU_ENABLE && NPU_REV >= 3
+
+namespace lnchain {
+
+const int kMaxRows = NPU_EW_MAX_ROWS;
+const int kMaxBytes = 65536;
+
+struct LnState {
+  int key;      // the S tensor of the group being recorded, -1 = none
+  int have;     // bit k: stage k + 1 recorded
+  tflite::ArithmeticParams p[5];
+  int8_t r[kMaxRows];
+  int8_t mean[kMaxRows];
+  const int8_t* gamma;
+  const int8_t* beta;
+  const int8_t* x;
+};
+
+inline LnState& State() {
+  static LnState s = {-1, 0, {}, {0}, {0}, nullptr, nullptr, nullptr};
+  return s;
+}
+
+// Host test hook: 1 = n5 uses the CPU instead of the NPU.
+inline int& ForcedCpu() {
+  static int forced = 0;
+  return forced;
+}
+
+// n1..n4. `role` is 1..4. Returns true when the node is deferred (its output
+// is then not computed); false means: run the node normally.
+inline bool Defer(int role, const gplan::LnChain& c,
+                  const tflite::ArithmeticParams& params,
+                  const TfLiteEvalTensor* input1,
+                  const TfLiteEvalTensor* input2) {
+  LnState& st = State();
+  if (role == 1) {
+    st.key = -1;
+    if (c.rows > kMaxRows || c.rows * c.cols > kMaxBytes) return false;
+    const TfLiteEvalTensor* r = c.r_first ? input1 : input2;
+    const TfLiteEvalTensor* g = c.r_first ? input2 : input1;
+    memcpy(st.r, r->data.int8, static_cast<size_t>(c.rows));
+    st.gamma = g->data.int8;
+    st.p[0] = params;
+    st.key = c.s;
+    st.have = 1;
+    return true;
+  }
+  // later stages only follow a recorded first stage of the same group
+  if (st.key != c.s || st.have != (1 << (role - 1)) - 1) return false;
+  if (role == 2) {
+    st.x = (c.x_first ? input1 : input2)->data.int8;
+  } else if (role == 3) {
+    memcpy(st.mean, (c.mean_first ? input1 : input2)->data.int8,
+           static_cast<size_t>(c.rows));
+  } else {
+    st.beta = input1->data.int8;
+  }
+  st.p[role - 1] = params;
+  st.have |= 1 << (role - 1);
+  return true;
+}
+
+// The X operand recorded by n2 (for the caller's write-back promise).
+inline const int8_t* RecordedX() { return State().x; }
+
+// n5. True when all four earlier nodes of this group were deferred, i.e. Y
+// has to be computed here.
+inline bool Pending(const gplan::LnChain& c) {
+  const LnState& st = State();
+  return st.key == c.s && st.have == 15;
+}
+
+// The tail on the CPU: rows x cols from `x` to `y`. `mid` (optional) receives
+// the intermediate values s, a, m, d of every element, four bytes each.
+inline void CpuTail(const gplan::LnChain& c, int rows, const LnState& st,
+                    const int8_t* x_base, const fastops::ScaleTables& t_sub,
+                    const fastops::ScaleTables& t_add, int8_t* y_base,
+                    int8_t* mid) {
+  const fastops::MulOp f1 = {st.p[0]}, f2 = {st.p[1]}, f3 = {st.p[2]};
+  const fastops::AddLike f4 = {st.p[3], t_sub, fastops::kSub};
+  const fastops::AddLike f5 = {st.p[4], t_add, fastops::kAdd};
+  for (int row = 0; row < rows; ++row) {
+    const int8_t* x = x_base + static_cast<size_t>(row) * c.cols;
+    int8_t* y = y_base + static_cast<size_t>(row) * c.cols;
+    for (int col = 0; col < c.cols; ++col) {
+      const int8_t s = c.r_first ? f1(st.r[row], st.gamma[col])
+                                 : f1(st.gamma[col], st.r[row]);
+      const int8_t a = c.x_first ? f2(x[col], s) : f2(s, x[col]);
+      const int8_t m = c.mean_first ? f3(st.mean[row], s) : f3(s, st.mean[row]);
+      const int8_t d = f4(st.beta[col], m);
+      y[col] = c.a_first ? f5(a, d) : f5(d, a);
+      if (mid != nullptr) {
+        int8_t* q = mid + 4 * (static_cast<size_t>(row) * c.cols + col);
+        q[0] = s; q[1] = a; q[2] = m; q[3] = d;
+      }
+    }
+  }
+}
+
+#if LN_CHAIN_VERIFY
+// Diagnostic: y1 = the NPU exactly as in the normal flow (X where it is, Y to
+// `out`), y2 = the NPU from a copy of X to a buffer of its own (both written /
+// flushed here, no promise), ref = the CPU. Prints what differs; `out` ends
+// up holding ref.
+inline void Verify(const gplan::LnChain& c, int rows, const LnState& st,
+                   NpuLnTailJob job, const fastops::ScaleTables& t_sub,
+                   const fastops::ScaleTables& t_add, int8_t* out) {
+  alignas(8) static int8_t vx[kMaxBytes];
+  alignas(8) static int8_t vy2[kMaxBytes];
+  static int8_t vy1[kMaxBytes];
+  static int8_t ref[kMaxBytes];
+  static int8_t mid[4 * kMaxBytes];
+  static int calls = 0, printed = 0;
+  const int n = rows * c.cols;
+  const int call = calls++;
+
+  memcpy(vx, st.x, static_cast<size_t>(n));
+  npu_lntail_run(job);                       // 1: the normal flow
+  memcpy(vy1, out, static_cast<size_t>(n));
+  npu_clear_promises();
+  job.x = vx;
+  job.out = vy2;
+  npu_lntail_run(job);                       // 2: buffers of its own
+  CpuTail(c, rows, st, vx, t_sub, t_add, ref, mid);
+
+  int bad1 = 0, bad2 = 0, d12 = 0, first = -1, last = -1;
+  int by_lane[4] = {0, 0, 0, 0}, m_neg = 0, a_neg = 0, d_neg = 0, bad_rows = 0;
+  int prev_row = -1;
+  for (int i = 0; i < n; ++i) {
+    const bool b1 = vy1[i] != ref[i], b2 = vy2[i] != ref[i];
+    bad1 += b1;
+    bad2 += b2;
+    d12 += vy1[i] != vy2[i];
+    if (b1 || b2) {
+      if (first < 0) first = i;
+      last = i;
+      ++by_lane[(i % c.cols) & 3];
+      m_neg += mid[4 * i + 2] < 0;
+      a_neg += mid[4 * i + 1] < 0;
+      d_neg += mid[4 * i + 3] < 0;
+      if (i / c.cols != prev_row) {
+        prev_row = i / c.cols;
+        ++bad_rows;
+      }
+    }
+  }
+  MicroPrintf("LNV call=%d rows=%d cols=%d x=%x out=%x bad1=%d bad2=%d d12=%d",
+              call, rows, c.cols, (unsigned)(uintptr_t)st.x,
+              (unsigned)(uintptr_t)out, bad1, bad2, d12);
+  if (bad1 + bad2 != 0) {
+    MicroPrintf("LNS first=%d last=%d rows=%d lane=%d/%d/%d/%d mneg=%d aneg=%d dneg=%d",
+                first, last, bad_rows, by_lane[0], by_lane[1], by_lane[2],
+                by_lane[3], m_neg, a_neg, d_neg);
+  }
+  if (bad1 + bad2 != 0 && printed < 3) {
+    ++printed;
+    for (int k = 0; k < 5; ++k) {
+      MicroPrintf("LNP stage=%d mult=%d shift=%d off=%d min=%d max=%d offa=%d offb=%d",
+                  k + 1, (int)job.stage[k].multiplier, job.stage[k].shift,
+                  (int)job.stage[k].output_offset,
+                  (int)job.stage[k].activation_min,
+                  (int)job.stage[k].activation_max, (int)job.stage[k].off_a,
+                  (int)job.stage[k].off_b);
+    }
+    MicroPrintf("LNP order r_first=%d x_first=%d mean_first=%d a_first=%d",
+                (int)c.r_first, (int)c.x_first, (int)c.mean_first,
+                (int)c.a_first);
+    int shown = 0;
+    for (int i = 0; i < n && shown < 24; ++i) {
+      if (vy1[i] == ref[i] && vy2[i] == ref[i]) continue;
+      // the first 12, then every 97th, to see more than one spot
+      if (shown >= 12 && (i % 97) != 0) continue;
+      ++shown;
+      const int row = i / c.cols, col = i % c.cols;
+      MicroPrintf("LNE row=%d col=%d x=%d r=%d mean=%d g=%d b=%d bs=%d s=%d a=%d m=%d d=%d ref=%d y1=%d y2=%d",
+                  row, col, vx[i], st.r[row], st.mean[row], st.gamma[col],
+                  st.beta[col], (int)job.beta_scaled[col], mid[4 * i],
+                  mid[4 * i + 1], mid[4 * i + 2], mid[4 * i + 3], ref[i],
+                  vy1[i], vy2[i]);
+    }
+    // the elements next to the first wrong one, right or wrong
+    for (int i = first > 2 ? first - 2 : 0; i < n && i < first + 6; ++i) {
+      MicroPrintf("LNN i=%d ref=%d y1=%d y2=%d", i, ref[i], vy1[i], vy2[i]);
+    }
+  }
+  memcpy(out, ref, static_cast<size_t>(n));
+}
+#endif  // LN_CHAIN_VERIFY
+
+// n5: computes the first `rows` rows of Y. `add_params` are n5's own.
+// Returns true when the NPU did it (its row sums of Y are then available).
+inline bool Run(const gplan::LnChain& c, int rows,
+                const tflite::ArithmeticParams& add_params, int8_t* out) {
+  LnState& st = State();
+  st.p[4] = add_params;
+  st.key = -1;  // consumed
+  fastops::ScaleTables scratch_sub, scratch_add;
+  const fastops::ScaleTables& t_sub =
+      fastkernel::ScaleTablesFor(c.d, st.p[3], &scratch_sub);
+  const fastops::ScaleTables& t_add =
+      fastkernel::ScaleTablesFor(c.y, st.p[4], &scratch_add);
+
+  // offsets of the first / second operand as the NPU orders them
+  const int32_t off_a[3] = {
+      c.r_first ? st.p[0].input1_offset : st.p[0].input2_offset,
+      c.x_first ? st.p[1].input1_offset : st.p[1].input2_offset,
+      c.mean_first ? st.p[2].input1_offset : st.p[2].input2_offset};
+  const int32_t off_b[3] = {
+      c.r_first ? st.p[0].input2_offset : st.p[0].input1_offset,
+      c.x_first ? st.p[1].input2_offset : st.p[1].input1_offset,
+      c.mean_first ? st.p[2].input2_offset : st.p[2].input1_offset};
+
+  NpuLnTailJob job;
+  job.x = st.x;
+  job.rows = rows;
+  job.cols = c.cols;
+  job.r = st.r;
+  job.mean = st.mean;
+  job.gamma = st.gamma;
+  job.sub_table2 = t_sub.t2;
+  job.add_table_a = c.a_first ? t_add.t1 : t_add.t2;
+  job.add_table_d = c.a_first ? t_add.t2 : t_add.t1;
+  for (int k = 0; k < 5; ++k) {
+    job.stage[k].multiplier = st.p[k].output_multiplier;
+    job.stage[k].shift = st.p[k].output_shift;
+    job.stage[k].output_offset = st.p[k].output_offset;
+    job.stage[k].activation_min = st.p[k].quantized_activation_min;
+    job.stage[k].activation_max = st.p[k].quantized_activation_max;
+    job.stage[k].off_a = k < 3 ? off_a[k] : 0;
+    job.stage[k].off_b = k < 3 ? off_b[k] : 0;
+  }
+  job.out = out;
+  static int32_t beta_scaled[NPU_EW_MAX_COLS];
+  if (c.cols <= NPU_EW_MAX_COLS && npu_lntail_supported(job) &&
+      ForcedCpu() == 0) {
+    for (int col = 0; col < c.cols; ++col) {
+      beta_scaled[col] = t_sub.t1[static_cast<uint8_t>(st.beta[col])];
+    }
+    job.beta_scaled = beta_scaled;
+#if LN_CHAIN_VERIFY
+    Verify(c, rows, st, job, t_sub, t_add, out);
+    return false;
+#else
+    npu_lntail_run(job);
+    return true;
+#endif
+  }
+
+  // CPU: the same five element functions the stand-alone kernels use. Y may
+  // share memory with X (X is dead once n2 has run), so the result goes
+  // through a buffer of its own.
+  static int8_t result[kMaxBytes];
+  CpuTail(c, rows, st, st.x, t_sub, t_add, result, nullptr);
+  memcpy(out, result, static_cast<size_t>(rows) * c.cols);
+  return false;
+}
+
+}  // namespace lnchain
+
+#endif  // GRAPH_OPT_ENABLE && NPU_ENABLE && NPU_REV >= 3
+#endif  // PLATFORM_SW_PROJECT_LN_CHAIN_H_

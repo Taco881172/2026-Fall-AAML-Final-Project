@@ -18,10 +18,13 @@
 //   funct3 = 6  FC_START      rs1[0] = load x into the X store first
 //                             returns 0 when the block has been written back
 //   funct3 = 7  VEC           funct7[0] = 0: write a small memory,
-//                               rs1[12:10] = 0 rowvec, 1 colvec, 2 tab1, 3 tab2,
-//                                            4 rmult, 5 rshift, 6 postlut
+//                               rs1[13:10] = 0 rowvec, 1 colvec, 2 tab1, 3 tab2,
+//                                            4 rmult, 5 rshift, 6 postlut,
+//                                            7 rowvec2, 8 colw, 9 tab3
 //                               rs1[9:0] = word index, rs2 = data
-//                             funct7[0] = 1: returns row sum rs1[6:0]
+//                             funct7[0] = 1: returns a sum computed on the side,
+//                               rs1[10] = 0 row sum rs1[6:0]
+//                               rs1[10] = 1 column sum rs1[8:0]
 //
 // Only one engine is ever active (every instruction blocks the CPU until
 // NPU_done), so the AXI master signals are simply switched between them.
@@ -115,6 +118,7 @@ module NPU (
     wire is_vec       = (f3 == F_VEC);
     wire is_cache     = (f3 == F_CACHE);
     wire [31:0] rs_data;
+    wire [31:0] cs_data;
 
     // matrix-engine wires (declared first: fc_busy steers the AXI sharing)
     wire        fc_busy;
@@ -158,10 +162,11 @@ module NPU (
     // ------------------------------------------------------------------
     npu_fc u_fc (
         .clk(clk), .rst_n(rst_n),
-        .cfg_we(NPU_start && is_fc_cfg), .cfg_idx(rs1_i[4:0]), .cfg_data(rs2_i),
-        .vec_we(NPU_start && is_vec && !funct7_i[0]), .vec_sel(rs1_i[12:10]),
+        .cfg_we(NPU_start && is_fc_cfg), .cfg_idx(rs1_i[5:0]), .cfg_data(rs2_i),
+        .vec_we(NPU_start && is_vec && !funct7_i[0]), .vec_sel(rs1_i[13:10]),
         .vec_idx(rs1_i[9:0]), .vec_data(rs2_i),
         .rs_idx(rs1_i[6:0]), .rs_data(rs_data),
+        .cs_idx(rs1_i[8:0]), .cs_data(cs_data),
         .start(NPU_start && is_fc_start), .start_load_x(rs1_i[0]),
         .busy(fc_busy), .done(fc_done),
         .m_araddr(fc_araddr), .m_arlen(fc_arlen), .m_arvalid(fc_arvalid),
@@ -263,18 +268,25 @@ module NPU (
     // ------------------------------------------------------------------
     // completion: one registered NPU_done pulse per instruction
     // ------------------------------------------------------------------
-    // Instructions that finish at once: FC_CFG, VEC and any unknown funct3.
-    wire quick = NPU_start && !is_dot && !is_fc_start && !is_cache;
+    // Instructions that finish at once: FC_CFG, VEC write and any unknown
+    // funct3. A VEC read answers one cycle later: rs1/rs2 stay stable for the
+    // whole instruction, so the sum memories get a full cycle to be read.
+    wire vec_read = is_vec && funct7_i[0];
+    wire quick    = NPU_start && !is_dot && !is_fc_start && !is_cache && !vec_read;
+    reg  vec_rd_pending;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             NPU_done <= 1'b0;
             NPU_out  <= 32'd0;
+            vec_rd_pending <= 1'b0;
         end else begin
-            NPU_done <= dot_done || fc_done || cache_done || quick;
-            if (dot_done)     NPU_out <= dot_out;
-            else if (fc_done) NPU_out <= 32'd0;
-            else if (quick)   NPU_out <= (is_vec && funct7_i[0]) ? rs_data : 32'd0;
+            vec_rd_pending <= NPU_start && vec_read;
+            NPU_done <= dot_done || fc_done || cache_done || quick || vec_rd_pending;
+            if (dot_done)            NPU_out <= dot_out;
+            else if (fc_done)        NPU_out <= 32'd0;
+            else if (vec_rd_pending) NPU_out <= rs1_i[10] ? cs_data : rs_data;
+            else if (quick)          NPU_out <= 32'd0;
         end
     end
 endmodule

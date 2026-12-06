@@ -47,11 +47,22 @@ size_t TensorBytes(const TfLiteEvalTensor* t) {
   return n;
 }
 
-uint32_t Fnv1a(const uint8_t* p, size_t n) {
+// `valid` != 0: only the first `valid` bytes are stored and the tensor is that
+// block repeated (graph_plan.h, forms). The checksum is of the whole tensor.
+uint32_t Fnv1a(const uint8_t* p, size_t n, size_t valid) {
   uint32_t h = 2166136261u;
+  if (valid == 0 || valid >= n) {
+    for (size_t i = 0; i < n; ++i) {
+      h ^= p[i];
+      h *= 16777619u;
+    }
+    return h;
+  }
+  size_t k = 0;
   for (size_t i = 0; i < n; ++i) {
-    h ^= p[i];
+    h ^= p[k];
     h *= 16777619u;
+    if (++k == valid) k = 0;
   }
   return h;
 }
@@ -115,7 +126,15 @@ void OpTracer::EndEvent(uint32_t event_handle) {
   // attention chain: this node passed its work on instead of computing
   if (attn::IsVirtual(out_tensor)) dead_[node] = 1;
 #endif
-  if (checksum_ && !dead_[node]) sum_[node] = Fnv1a(out->data.uint8, bytes);
+  // a node inside a reshape/transpose chain whose result went straight to
+  // the end of the chain
+  if (gplan::IsVirtual(out_tensor)) dead_[node] = 1;
+  if (checksum_ && !dead_[node]) {
+    const void* alias = gplan::Alias(out_tensor);
+    const uint8_t* data =
+        alias != nullptr ? static_cast<const uint8_t*>(alias) : out->data.uint8;
+    sum_[node] = Fnv1a(data, bytes, gplan::ValidBytes(out_tensor));
+  }
   if (hook_ != nullptr) hook_(hook_user_, node, tag_[node], out, bytes);
 }
 

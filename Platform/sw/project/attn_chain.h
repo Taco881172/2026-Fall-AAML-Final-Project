@@ -72,8 +72,13 @@ void SetSoftmax(const tflite::SoftmaxParams& params, int tensor);
 void WarmSoftmax(const tflite::SoftmaxParams& params);
 
 // ---- last BATCH_MATMUL -------------------------------------------------------
-void BeginExec();
+// merged != nullptr: write the heads interleaved into `merged`
+// ([row][head][j], `merged_stride` bytes per row, `merged_bytes` in all)
+// instead of each head's own `out`.
+void BeginExec(int8_t* merged, int merged_stride, size_t merged_bytes);
 bool Executing();
+// After a successful EndExec(): did the output go to `merged`?
+bool ExecWasMerged();
 // One head. vt: v_rows x keys (the transposed V of this head).
 // Returns false when this head cannot run on the NPU.
 bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,

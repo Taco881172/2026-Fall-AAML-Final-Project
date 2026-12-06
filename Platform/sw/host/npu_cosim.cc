@@ -37,10 +37,18 @@ uint32_t w_addr = 0;
 int w_beats_left = 0;
 int b_wait = -1;           // >= 0: cycles until BVALID; -1: nothing to answer
 
-// D-cache request interface: there is no cache on the host, so this only
-// plays the handshake (idle, then done a few cycles after each request).
+// D-cache request interface: the handshake (idle, then done a few cycles
+// after each request), and with the strict DDR model also its effect.
 int dc_wait = -1;          // >= 0: cycles until dcache_done_i
 uint64_t dc_requests = 0;
+
+// Strict DDR model (npu_cosim.h): the DDR view of [ddr_lo, ddr_hi).
+uint8_t* ddr = nullptr;
+uintptr_t ddr_lo = 0, ddr_hi = 0;
+// Per 32-byte line: dropped from the D-cache and not yet "used up". A line
+// the NPU has written is used up when the next output is announced.
+uint8_t* dropped = nullptr;
+std::deque<uint32_t> written_lines;
 
 [[noreturn]] void Fail(const char* what, uint32_t value) {
   fprintf(stderr, "\n[cosim] FATAL: %s (0x%08x) at NPU cycle %llu\n", what,
@@ -68,12 +76,44 @@ uint32_t ReadWord(uint32_t addr) {
                "passed to the NPU?");
   uint32_t word;
   memcpy(&word, (const void*)(uintptr_t)addr, 4);
+  if (ddr != nullptr) {
+    uint32_t in_ddr;
+    memcpy(&in_ddr, ddr + (addr - ddr_lo), 4);
+    if (in_ddr != word) {
+      Fail("NPU read of memory the CPU wrote and never wrote back to DDR "
+           "(missing npu_clean_range?)", addr);
+    }
+  }
   return word;
 }
 
 void WriteWord(uint32_t addr, uint32_t word) {
   CheckAddress(addr, "NPU write outside the host image");
   memcpy((void*)(uintptr_t)addr, &word, 4);
+  if (ddr != nullptr) {
+    memcpy(ddr + (addr - ddr_lo), &word, 4);
+    const uint32_t line = (uint32_t)((addr - ddr_lo) >> 5);
+    if (!dropped[line]) {
+      Fail("NPU write to a line that was not dropped from the D-cache first "
+           "(missing or short npu_prepare_output?)", addr);
+    }
+    if (written_lines.empty() || written_lines.back() != line) {
+      written_lines.push_back(line);
+    }
+  }
+}
+
+// One D-cache line request from the NPU's walker.
+void CacheLineRequest(uint32_t addr, bool write_back, bool invalidate) {
+  if (ddr == nullptr) return;
+  const uintptr_t line = (uintptr_t)addr & ~(uintptr_t)31;
+  if (line < ddr_lo || line + 32 > ddr_hi) return;  // not ours (stack, heap)
+  if (write_back) memcpy(ddr + (line - ddr_lo), (const void*)line, 32);
+  // dropped without (or after) the write-back: the CPU sees DDR again
+  if (invalidate) {
+    memcpy((void*)line, ddr + (line - ddr_lo), 32);
+    dropped[(line - ddr_lo) >> 5] = 1;
+  }
 }
 
 void Init() {
@@ -138,6 +178,12 @@ void Tick() {
   const bool dc_req = top->dcache_wb_o || top->dcache_invalidate_o ||
                       top->dcache_flush_o;
   if (dc_req && dc_wait >= 0) Fail("D-cache request while one is in flight", 0);
+  if (dc_req) {
+    // wb: write back, keep.  flush: write back, then drop.  invalidate: drop.
+    CacheLineRequest(top->dcache_addr_o,
+                     top->dcache_wb_o || top->dcache_flush_o,
+                     top->dcache_invalidate_o || top->dcache_flush_o);
+  }
 
   // Handshakes seen at the coming clock edge.
   const bool ar_fire = top->M_AXI_ARVALID && ar_ready;
@@ -234,6 +280,17 @@ uint64_t npu_cosim_instructions(void) { return instructions; }
 uint64_t npu_cosim_beats(void) { return beats_done; }
 uint64_t npu_cosim_write_beats(void) { return write_beats_done; }
 
+uint64_t npu_cosim_cache_requests(void) { return dc_requests; }
+
+void npu_cosim_snapshot_ddr(void) {
+  ddr_lo = (uintptr_t)&__executable_start;
+  ddr_hi = (uintptr_t)&_end;
+  if (ddr == nullptr) ddr = (uint8_t*)malloc(ddr_hi - ddr_lo);
+  if (dropped == nullptr) dropped = (uint8_t*)calloc(((ddr_hi - ddr_lo) >> 5) + 1, 1);
+  if (ddr == nullptr || dropped == nullptr) Fail("no memory for the DDR model", 0);
+  memcpy(ddr, (const void*)ddr_lo, ddr_hi - ddr_lo);
+}
+
 void npu_cosim_finish(void) {
   if (top != nullptr) {
     top->final();
@@ -246,6 +303,12 @@ void npu_cosim_finish(void) {
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
                           CfuWord rs2) {
   Init();
+  // A new output is being announced (CACHE with funct7[0] = 1,
+  // npu_prepare_output): lines written for earlier outputs are used up.
+  if ((funct3 & 7u) == 1 && (funct7 & 1u) != 0 && dropped != nullptr) {
+    for (uint32_t line : written_lines) dropped[line] = 0;
+    written_lines.clear();
+  }
   // Backend_top registers the operands and keeps them stable until the next
   // custom instruction; NPU_start is a one-cycle pulse.
   top->rs1_i = (uint32_t)rs1;

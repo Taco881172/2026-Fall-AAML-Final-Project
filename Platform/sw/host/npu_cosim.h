@@ -23,4 +23,26 @@ uint64_t npu_cosim_beats(void);         // AXI read beats transferred
 uint64_t npu_cosim_write_beats(void);   // AXI write beats transferred
 void npu_cosim_finish(void);
 
+// Strict DDR model. The host has one memory; the board has two views of it:
+// what the CPU sees through its D-cache, and what is in DDR, which is what
+// the NPU reads and writes. After this call the co-simulation keeps the DDR
+// view separately:
+//   - it starts as a copy of the host image as it is now (call it once the
+//     model is loaded, before the interpreter writes anything),
+//   - a D-cache write-back request copies that 32-byte line into it,
+//   - an NPU write goes to both views,
+//   - a D-cache invalidate request copies the line back from DDR: whatever
+//     the CPU had in its cache for that line is gone, as on the board,
+//   - an NPU read of bytes that differ between the two views stops the run:
+//     the CPU wrote them and nothing wrote them back, so on the board the
+//     NPU would have read old data.
+//   - an NPU write to a 32-byte line stops the run unless that line was
+//     dropped from the D-cache (invalidate or flush request) since the
+//     software last announced an output (npu_prepare_output): a copy left in
+//     the cache would hide the new data or overwrite it later.
+// (What cannot be seen here is the CPU touching such a line between the
+// drop and the NPU's write: host code reads and writes memory directly.)
+void npu_cosim_snapshot_ddr(void);
+uint64_t npu_cosim_cache_requests(void);  // D-cache line requests so far
+
 #endif  // PLATFORM_SW_HOST_NPU_COSIM_H_

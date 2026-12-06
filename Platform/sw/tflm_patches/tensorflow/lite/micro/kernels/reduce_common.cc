@@ -13,6 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <limits>
+#if defined(FAST_OPS_SELFCHECK) && FAST_OPS_SELFCHECK
+#include <stdio.h>
+#include <stdlib.h>
+#endif
+
 #include "graph_plan.h"
 #include "npu_api.h"
 #include "tensorflow/lite/c/builtin_op_data.h"
@@ -118,6 +124,169 @@ bool ReducesLastAxis(TfLiteType in_type, TfLiteType out_type,
   *cols = c;
   return true;
 }
+
+// The float finish of a quantized mean over `n` int8 values: exactly the
+// expressions of reference_ops::QuantizedMeanOrSum.
+inline int8_t MeanFinish(int32_t sum, size_t n, float scale, float bias,
+                         int32_t output_zero_point) {
+  float float_mean = static_cast<float>(sum) / static_cast<float>(n);
+  float result =
+      TfLiteMin(TfLiteRound(float_mean * scale + bias) + output_zero_point,
+                static_cast<float>(std::numeric_limits<int8_t>::max()));
+  result =
+      TfLiteMax(result, static_cast<float>(std::numeric_limits<int8_t>::min()));
+  return static_cast<int8_t>(result);
+}
+
+// MeanFinish() is a non-decreasing function of the row sum (every float
+// operation in it is monotonic in its one varying operand, the scale being
+// positive), so it is a staircase with at most 255 steps over the possible
+// sums [-128 n, 127 n]. The steps are located at Prepare by calling
+// MeanFinish() itself; Eval then finds the step by comparing integers.
+//   threshold[i] = smallest sum with MeanFinish(sum) >= -127 + i
+struct MeanTable {
+  int tensor;
+  int32_t cols;
+  int32_t input_zp;
+  int32_t output_zp;
+  float input_scale;
+  float output_scale;
+  int32_t threshold[255];
+  // Where to start looking: the steps are evenly spaced, so the step of a
+  // sum is close to first + (sum - threshold[first]) * slope / 65536.
+  int32_t first;
+  int32_t slope;
+};
+
+// Number of steps at or below `sum`, i.e. MeanFinish(sum) + 128. The guess
+// only decides where the search starts; the two loops make the answer exact.
+inline int MeanSteps(const MeanTable* t, int32_t sum) {
+  int g = t->first;
+  const int32_t d = sum - t->threshold[t->first];
+  if (d > 0) g += static_cast<int>((d * t->slope) >> 16);
+  if (g > 255) g = 255;
+  while (g < 255 && t->threshold[g] <= sum) ++g;
+  while (g > 0 && t->threshold[g - 1] > sum) --g;
+  return g;
+}
+const int kMeanPool = 64;
+const int kMeanMaxTensors = 1024;
+MeanTable mean_pool[kMeanPool];
+int16_t mean_slot_plus1[kMeanMaxTensors];
+int mean_used = 0;
+
+const MeanTable* FindMeanTable(int out_tensor, const OpDataReduce* op,
+                               int cols) {
+  if (out_tensor < 0 || out_tensor >= kMeanMaxTensors ||
+      mean_slot_plus1[out_tensor] == 0) {
+    return nullptr;
+  }
+  const MeanTable* t = &mean_pool[mean_slot_plus1[out_tensor] - 1];
+  if (t->tensor != out_tensor || t->cols != cols ||
+      t->input_zp != op->input_zp || t->output_zp != op->output_zp ||
+      t->input_scale != op->input_scale ||
+      t->output_scale != op->output_scale) {
+    return nullptr;
+  }
+  return t;
+}
+
+void BuildMeanTable(int out_tensor, const OpDataReduce* op, int cols) {
+  if (out_tensor < 0 || out_tensor >= kMeanMaxTensors || cols <= 0 ||
+      cols > 65536) {
+    return;
+  }
+  const float scale = op->input_scale / op->output_scale;
+  if (!(scale > 0.0f)) return;
+  const float bias = -op->input_zp * scale;
+  if (mean_slot_plus1[out_tensor] == 0) {
+    if (mean_used >= kMeanPool) return;
+    mean_slot_plus1[out_tensor] = static_cast<int16_t>(++mean_used);
+  }
+  MeanTable* t = &mean_pool[mean_slot_plus1[out_tensor] - 1];
+  t->tensor = -1;  // not usable until complete
+  const size_t n = static_cast<size_t>(cols);
+  const int32_t lo = -128 * cols, hi = 127 * cols;
+  const int32_t out_zp = op->output_zp;
+  const int top = MeanFinish(hi, n, scale, bias, out_zp);
+  int32_t s = lo;       // the previous threshold
+  int32_t width = 0;    // distance between the last two thresholds
+  for (int i = 0; i < 255; ++i) {
+    const int v = -127 + i;
+    if (v > top) {
+      t->threshold[i] = std::numeric_limits<int32_t>::max();
+      continue;
+    }
+    if (MeanFinish(s, n, scale, bias, out_zp) >= v) {
+      t->threshold[i] = s;
+      continue;
+    }
+    // a: finish(a) < v.   b: finish(b) >= v.   The steps are evenly spaced,
+    // so first try to land just below the next one.
+    int32_t a = s;
+    if (width > 1 && s + width - 1 < hi &&
+        MeanFinish(s + width - 1, n, scale, bias, out_zp) < v) {
+      a = s + width - 1;
+    }
+    int32_t b = hi;
+    for (int32_t step = 1;; step *= 2) {
+      if (step >= hi - a) break;  // b stays hi (finish(hi) = top >= v)
+      if (MeanFinish(a + step, n, scale, bias, out_zp) >= v) {
+        b = a + step;
+        break;
+      }
+      a += step;
+    }
+    while (b - a > 1) {
+      const int32_t mid = a + (b - a) / 2;
+      if (MeanFinish(mid, n, scale, bias, out_zp) >= v) {
+        b = mid;
+      } else {
+        a = mid;
+      }
+    }
+    t->threshold[i] = b;
+    width = b - s;
+    s = b;
+  }
+  // Search hint: the steps between the first and the last one inside the
+  // range of possible sums.
+  int first = 0, last = 254;
+  while (first < 254 && t->threshold[first + 1] <= lo) ++first;
+  while (last > first &&
+         t->threshold[last] == std::numeric_limits<int32_t>::max()) {
+    --last;
+  }
+  t->first = first;
+  t->slope = 0;
+  if (last > first && t->threshold[last] > t->threshold[first]) {
+    t->slope = static_cast<int32_t>(
+        (static_cast<int64_t>(last - first) << 16) /
+        (t->threshold[last] - t->threshold[first]));
+    // (sum - threshold[first]) * slope must fit 32 bits
+    if (static_cast<int64_t>(hi - lo) * t->slope > 0x7FFFFFFF) t->slope = 0;
+  }
+#if FAST_OPS_SELFCHECK
+  // Host only: every possible sum against the float expression.
+  for (int32_t sum = lo; sum <= hi; ++sum) {
+    const int count = MeanSteps(t, sum);
+    if (static_cast<int8_t>(count - 128) !=
+        MeanFinish(sum, n, scale, bias, out_zp)) {
+      fprintf(stderr, "[selfcheck] MEAN tensor %d MISMATCH at sum %d\n",
+              out_tensor, static_cast<int>(sum));
+      abort();
+    }
+  }
+  fprintf(stderr, "[selfcheck] MEAN tensor %d: %d sums ok\n", out_tensor,
+          static_cast<int>(hi - lo + 1));
+#endif
+  t->cols = cols;
+  t->input_zp = op->input_zp;
+  t->output_zp = op->output_zp;
+  t->input_scale = op->input_scale;
+  t->output_scale = op->output_scale;
+  t->tensor = out_tensor;
+}
 }  // namespace
 #endif  // GRAPH_OPT_ENABLE
 
@@ -157,6 +326,11 @@ TfLiteStatus PrepareMeanOrSumHelper(TfLiteContext* context, TfLiteNode* node,
       // Output element r only depends on input row r.
       gplan::DeclareRowLocal(node->outputs->data[0], 1, node->inputs->data[0],
                              static_cast<uint32_t>(cols));
+      // Locate the steps of the float finish now, outside Invoke.
+      if (!(op_data->input_zp == op_data->output_zp &&
+            op_data->input_scale == op_data->output_scale)) {
+        BuildMeanTable(node->outputs->data[0], op_data, cols);
+      }
     }
   }
 #endif  // GRAPH_OPT_ENABLE
@@ -308,13 +482,33 @@ TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
           const int32_t output_zero_point = op_data->output_zp;
           const float scale = op_data->input_scale / op_data->output_scale;
           const float bias = -input_zero_point * scale;
+          const MeanTable* table =
+              same_quantization
+                  ? nullptr
+                  : FindMeanTable(node->outputs->data[0], op_data, cols);
+          const int32_t sum_lo = -128 * cols, sum_hi = 127 * cols;
           // Row sums: on the NPU for big tensors, otherwise right here.
-          static int32_t npu_sums[NPU_EW_MAX_ROWS];
+          static int32_t own_sums[NPU_EW_MAX_ROWS];
+          const int32_t* npu_sums = own_sums;
           bool sums_from_npu = false;
 #if NPU_ENABLE
-          if (rows * cols >= 4096 && npu_rowsum_supported(in, rows, cols)) {
-            npu_rowsum(in, rows, cols, npu_sums);
-            sums_from_npu = true;
+          {
+            // The producer may have delivered the row sums with (or instead
+            // of) the tensor: graph_plan.h, row sums.
+            const int in_index = node->inputs->data[0];
+            const int32_t* given = gplan::RowSums(in_index, rows, cols);
+            if (given != nullptr) {
+              npu_sums = given;
+              sums_from_npu = true;
+            } else {
+              // a tensor that was not written must have come with its sums
+              TF_LITE_ENSURE(context, !gplan::IsVirtual(in_index));
+              if (rows * cols >= 4096 && rows <= NPU_EW_MAX_ROWS &&
+                  npu_rowsum_supported(in, rows, cols)) {
+                npu_rowsum(in, rows, cols, own_sums);
+                sums_from_npu = true;
+              }
+            }
           }
 #endif
           for (int r = 0; r < rows; ++r) {
@@ -328,16 +522,12 @@ TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
             if (same_quantization) {
               out[r] = static_cast<int8_t>(
                   sum / static_cast<int32_t>(num_elements_in_axis));
+            } else if (table != nullptr && sum >= sum_lo && sum <= sum_hi) {
+              // number of steps at or below this sum (see MeanTable)
+              out[r] = static_cast<int8_t>(MeanSteps(table, sum) - 128);
             } else {
-              float float_mean = static_cast<float>(sum) /
-                                 static_cast<float>(num_elements_in_axis);
-              float result = TfLiteMin(
-                  TfLiteRound(float_mean * scale + bias) + output_zero_point,
-                  static_cast<float>(std::numeric_limits<int8_t>::max()));
-              result = TfLiteMax(
-                  result,
-                  static_cast<float>(std::numeric_limits<int8_t>::min()));
-              out[r] = static_cast<int8_t>(result);
+              out[r] = MeanFinish(sum, num_elements_in_axis, scale, bias,
+                                  output_zero_point);
             }
           }
           gplan::SetPeriod(node->outputs->data[0], 0);

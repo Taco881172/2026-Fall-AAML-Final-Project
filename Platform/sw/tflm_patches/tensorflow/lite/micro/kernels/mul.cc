@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "attn_chain.h"
 #include "fast_kernel.h"
+#include "ln_chain.h"
 #include "graph_plan.h"
 
 #include "tensorflow/lite/c/common.h"
@@ -103,6 +104,22 @@ void AnalyzeUniformOutput(TfLiteContext* context, TfLiteNode* node) {
 }  // namespace
 #endif  // GRAPH_OPT_ENABLE
 
+#if GRAPH_OPT_ENABLE
+namespace {
+// Same fields EvalMulQuantizedReference() fills in.
+void FillMulParams(const OpDataMul* data, tflite::ArithmeticParams* op_params) {
+  *op_params = tflite::ArithmeticParams();
+  op_params->quantized_activation_min = data->output_activation_min;
+  op_params->quantized_activation_max = data->output_activation_max;
+  op_params->input1_offset = -data->input1_zero_point;
+  op_params->input2_offset = -data->input2_zero_point;
+  op_params->output_offset = data->output_zero_point;
+  op_params->output_multiplier = data->output_multiplier;
+  op_params->output_shift = data->output_shift;
+}
+}  // namespace
+#endif  // GRAPH_OPT_ENABLE
+
 TfLiteStatus MulPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(MulPrepare(context, node));
 #if GRAPH_OPT_ENABLE
@@ -125,6 +142,29 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
       tflite::micro::GetEvalInput(context, node, kMulInput2Tensor);
   TfLiteEvalTensor* output =
       tflite::micro::GetEvalOutput(context, node, kMulOutputTensor);
+
+#if GRAPH_OPT_ENABLE
+  gplan::ResetForm(node->outputs->data[kMulOutputTensor]);
+#endif
+
+#if GRAPH_OPT_ENABLE && NPU_ENABLE && NPU_REV >= 3
+  {
+    // One of the three MULs of a LayerNorm tail (ln_chain.h): only record
+    // it, the ADD that ends the tail computes everything in one pass.
+    const int out_index = node->outputs->data[kMulOutputTensor];
+    gplan::LnChain chain;
+    const int role = gplan::LnRoleOf(context, out_index, &chain);
+    if (role >= 1 && role <= 3 && output->type == kTfLiteInt8) {
+      tflite::ArithmeticParams op_params;
+      FillMulParams(data, &op_params);
+      if (lnchain::Defer(role, chain, op_params, input1, input2)) {
+        gplan::SetPeriod(out_index, 0);
+        gplan::SetVirtual(out_index);
+        return kTfLiteOk;
+      }
+    }
+  }
+#endif
 
 #if GRAPH_OPT_ENABLE && NPU_ENABLE
   {
@@ -171,23 +211,21 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
     const int out_index = node->outputs->data[kMulOutputTensor];
     int8_t value = 0;
     if (output->type == kTfLiteInt8 && gplan::UniformOutput(out_index, &value)) {
-      memset(output->data.int8, value, gplan::NumElements(output->dims));
-      gplan::SetPeriod(out_index, 1);
+      if (gplan::ConsumersAware(context, out_index)) {
+        output->data.int8[0] = value;      // one value says it all
+        gplan::SetCompact(out_index, 1);
+      } else {
+        memset(output->data.int8, value, gplan::NumElements(output->dims));
+        gplan::SetPeriod(out_index, 1);
+      }
       return kTfLiteOk;
     }
     gplan::SetPeriod(out_index, 0);
 
     fastops::Geometry geometry;
     if (fastkernel::BinarySupported(input1, input2, output, &geometry)) {
-      // Same fields EvalMulQuantizedReference() fills in.
-      tflite::ArithmeticParams op_params = {};
-      op_params.quantized_activation_min = data->output_activation_min;
-      op_params.quantized_activation_max = data->output_activation_max;
-      op_params.input1_offset = -data->input1_zero_point;
-      op_params.input2_offset = -data->input2_zero_point;
-      op_params.output_offset = data->output_zero_point;
-      op_params.output_multiplier = data->output_multiplier;
-      op_params.output_shift = data->output_shift;
+      tflite::ArithmeticParams op_params;
+      FillMulParams(data, &op_params);
       const fastops::MulOp f = {op_params};
 #if FAST_OPS_SELFCHECK
       // The reference here is the kernel's own entry point, so a mistake in
@@ -212,6 +250,7 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
       fastkernel::RunBinary(context, node, input1, input2, output, f);
       return kTfLiteOk;
     }
+    gplan::MaterializeInputs(context, node);
   }
 #endif  // GRAPH_OPT_ENABLE
 

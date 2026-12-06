@@ -45,6 +45,8 @@ struct State {
   bool executing;
   bool exec_ok;
   int exec_head;
+  int8_t* merged;
+  int merged_stride;
 };
 
 State st;
@@ -72,6 +74,7 @@ const SoftmaxTables* TablesFor(const tflite::SoftmaxParams& params) {
   return &t;
 }
 int forced_fallback = 0;
+bool last_exec_merged = false;
 
 void Reset() {
   st.pending = false;
@@ -164,12 +167,18 @@ void SetSoftmax(const tflite::SoftmaxParams& params, int tensor) {
 
 void WarmSoftmax(const tflite::SoftmaxParams& params) { TablesFor(params); }
 
-void BeginExec() {
+void BeginExec(int8_t* merged, int merged_stride, size_t merged_bytes) {
   st.executing = true;
   st.exec_ok = true;
   st.exec_head = 0;
+  st.merged = merged;
+  st.merged_stride = merged_stride;
+  last_exec_merged = false;
+  // The NPU writes it directly: the D-cache must not hold any of it.
+  if (merged != nullptr) npu_prepare_output(merged, merged_bytes);
 }
 bool Executing() { return st.executing; }
+bool ExecWasMerged() { return last_exec_merged; }
 
 bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,
               int32_t p_offset, int32_t v_offset, int32_t out_multiplier,
@@ -207,6 +216,15 @@ bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,
   j.out_min = out_min;
   j.out_max = out_max;
   j.out = out;
+  if (st.exec_head == 0 && st.merged != nullptr &&
+      ((v_rows & 3) != 0 || st.heads * v_rows != st.merged_stride)) {
+    st.merged = nullptr;  // shapes the interleaved layout does not cover
+  }
+  if (st.merged != nullptr) {
+    j.out = st.merged + st.exec_head * v_rows;
+    j.out_stride = st.merged_stride;
+    j.output_prepared = true;
+  }
   if (m.rows != rows || m.w_rows != keys || !NpuAttnSupported(j)) {
     st.exec_ok = false;
     return false;
@@ -220,6 +238,7 @@ bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,
 bool EndExec() {
   st.executing = false;
   const bool ok = st.exec_ok && st.exec_head == st.heads;
+  last_exec_merged = ok && st.merged != nullptr;
   if (ok) Reset();
   return ok;
 }

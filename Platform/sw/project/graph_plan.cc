@@ -52,8 +52,58 @@ uint32_t local_in_cols[kMaxTensors][2];
 uint32_t period[kMaxTensors];
 uint32_t group_row[kMaxTensors];
 uint32_t group_reps[kMaxTensors];
+// Forms: what the producer left behind this Invoke.
+uint32_t valid_bytes[kMaxTensors];     // 0 = all, else the leading bytes
+const void* alias_ptr[kMaxTensors];
+uint8_t virtual_now[kMaxTensors];
+uint8_t provided[kMaxTensors];
+uint8_t in_ddr[kMaxTensors];
+// Static, from the graph.
+uint8_t consumers_aware[kMaxTensors];
+int16_t skip_end_plus1[kMaxTensors];   // RESHAPE/TRANSPOSE output -> chain end
+int16_t merge_end_plus1[kMaxTensors];  // BATCH_MATMUL output -> chain end
+struct Split {
+  int16_t end_plus1;
+  int16_t bmm_lhs;
+  int16_t bmm_out;
+  uint16_t heads;
+  uint16_t depth;
+  uint8_t slot;
+  uint8_t bmm_operand;
+  uint8_t bmm_adj_x;
+  uint8_t bmm_adj_y;
+};
+Split split_role[kMaxTensors];         // by FULLY_CONNECTED output
+
+const size_t kSlotBytes = 65536;
+alignas(64) int8_t slot_buffer[4][kSlotBytes];
+int32_t column_sums[gplan::kMaxColumnSums];
+int column_sums_tensor = -1;
+int column_sums_count = 0;
+int32_t row_sums[gplan::kMaxRowSums];
+int row_sums_tensor = -1;
+int row_sums_rows = 0;
+int row_sums_cols = 0;
+uint8_t mean_use[kMaxTensors];
+const int kMaxLnChains = 32;
+gplan::LnChain ln_chain[kMaxLnChains];
+int ln_chains = 0;
+uint8_t ln_role[kMaxTensors];          // 0, or 1..5
+uint8_t ln_index[kMaxTensors];         // which chain
+void* transposed_ptr[kMaxTensors];
+uint32_t transposed_bytes[kMaxTensors];
+uint8_t transposed_ready[kMaxTensors];
 
 bool InRange(int tensor) { return tensor >= 0 && tensor < kMaxTensors; }
+
+size_t BytesOf(const TfLiteEvalTensor* eval) {
+  size_t bytes = 0;
+  if (eval == nullptr ||
+      tflite::TfLiteEvalTensorByteLength(eval, &bytes) != kTfLiteOk) {
+    return 0;
+  }
+  return bytes;
+}
 
 void Reset() {
   finalized = false;
@@ -71,6 +121,23 @@ void Reset() {
   memset(period, 0, sizeof(period));
   memset(group_row, 0, sizeof(group_row));
   memset(group_reps, 0, sizeof(group_reps));
+  memset(valid_bytes, 0, sizeof(valid_bytes));
+  memset(alias_ptr, 0, sizeof(alias_ptr));
+  memset(virtual_now, 0, sizeof(virtual_now));
+  memset(provided, 0, sizeof(provided));
+  memset(in_ddr, 0, sizeof(in_ddr));
+  memset(consumers_aware, 0, sizeof(consumers_aware));
+  memset(skip_end_plus1, 0, sizeof(skip_end_plus1));
+  memset(merge_end_plus1, 0, sizeof(merge_end_plus1));
+  memset(split_role, 0, sizeof(split_role));
+  memset(mean_use, 0, sizeof(mean_use));
+  memset(ln_role, 0, sizeof(ln_role));
+  ln_chains = 0;
+  memset(transposed_ptr, 0, sizeof(transposed_ptr));
+  memset(transposed_bytes, 0, sizeof(transposed_bytes));
+  memset(transposed_ready, 0, sizeof(transposed_ready));
+  column_sums_tensor = -1;
+  row_sums_tensor = -1;
 }
 
 // A Prepare-time call after a finished plan means a new interpreter is being
@@ -221,6 +288,283 @@ void Finalize(TfLiteContext* context) {
   }
   plan_graph = graph;
 
+  // ---- forms: which tensors only have aware consumers ----------------------
+  auto code_of = [&](const tflite::Operator* op) {
+    return tflite::GetBuiltinCode(codes->Get(op->opcode_index()));
+  };
+  static int16_t producer_plus1[kMaxTensors];
+  memset(producer_plus1, 0, sizeof(producer_plus1));
+  for (int t = 0; t < kMaxTensors; ++t) {
+    consumers_aware[t] = consumers[t] != 0xFFFF;
+  }
+  for (uint32_t n = 0; n < ops->size(); ++n) {
+    const tflite::Operator* op = ops->Get(n);
+    if (op->outputs() != nullptr) {
+      for (uint32_t i = 0; i < op->outputs()->size(); ++i) {
+        const int t = op->outputs()->Get(i);
+        if (InRange(t)) producer_plus1[t] = static_cast<int16_t>(n + 1);
+      }
+    }
+    const tflite::BuiltinOperator code = code_of(op);
+    const bool aware = code == tflite::BuiltinOperator_ADD ||
+                       code == tflite::BuiltinOperator_MUL ||
+                       code == tflite::BuiltinOperator_SOFTMAX ||
+                       code == tflite::BuiltinOperator_BATCH_MATMUL ||
+                       code == tflite::BuiltinOperator_TRANSPOSE ||
+                       code == tflite::BuiltinOperator_RESHAPE ||
+                       code == tflite::BuiltinOperator_FULLY_CONNECTED;
+    if (aware || op->inputs() == nullptr) continue;
+    for (uint32_t i = 0; i < op->inputs()->size(); ++i) {
+      const int t = op->inputs()->Get(i);
+      if (InRange(t)) consumers_aware[t] = 0;
+    }
+  }
+
+  // ---- tensors read by a MEAN over the last axis ---------------------------
+  for (uint32_t n = 0; n < ops->size(); ++n) {
+    const tflite::Operator* op = ops->Get(n);
+    if (code_of(op) != tflite::BuiltinOperator_MEAN || op->inputs() == nullptr ||
+        op->inputs()->size() != 2 || op->outputs() == nullptr ||
+        op->outputs()->size() != 1) {
+      continue;
+    }
+    const int in = op->inputs()->Get(0), axis = op->inputs()->Get(1);
+    const int out = op->outputs()->Get(0);
+    if (!InRange(in) || !InRange(axis) || !InRange(out)) continue;
+    const tflite::Tensor* in_tensor = graph->tensors()->Get(in);
+    const tflite::Tensor* axis_tensor = graph->tensors()->Get(axis);
+    if (in_tensor->type() != tflite::TensorType_INT8 ||
+        graph->tensors()->Get(out)->type() != tflite::TensorType_INT8 ||
+        in_tensor->shape() == nullptr || model->buffers() == nullptr ||
+        axis_tensor->buffer() >= model->buffers()->size()) {
+      continue;
+    }
+    const tflite::Buffer* buffer = model->buffers()->Get(axis_tensor->buffer());
+    if (buffer == nullptr || buffer->data() == nullptr ||
+        buffer->data()->size() != sizeof(int32_t)) {
+      continue;
+    }
+    int32_t a;
+    memcpy(&a, buffer->data()->data(), sizeof(a));
+    const int rank = static_cast<int>(in_tensor->shape()->size());
+    if (a < 0) a += rank;
+    if (rank < 1 || a != rank - 1) continue;
+    const int producer = producer_plus1[in] - 1;
+    mean_use[in] = (consumers[in] == 1 && producer >= 0 &&
+                    static_cast<uint32_t>(producer) + 1 == n)
+                       ? 2
+                       : 1;
+  }
+
+  // ---- LayerNorm tails -------------------------------------------------------
+  auto is_int8 = [&](int t) {
+    return InRange(t) &&
+           graph->tensors()->Get(t)->type() == tflite::TensorType_INT8;
+  };
+  auto is_const = [&](int t) {
+    if (!InRange(t) || model->buffers() == nullptr) return false;
+    const uint32_t b = graph->tensors()->Get(t)->buffer();
+    if (b == 0 || b >= model->buffers()->size()) return false;
+    const tflite::Buffer* buffer = model->buffers()->Get(b);
+    return buffer != nullptr && buffer->data() != nullptr &&
+           buffer->data()->size() != 0;
+  };
+  // total = number of elements, last = size of the last dimension
+  auto shape_of = [&](int t, int* total, int* last) -> bool {
+    const tflite::Tensor* tensor = graph->tensors()->Get(t);
+    if (tensor->shape() == nullptr) return false;
+    *total = 1;
+    *last = 1;
+    for (uint32_t i = 0; i < tensor->shape()->size(); ++i) {
+      *last = tensor->shape()->Get(i);
+      if (*last <= 0) return false;
+      *total *= *last;
+    }
+    return true;
+  };
+  for (uint32_t n = 0; n + 4 < ops->size() && ln_chains < kMaxLnChains; ++n) {
+    const tflite::Operator* o[5];
+    bool ok = true;
+    static const tflite::BuiltinOperator kCodes[5] = {
+        tflite::BuiltinOperator_MUL, tflite::BuiltinOperator_MUL,
+        tflite::BuiltinOperator_MUL, tflite::BuiltinOperator_SUB,
+        tflite::BuiltinOperator_ADD};
+    int out[5];
+    for (int k = 0; k < 5 && ok; ++k) {
+      o[k] = ops->Get(n + k);
+      ok = code_of(o[k]) == kCodes[k] && o[k]->inputs() != nullptr &&
+           o[k]->inputs()->size() == 2 && o[k]->outputs() != nullptr &&
+           o[k]->outputs()->size() == 1;
+      if (ok) {
+        out[k] = o[k]->outputs()->Get(0);
+        ok = is_int8(out[k]) && !dead[out[k]] && is_int8(o[k]->inputs()->Get(0)) &&
+             is_int8(o[k]->inputs()->Get(1));
+      }
+    }
+    if (!ok) continue;
+    gplan::LnChain c;
+    c.s = out[0]; c.a = out[1]; c.m = out[2]; c.d = out[3]; c.y = out[4];
+    const int i10 = o[0]->inputs()->Get(0), i11 = o[0]->inputs()->Get(1);
+    const int i20 = o[1]->inputs()->Get(0), i21 = o[1]->inputs()->Get(1);
+    const int i30 = o[2]->inputs()->Get(0), i31 = o[2]->inputs()->Get(1);
+    const int i40 = o[3]->inputs()->Get(0), i41 = o[3]->inputs()->Get(1);
+    const int i50 = o[4]->inputs()->Get(0), i51 = o[4]->inputs()->Get(1);
+    // n1: one constant operand (G), one computed (R)
+    if (is_const(i10) == is_const(i11)) continue;
+    c.r_first = is_const(i11);
+    c.r = c.r_first ? i10 : i11;
+    c.g = c.r_first ? i11 : i10;
+    // n2, n3: S and something else
+    if ((i20 == c.s) == (i21 == c.s) || (i30 == c.s) == (i31 == c.s)) continue;
+    c.x_first = i21 == c.s;
+    c.x = c.x_first ? i20 : i21;
+    c.mean_first = i31 == c.s;
+    c.mean = c.mean_first ? i30 : i31;
+    // n4: constant B minus M;  n5: A and D
+    if (i41 != c.m || !is_const(i40)) continue;
+    c.b = i40;
+    if (!((i50 == c.a && i51 == c.d) || (i50 == c.d && i51 == c.a))) continue;
+    c.a_first = i50 == c.a;
+    // nothing else reads the intermediate tensors
+    if (consumers[c.s] != 2 || consumers[c.a] != 1 || consumers[c.m] != 1 ||
+        consumers[c.d] != 1 || is_const(c.x) || is_const(c.mean)) {
+      continue;
+    }
+    // shapes: R, Mean one per row; G, B one per column; the rest rows x cols
+    int total, last, rows_r, cols_g, t2, l2;
+    if (!shape_of(c.y, &total, &last) || last < 1) continue;
+    c.cols = last;
+    c.rows = total / last;
+    if (!shape_of(c.r, &rows_r, &l2) || rows_r != c.rows || l2 != 1) continue;
+    if (!shape_of(c.mean, &t2, &l2) || t2 != c.rows || l2 != 1) continue;
+    if (!shape_of(c.g, &cols_g, &l2) || cols_g != c.cols || l2 != c.cols) continue;
+    if (!shape_of(c.b, &t2, &l2) || t2 != c.cols || l2 != c.cols) continue;
+    bool full = true;
+    const int fulls[5] = {c.x, c.s, c.a, c.m, c.d};
+    for (int k = 0; k < 5; ++k) {
+      full = full && shape_of(fulls[k], &t2, &l2) && t2 == total && l2 == last;
+    }
+    if (!full || c.rows < 2 || c.cols < 2) continue;
+    ln_chain[ln_chains] = c;
+    for (int k = 0; k < 5; ++k) {
+      ln_role[out[k]] = static_cast<uint8_t>(k + 1);
+      ln_index[out[k]] = static_cast<uint8_t>(ln_chains);
+    }
+    ++ln_chains;
+  }
+
+  // ---- reshape / transpose chains around BATCH_MATMUL ----------------------
+  auto dims_of = [&](int t, int* dims) -> int {
+    const tflite::Tensor* tensor = graph->tensors()->Get(t);
+    if (tensor->shape() == nullptr || tensor->shape()->size() > 4) return -1;
+    const int rank = static_cast<int>(tensor->shape()->size());
+    for (int i = 0; i < rank; ++i) dims[i] = tensor->shape()->Get(i);
+    return rank;
+  };
+  // the single consumer of t, if it has opcode `code` and reads t as input 0
+  auto next_op = [&](int t, tflite::BuiltinOperator code)
+      -> const tflite::Operator* {
+    if (!InRange(t) || consumers[t] != 1) return nullptr;
+    const tflite::Operator* op = ops->Get(only_consumer[t]);
+    if (code_of(op) != code || op->inputs() == nullptr ||
+        op->inputs()->size() < 1 || op->outputs() == nullptr ||
+        op->outputs()->size() != 1 || !InRange(op->outputs()->Get(0))) {
+      return nullptr;
+    }
+    if (code != tflite::BuiltinOperator_BATCH_MATMUL &&
+        op->inputs()->Get(0) != t) {
+      return nullptr;
+    }
+    return op;
+  };
+  auto swaps_middle = [&](const tflite::Operator* op) -> bool {
+    if (op->inputs()->size() < 2 || !InRange(op->inputs()->Get(1))) return false;
+    const tflite::Tensor* perm = graph->tensors()->Get(op->inputs()->Get(1));
+    if (model->buffers() == nullptr || perm->buffer() >= model->buffers()->size()) {
+      return false;
+    }
+    const tflite::Buffer* buffer = model->buffers()->Get(perm->buffer());
+    if (buffer == nullptr || buffer->data() == nullptr ||
+        buffer->data()->size() != 4 * sizeof(int32_t)) {
+      return false;
+    }
+    int32_t p[4];
+    memcpy(p, buffer->data()->data(), sizeof(p));
+    return p[0] == 0 && p[1] == 2 && p[2] == 1 && p[3] == 3;
+  };
+  for (uint32_t n = 0; n < ops->size(); ++n) {
+    const tflite::Operator* op = ops->Get(n);
+    if (op->outputs() == nullptr || op->outputs()->size() != 1) continue;
+    const int t0 = op->outputs()->Get(0);
+    if (!InRange(t0) || dead[t0]) continue;
+    int d1[4], d2[4], d0[4];
+    if (code_of(op) == tflite::BuiltinOperator_FULLY_CONNECTED) {
+      const tflite::Operator* reshape =
+          next_op(t0, tflite::BuiltinOperator_RESHAPE);
+      if (reshape == nullptr) continue;
+      const int t1 = reshape->outputs()->Get(0);
+      const tflite::Operator* transpose =
+          next_op(t1, tflite::BuiltinOperator_TRANSPOSE);
+      if (transpose == nullptr || !swaps_middle(transpose)) continue;
+      const int t2 = transpose->outputs()->Get(0);
+      const tflite::Operator* bmm =
+          next_op(t2, tflite::BuiltinOperator_BATCH_MATMUL);
+      if (bmm == nullptr || bmm->inputs()->size() != 2) continue;
+      const int lhs = bmm->inputs()->Get(0), rhs = bmm->inputs()->Get(1);
+      if ((lhs == t2) == (rhs == t2) || !InRange(lhs)) continue;
+      const int rank0 = dims_of(t0, d0);
+      if (rank0 < 1 || dims_of(t1, d1) != 4 || dims_of(t2, d2) != 4) continue;
+      int total0 = 1;
+      for (int i = 0; i < rank0; ++i) total0 *= d0[i];
+      const int tokens = d1[1], heads = d1[2], depth = d1[3];
+      if (d1[0] != 1 || d2[0] != 1 || d2[1] != heads || d2[2] != tokens ||
+          d2[3] != depth || heads < 1 || heads > 255 || depth < 1 ||
+          d0[rank0 - 1] != heads * depth || total0 != tokens * heads * depth) {
+        continue;
+      }
+      const auto* options = bmm->builtin_options_as_BatchMatMulOptions();
+      const int lhs_producer = producer_plus1[lhs] - 1;
+      const bool after_softmax =
+          lhs_producer >= 0 && code_of(ops->Get(lhs_producer)) ==
+                                   tflite::BuiltinOperator_SOFTMAX;
+      Split& s = split_role[t0];
+      s.end_plus1 = static_cast<int16_t>(t2 + 1);
+      s.bmm_lhs = static_cast<int16_t>(lhs);
+      s.bmm_out = static_cast<int16_t>(bmm->outputs()->Get(0));
+      s.heads = static_cast<uint16_t>(heads);
+      s.depth = static_cast<uint16_t>(depth);
+      s.bmm_operand = rhs == t2 ? 1 : 0;
+      s.slot = static_cast<uint8_t>(s.bmm_operand + (after_softmax ? 2 : 0));
+      s.bmm_adj_x = options != nullptr && options->adj_x();
+      s.bmm_adj_y = options != nullptr && options->adj_y();
+      skip_end_plus1[t1] = static_cast<int16_t>(t2 + 1);
+      skip_end_plus1[t2] = static_cast<int16_t>(t2 + 1);
+    } else if (code_of(op) == tflite::BuiltinOperator_BATCH_MATMUL) {
+      const tflite::Operator* transpose =
+          next_op(t0, tflite::BuiltinOperator_TRANSPOSE);
+      if (transpose == nullptr || !swaps_middle(transpose)) continue;
+      const int t4 = transpose->outputs()->Get(0);
+      const tflite::Operator* reshape =
+          next_op(t4, tflite::BuiltinOperator_RESHAPE);
+      if (reshape == nullptr) continue;
+      const int t5 = reshape->outputs()->Get(0);
+      if (!consumers_aware[t5] || dead[t5]) continue;
+      const int rank5 = dims_of(t5, d2);
+      if (dims_of(t0, d0) != 4 || dims_of(t4, d1) != 4 || rank5 < 1) continue;
+      int total5 = 1;
+      for (int i = 0; i < rank5; ++i) total5 *= d2[i];
+      const int heads = d0[1], tokens = d0[2], depth = d0[3];
+      if (d0[0] != 1 || d1[0] != 1 || d1[1] != tokens || d1[2] != heads ||
+          d1[3] != depth || d2[rank5 - 1] != heads * depth ||
+          total5 != tokens * heads * depth) {
+        continue;
+      }
+      merge_end_plus1[t0] = static_cast<int16_t>(t5 + 1);
+      skip_end_plus1[t4] = static_cast<int16_t>(t5 + 1);
+      skip_end_plus1[t5] = static_cast<int16_t>(t5 + 1);
+    }
+  }
+
   usable = true;
 }
 
@@ -355,6 +699,213 @@ bool GroupRep(int tensor, uint32_t* row_bytes, uint32_t* reps) {
   *row_bytes = group_row[tensor];
   *reps = group_reps[tensor];
   return true;
+}
+
+// ---- forms -----------------------------------------------------------------
+void ResetForm(int tensor) {
+  if (!InRange(tensor)) return;
+  valid_bytes[tensor] = 0;
+  alias_ptr[tensor] = nullptr;
+  virtual_now[tensor] = 0;
+  provided[tensor] = 0;
+  in_ddr[tensor] = 0;
+  transposed_ready[tensor] = 0;
+  if (column_sums_tensor == tensor) column_sums_tensor = -1;
+  if (row_sums_tensor == tensor) row_sums_tensor = -1;
+}
+
+bool ConsumersAware(TfLiteContext* context, int tensor) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(tensor) && consumers_aware[tensor] != 0;
+}
+
+void SetCompact(int tensor, uint32_t bytes) {
+  if (!InRange(tensor)) return;
+  period[tensor] = bytes;
+  valid_bytes[tensor] = bytes;
+}
+
+void SetAlias(int tensor, const void* data) {
+  if (InRange(tensor)) alias_ptr[tensor] = data;
+}
+
+void SetVirtual(int tensor) {
+  if (InRange(tensor)) virtual_now[tensor] = 1;
+}
+bool IsVirtual(int tensor) {
+  return InRange(tensor) && virtual_now[tensor] != 0;
+}
+
+void SetInDdr(int tensor) {
+  if (InRange(tensor)) in_ddr[tensor] = 1;
+}
+bool InDdr(int tensor) {
+  return InRange(tensor) && in_ddr[tensor] != 0 && alias_ptr[tensor] == nullptr &&
+         valid_bytes[tensor] == 0;
+}
+
+uint32_t ValidBytes(int tensor) {
+  return InRange(tensor) ? valid_bytes[tensor] : 0;
+}
+const void* Alias(int tensor) {
+  return InRange(tensor) ? alias_ptr[tensor] : nullptr;
+}
+
+const int8_t* DataOf(int tensor, const TfLiteEvalTensor* eval) {
+  if (InRange(tensor) && alias_ptr[tensor] != nullptr) {
+    return static_cast<const int8_t*>(alias_ptr[tensor]);
+  }
+  return eval->data.int8;
+}
+
+const int8_t* PrefixOf(int tensor, const TfLiteEvalTensor* eval, size_t bytes) {
+  int8_t* data = const_cast<int8_t*>(DataOf(tensor, eval));
+  if (!InRange(tensor) || valid_bytes[tensor] == 0 ||
+      bytes <= valid_bytes[tensor]) {
+    return data;
+  }
+  // Extend the written part, in whole periods, to cover `bytes`.
+  const size_t total = BytesOf(eval);
+  const size_t p = period[tensor] != 0 ? period[tensor] : 1;
+  size_t need = ((bytes + p - 1) / p) * p;
+  if (need > total) need = total;
+  in_ddr[tensor] = 0;  // the CPU writes into it
+  Replicate(data, valid_bytes[tensor], need);
+  valid_bytes[tensor] = need >= total ? 0 : static_cast<uint32_t>(need);
+  return data;
+}
+
+const int8_t* FullDataOf(int tensor, const TfLiteEvalTensor* eval) {
+  if (InRange(tensor) && valid_bytes[tensor] != 0) {
+    return PrefixOf(tensor, eval, BytesOf(eval));
+  }
+  return DataOf(tensor, eval);
+}
+
+void MaterializeInputs(TfLiteContext* context, const TfLiteNode* node) {
+  if (node->inputs == nullptr) return;
+  for (int i = 0; i < node->inputs->size; ++i) {
+    const int t = node->inputs->data[i];
+    if (!InRange(t) || (alias_ptr[t] == nullptr && valid_bytes[t] == 0)) {
+      continue;
+    }
+    TfLiteEvalTensor* eval = context->GetEvalTensor(context, t);
+    if (eval == nullptr || eval->data.data == nullptr) continue;
+    const size_t total = BytesOf(eval);
+    in_ddr[t] = 0;  // the CPU writes into it
+    if (alias_ptr[t] != nullptr) {
+      const size_t have = valid_bytes[t] != 0 ? valid_bytes[t] : total;
+      memcpy(eval->data.data, alias_ptr[t], have);
+      alias_ptr[t] = nullptr;
+    }
+    if (valid_bytes[t] != 0) {
+      Replicate(eval->data.data, valid_bytes[t], total);
+      valid_bytes[t] = 0;
+    }
+  }
+}
+
+// ---- reshape / transpose chains ---------------------------------------------
+bool SplitRoleOf(TfLiteContext* context, int fc_output, SplitRole* role) {
+  if (!finalized) Finalize(context);
+  if (!usable || !InRange(fc_output) ||
+      split_role[fc_output].end_plus1 == 0) {
+    return false;
+  }
+  const Split& s = split_role[fc_output];
+  role->end_tensor = s.end_plus1 - 1;
+  role->heads = s.heads;
+  role->depth = s.depth;
+  role->slot = s.slot;
+  role->bmm_operand = s.bmm_operand;
+  role->bmm_lhs = s.bmm_lhs;
+  role->bmm_out = s.bmm_out;
+  role->bmm_adj_x = s.bmm_adj_x != 0;
+  role->bmm_adj_y = s.bmm_adj_y != 0;
+  return true;
+}
+
+int MergeEndOf(TfLiteContext* context, int bmm_output) {
+  if (!finalized) Finalize(context);
+  if (!usable || !InRange(bmm_output)) return -1;
+  return merge_end_plus1[bmm_output] - 1;
+}
+
+int ChainEndOf(TfLiteContext* context, int tensor) {
+  if (!finalized) Finalize(context);
+  if (!usable || !InRange(tensor)) return -1;
+  return skip_end_plus1[tensor] - 1;
+}
+
+void SetProvided(int tensor) {
+  if (InRange(tensor)) provided[tensor] = 1;
+}
+bool Provided(int tensor) {
+  return InRange(tensor) && provided[tensor] != 0;
+}
+
+int8_t* SlotBuffer(int slot, size_t bytes) {
+  if (slot < 0 || slot > 3 || bytes > kSlotBytes) return nullptr;
+  return slot_buffer[slot];
+}
+
+int LnRoleOf(TfLiteContext* context, int tensor, LnChain* chain) {
+  if (!finalized) Finalize(context);
+  if (!usable || !InRange(tensor) || ln_role[tensor] == 0) return 0;
+  *chain = ln_chain[ln_index[tensor]];
+  return ln_role[tensor];
+}
+
+void SetTransposedBuffer(int rhs_tensor, void* data, size_t bytes) {
+  BeginDeclaration();
+  if (!InRange(rhs_tensor)) return;
+  transposed_ptr[rhs_tensor] = data;
+  transposed_bytes[rhs_tensor] = static_cast<uint32_t>(bytes);
+}
+int8_t* TransposedBuffer(int rhs_tensor, size_t bytes) {
+  if (!InRange(rhs_tensor) || transposed_ptr[rhs_tensor] == nullptr ||
+      transposed_bytes[rhs_tensor] != bytes) {
+    return nullptr;
+  }
+  return static_cast<int8_t*>(transposed_ptr[rhs_tensor]);
+}
+void SetTransposedReady(int rhs_tensor) {
+  if (InRange(rhs_tensor)) transposed_ready[rhs_tensor] = 1;
+}
+bool TransposedReady(int rhs_tensor) {
+  return InRange(rhs_tensor) && transposed_ready[rhs_tensor] != 0;
+}
+
+int MeanUse(TfLiteContext* context, int tensor) {
+  if (!finalized) Finalize(context);
+  return (usable && InRange(tensor)) ? mean_use[tensor] : 0;
+}
+int32_t* RowSumBuffer() { return row_sums; }
+void SetRowSums(int tensor, int rows, int cols) {
+  row_sums_tensor = tensor;
+  row_sums_rows = rows;
+  row_sums_cols = cols;
+}
+const int32_t* RowSums(int tensor, int rows, int cols) {
+  if (tensor < 0 || row_sums_tensor != tensor || row_sums_cols != cols ||
+      row_sums_rows < rows) {
+    return nullptr;
+  }
+  return row_sums;
+}
+void ClearRowSums(int tensor) {
+  if (row_sums_tensor == tensor) row_sums_tensor = -1;
+}
+
+int32_t* ColumnSumBuffer() { return column_sums; }
+void SetColumnSums(int tensor, int count) {
+  column_sums_tensor = tensor;
+  column_sums_count = count;
+}
+const int32_t* ColumnSums(int tensor, int* count) {
+  if (tensor < 0 || column_sums_tensor != tensor) return nullptr;
+  *count = column_sums_count;
+  return column_sums;
 }
 
 }  // namespace gplan

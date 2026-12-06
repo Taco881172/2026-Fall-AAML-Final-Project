@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/sub.h"
 
 #include "fast_kernel.h"
+#include "ln_chain.h"
 #include "graph_plan.h"
 
 #include "tensorflow/lite/c/builtin_op_data.h"
@@ -66,27 +67,51 @@ void EvalSub(TfLiteContext* context, TfLiteNode* node, TfLiteSubParams* params,
   }
 }
 
+// The quantized parameters of the node, as the reference kernel sets them.
+void FillSubParams(const OpDataSub* data, tflite::ArithmeticParams* op_params) {
+  op_params->left_shift = data->left_shift;
+  op_params->input1_offset = data->input1_offset;
+  op_params->input1_multiplier = data->input1_multiplier;
+  op_params->input1_shift = data->input1_shift;
+  op_params->input2_offset = data->input2_offset;
+  op_params->input2_multiplier = data->input2_multiplier;
+  op_params->input2_shift = data->input2_shift;
+  op_params->output_offset = data->output_offset;
+  op_params->output_multiplier = data->output_multiplier;
+  op_params->output_shift = data->output_shift;
+  SetActivationParams(data->output_activation_min, data->output_activation_max,
+                      op_params);
+}
+
 TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
                               TfLiteSubParams* params, const OpDataSub* data,
                               const TfLiteEvalTensor* input1,
                               const TfLiteEvalTensor* input2,
                               TfLiteEvalTensor* output) {
   tflite::ArithmeticParams op_params;
-  op_params.left_shift = data->left_shift;
-  op_params.input1_offset = data->input1_offset;
-  op_params.input1_multiplier = data->input1_multiplier;
-  op_params.input1_shift = data->input1_shift;
-  op_params.input2_offset = data->input2_offset;
-  op_params.input2_multiplier = data->input2_multiplier;
-  op_params.input2_shift = data->input2_shift;
-  op_params.output_offset = data->output_offset;
-  op_params.output_multiplier = data->output_multiplier;
-  op_params.output_shift = data->output_shift;
-  SetActivationParams(data->output_activation_min, data->output_activation_max,
-                      &op_params);
+  FillSubParams(data, &op_params);
   bool need_broadcast = reference_ops::ProcessBroadcastShapes(
       tflite::micro::GetTensorShape(input1),
       tflite::micro::GetTensorShape(input2), &op_params);
+
+#if GRAPH_OPT_ENABLE
+  gplan::ResetForm(node->outputs->data[kSubOutputTensor]);
+#endif
+
+#if GRAPH_OPT_ENABLE && NPU_ENABLE && NPU_REV >= 3
+  {
+    // The SUB of a LayerNorm tail (ln_chain.h): only record it.
+    const int out_index = node->outputs->data[kSubOutputTensor];
+    gplan::LnChain chain;
+    if (output->type == kTfLiteInt8 &&
+        gplan::LnRoleOf(context, out_index, &chain) == 4 &&
+        lnchain::Defer(4, chain, op_params, input1, input2)) {
+      gplan::SetPeriod(out_index, 0);
+      gplan::SetVirtual(out_index);
+      return kTfLiteOk;
+    }
+  }
+#endif
 
 #if GRAPH_OPT_ENABLE
   {
@@ -94,8 +119,9 @@ TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
     gplan::SetPeriod(out_index, 0);
     fastops::Geometry geometry;
     if (fastkernel::BinarySupported(input1, input2, output, &geometry)) {
-      fastops::ScaleTables tables;
-      fastops::BuildScaleTables(op_params, &tables);
+      fastops::ScaleTables scratch_tables;
+      const fastops::ScaleTables& tables =
+          fastkernel::ScaleTablesFor(out_index, op_params, &scratch_tables);
       const fastops::AddLike f = {op_params, tables, fastops::kSub};
 #if FAST_OPS_SELFCHECK
       fastkernel::SelfCheck(
@@ -192,6 +218,13 @@ TfLiteStatus SubPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(SubPrepare(context, node));
 #if GRAPH_OPT_ENABLE
   fastkernel::DeclareBinary(context, node);
+  if (node->user_data != nullptr) {
+    // Build this node's scale tables now, outside Invoke.
+    tflite::ArithmeticParams op_params;
+    FillSubParams(static_cast<const OpDataSub*>(node->user_data), &op_params);
+    fastkernel::WarmScaleTables(node->outputs->data[kSubOutputTensor],
+                                op_params);
+  }
 #endif
   return kTfLiteOk;
 }

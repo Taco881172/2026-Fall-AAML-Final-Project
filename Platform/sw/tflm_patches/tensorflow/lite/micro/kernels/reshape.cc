@@ -92,6 +92,23 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 #if GRAPH_OPT_ENABLE
   if (gplan::IsDead(context, node)) return kTfLiteOk;  // nobody reads it
+  {
+    // Inside a reshape/transpose chain whose head already delivered the end
+    // of the chain (graph_plan.h): nothing to do.
+    const int out_index = node->outputs->data[kOutputTensor];
+    const int end = gplan::ChainEndOf(context, out_index);
+    if (end >= 0 && gplan::Provided(end)) {
+      if (out_index != end) {
+        gplan::ResetForm(out_index);
+        gplan::SetVirtual(out_index);
+      } else if (gplan::Alias(end) == nullptr) {
+        gplan::SetVirtual(out_index);
+      }
+      return kTfLiteOk;
+    }
+    gplan::ResetForm(out_index);
+    gplan::MaterializeInputs(context, node);
+  }
   // The bytes are unchanged, so any repetition carries over.
   gplan::SetPeriod(node->outputs->data[kOutputTensor],
                    gplan::Period(node->inputs->data[kInputTensor]));

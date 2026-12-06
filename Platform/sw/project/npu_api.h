@@ -22,6 +22,27 @@
 #define NPU_ENABLE 1
 #endif
 
+// Which NPU.v / npu_fc.v the software talks to. The default is the RTL in
+// hw/srcs; a lower number makes the kernels avoid the newer features, so the
+// same sources run on an older bitstream (useful to bisect a board problem).
+//   1  matrix engine + attention (FLAGS postlut / maxtrack / keep_y)
+//   2  + column sums and row sums on the side, keep_y for element-wise jobs,
+//        FLAGS.flat (transposed write-back)
+//   3  + LayerNorm tail in one pass (OP_LNTAIL)
+// (Two weights per cycle, the read FIFO and the streaming write-back are not
+// visible to the software.)
+//
+// The RTL in hw/srcs has all of 3, but the software stays at 2: on the board
+// OP_LNTAIL gives wrong results. Vivado packs the pipeline registers of the
+// 20-bit npu_requant instances into two cascaded DSP48E1s and, in the full
+// design, leaves the second one without its A registers, so the upper partial
+// product runs two cycles ahead of the lower one. The RTL simulation
+// (co-simulation) is correct and cannot show this. Everything else of 3 is
+// verified on the board with NPU_REV 2.
+#ifndef NPU_REV
+#define NPU_REV 2
+#endif
+
 #define NPU_MAX_N 2048        // bytes per dot product (a[] buffer in the NPU)
 #define NPU_OFFSET_MIN (-256) // offset is a signed 9-bit field
 #define NPU_OFFSET_MAX 255
@@ -73,6 +94,12 @@ enum {
   NPU_FC_FLAGS = 23,   // attention only (npu_attn.h); 0 for everything else
 };
 
+// FLAGS bits.
+#define NPU_FLAG_POSTLUT 1u   // FC: results go through postlut (attention)
+#define NPU_FLAG_MAXTRACK 2u  // FC: keep the maximum of every row (attention)
+#define NPU_FLAG_KEEP_Y 4u    // leave the result in the Y store, no write-back
+#define NPU_FLAG_FLAT 8u      // FC: write back channel by channel (transposed)
+
 // OP_MODE values.
 enum {
   NPU_OP_FC = 0,
@@ -95,11 +122,53 @@ enum { NPU_VEC_ROW = 0, NPU_VEC_COL = 1, NPU_VEC_TAB1 = 2, NPU_VEC_TAB2 = 3 };
 #define NPU_EW_MAX_ROWS 125
 #define NPU_EW_MAX_COLS 512
 
+// 1: a kernel may promise that an input is already in DDR (it was written
+//    there by the NPU and the CPU has not written it since; graph_plan.h,
+//    InDdr), and the write-back walk over that input is skipped.
+// 0: every input is walked.
+#ifndef NPU_TRUST_DDR
+#define NPU_TRUST_DDR 1
+#endif
+
+// Promises are made right before an NPU job and withdrawn right after it:
+// npu_promise_in_ddr(start of the tensor) ... job ... npu_clear_promises().
+static inline const void** npu_promises(void) {
+  static const void* promised[2] = {nullptr, nullptr};
+  return promised;
+}
+static inline void npu_promise_in_ddr(const void* ptr) {
+#if NPU_TRUST_DDR
+  const void** p = npu_promises();
+  p[p[0] == nullptr ? 0 : 1] = ptr;
+#else
+  (void)ptr;
+#endif
+}
+static inline void npu_clear_promises(void) {
+  const void** p = npu_promises();
+  p[0] = nullptr;
+  p[1] = nullptr;
+}
+// Withdraws the promises at the end of a scope, whichever way it is left.
+struct NpuPromiseScope {
+  ~NpuPromiseScope() { npu_clear_promises(); }
+};
+
+// The output of the last npu_fc_run(), for a caller that cannot see whether
+// the job it handed down really ran on the matrix engine.
+static inline const void** npu_last_fc_output(void) {
+  static const void* last = nullptr;
+  return &last;
+}
+
 // The NPU reads DDR directly, behind the D-cache. Anything the CPU wrote and
 // the NPU is about to read has to be written back first.
 // (Model weights never need this: the CPU never writes them.)
 static inline void npu_clean_range(const void* ptr, size_t bytes) {
   if (bytes == 0) return;
+#if NPU_TRUST_DDR
+  if (ptr == npu_promises()[0] || ptr == npu_promises()[1]) return;
+#endif
 #if NPU_HW_CACHE
   cfu_op1(0, ptr, bytes);
   return;
@@ -113,6 +182,11 @@ static inline void npu_clean_range(const void* ptr, size_t bytes) {
 
 static inline bool npu_offset_ok(int32_t offset) {
   return offset >= NPU_OFFSET_MIN && offset <= NPU_OFFSET_MAX;
+}
+// Offset added to every streamed weight byte: weight + offset must stay
+// within +-255 (npu_mac_pair in npu_fc.v relies on it).
+static inline bool npu_weight_offset_ok(int32_t offset) {
+  return offset >= -127 && offset <= 128;
 }
 
 // sum_{k<n} (a[k] + a_offset) * b[k], 1 <= n <= NPU_MAX_N.
@@ -223,6 +297,103 @@ static inline void npu_fc_run(const NpuFcJob& j) {
     cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
     cfu_op6(0, c0 == 0 ? 1 : 0, 0);
   }
+  *npu_last_fc_output() = j.output;
+}
+
+// Sums the NPU computes on the side (npu_fc.v): the sum of every output row
+// of the last element-wise job, the sum of every output channel (over the
+// rows) of the last FC job.
+static inline void npu_read_rowsums(int rows, int32_t* sums) {
+  for (int r = 0; r < rows; ++r) sums[r] = (int32_t)cfu_op7(1, r, 0);
+}
+static inline void npu_read_colsums(int count, int32_t* sums) {
+  for (int c = 0; c < count; ++c) {
+    sums[c] = (int32_t)cfu_op7(1, (1u << 10) | (uint32_t)c, 0);
+  }
+}
+
+// The same FULLY_CONNECTED, but only sums[c] = sum over the rows of
+// output[r][c] is wanted: the output itself is not written anywhere.
+// j.output is not used (npu_fc_supported() wants any aligned pointer).
+static inline bool npu_fc_colsums_supported(const NpuFcJob& j) {
+  return j.out_depth <= NPU_FC_MAX_OUTC;
+}
+
+static inline void npu_fc_run_colsums(const NpuFcJob& j, int32_t* sums) {
+  const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
+  npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
+  if (j.bias == nullptr) {
+    npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+  }
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+  cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
+  cfu_op5(0, NPU_FC_W_OFF, 0);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
+  cfu_op5(0, NPU_FC_X_PTR, j.input);
+  cfu_op5(0, NPU_FC_ROWS, j.rows);
+  cfu_op5(0, NPU_FC_ACCUM, j.accum_depth);
+  cfu_op5(0, NPU_FC_IN_OFF, j.input_offset);
+  cfu_op5(0, NPU_FC_MULT, j.output_multiplier);
+  cfu_op5(0, NPU_FC_RSHIFT, -j.output_shift);
+  cfu_op5(0, NPU_FC_OUT_OFF, j.output_offset);
+  cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
+  cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
+  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
+  cfu_op5(0, NPU_FC_W_PTR, j.filter);
+  cfu_op5(0, NPU_FC_B_PTR, bias);
+  cfu_op5(0, NPU_FC_OUTC, j.out_depth);
+  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(j.out_depth * j.accum_depth) / 4u);
+  cfu_op6(0, 1, 0);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  npu_read_colsums(j.out_depth, sums);
+}
+
+// The same FULLY_CONNECTED, with the output written head by head:
+//   transposed == false:  dst[h][r][d] = output[r][h * depth + d]
+//     what RESHAPE [rows, heads, depth] + TRANSPOSE (heads first) make of it
+//   transposed == true:   dst[h][d][r] = output[r][h * depth + d]
+//     the same with the last two dimensions swapped (FLAGS.flat)
+// One START per head; x is read once.
+static inline bool npu_fc_split_supported(const NpuFcJob& j, int heads,
+                                          int depth, const int8_t* dst) {
+  return heads >= 1 && depth >= 4 && (depth & 3) == 0 &&
+         depth <= NPU_FC_MAX_OUTC && heads * depth == j.out_depth &&
+         ((j.rows * depth) & 3) == 0 && ((uintptr_t)dst & 3u) == 0;
+}
+
+static inline void npu_fc_run_split(const NpuFcJob& j, int heads, int depth,
+                                    int8_t* dst, bool transposed) {
+  const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
+  npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
+  if (j.bias == nullptr) {
+    npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+  }
+  npu_prepare_output(dst, (size_t)j.rows * j.out_depth);
+
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+  cfu_op5(0, NPU_FC_FLAGS, transposed ? NPU_FLAG_FLAT : 0);
+  cfu_op5(0, NPU_FC_W_OFF, 0);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
+  cfu_op5(0, NPU_FC_X_PTR, j.input);
+  cfu_op5(0, NPU_FC_ROWS, j.rows);
+  cfu_op5(0, NPU_FC_ACCUM, j.accum_depth);
+  cfu_op5(0, NPU_FC_YSTRIDE, depth);
+  cfu_op5(0, NPU_FC_IN_OFF, j.input_offset);
+  cfu_op5(0, NPU_FC_MULT, j.output_multiplier);
+  cfu_op5(0, NPU_FC_RSHIFT, -j.output_shift);
+  cfu_op5(0, NPU_FC_OUT_OFF, j.output_offset);
+  cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
+  cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
+  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
+  cfu_op5(0, NPU_FC_OUTC, depth);
+  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(depth * j.accum_depth) / 4u);
+  for (int h = 0; h < heads; ++h) {
+    cfu_op5(0, NPU_FC_W_PTR, j.filter + (size_t)h * depth * j.accum_depth);
+    cfu_op5(0, NPU_FC_B_PTR, bias + (j.bias != nullptr ? h * depth : 0));
+    cfu_op5(0, NPU_FC_Y_PTR, dst + (size_t)h * j.rows * depth);
+    cfu_op6(0, h == 0 ? 1 : 0, 0);
+  }
+  cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +435,7 @@ static inline bool npu_mat_supported(const NpuMatJob& j) {
          j.depth <= NPU_FC_MAX_ACCUM && j.w_rows >= 1 &&
          padded <= NPU_FC_MAX_OUTC && ((j.w_rows * j.depth) & 3) == 0 &&
          ((uintptr_t)j.w & 3u) == 0 && npu_offset_ok(j.x_offset) &&
-         npu_offset_ok(j.w_offset) && j.output_multiplier >= 0 &&
+         npu_weight_offset_ok(j.w_offset) && j.output_multiplier >= 0 &&
          j.output_shift <= 0 && j.output_shift >= -31 &&
          j.output_offset >= -256 && j.output_offset <= 255 &&
          j.activation_min >= -128 && j.activation_max <= 127 &&
@@ -353,6 +524,8 @@ struct NpuEwJob {
   int32_t output_offset;
   int32_t activation_min;
   int32_t activation_max;
+  // Only the row sums are wanted (npu_read_rowsums): do not write `out`.
+  bool sums_only = false;
 };
 
 static inline bool npu_ew_supported(const NpuEwJob& j) {
@@ -379,6 +552,7 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   bool load_store = false;
 
   cfu_op5(0, NPU_FC_OP_MODE, j.op);
+  cfu_op5(0, NPU_FC_FLAGS, j.sums_only ? NPU_FLAG_KEEP_Y : 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_ROWS, j.rows);
   cfu_op5(0, NPU_FC_OUTC, j.cols);
@@ -428,8 +602,112 @@ static inline void npu_ew_run(const NpuEwJob& j) {
     }
   }
 
-  npu_prepare_output(j.out, bytes);
+  if (!j.sums_only) npu_prepare_output(j.out, bytes);
   cfu_op6(0, load_store ? 1 : 0, 0);
+  if (j.sums_only) cfu_op5(0, NPU_FC_FLAGS, 0);
+}
+
+// ---------------------------------------------------------------------------
+// LayerNorm tail: five element-wise nodes in one pass (npu_fc.v, OP_LNTAIL)
+// ---------------------------------------------------------------------------
+//   s = MUL(r[row], gamma[col])       stage 1
+//   a = MUL(x, s)                     stage 2
+//   m = MUL(mean[row], s)             stage 3
+//   d = SUB(beta[col], m)             stage 4
+//   y = ADD(a, d)                     stage 5
+// Each stage has the parameters of its own node. off_a / off_b are the
+// offsets of the first / second operand as written above (MUL only).
+enum { NPU_OP_LNTAIL = 8 };
+enum { NPU_VEC_ROW2 = 7, NPU_VEC_COLW = 8, NPU_VEC_TAB3 = 9 };
+enum { NPU_FC_L1 = 24, NPU_FC_L2 = 27, NPU_FC_L3 = 30, NPU_FC_L4 = 33 };
+
+struct NpuStage {
+  int32_t multiplier;
+  int shift;             // <= 0
+  int32_t output_offset;
+  int32_t activation_min;
+  int32_t activation_max;
+  int32_t off_a;
+  int32_t off_b;
+};
+
+struct NpuLnTailJob {
+  const int8_t* x;             // rows x cols, word aligned
+  int rows;
+  int cols;
+  const int8_t* r;             // one value per row
+  const int8_t* mean;          // one value per row
+  const int8_t* gamma;         // one value per column
+  const int32_t* beta_scaled;  // per column: the SUB's first table at beta[c]
+  const int32_t* sub_table2;   // 256 entries: the SUB's second table (for m)
+  const int32_t* add_table_a;  // 256 entries: the ADD's table for a
+  const int32_t* add_table_d;  // 256 entries: the ADD's table for d
+  NpuStage stage[5];
+  int8_t* out;                 // rows x cols, word aligned
+};
+
+static inline bool npu_stage_ok(const NpuStage& s) {
+  return s.multiplier >= 0 && s.shift <= 0 && s.shift >= -31 &&
+         s.output_offset >= -256 && s.output_offset <= 255 &&
+         s.activation_min >= -128 && s.activation_max <= 127 &&
+         s.activation_min <= s.activation_max && s.off_a >= -256 &&
+         s.off_a <= 255 && s.off_b >= -256 && s.off_b <= 255;
+}
+
+static inline bool npu_lntail_supported(const NpuLnTailJob& j) {
+  for (int i = 0; i < 5; ++i) {
+    if (!npu_stage_ok(j.stage[i])) return false;
+  }
+  return j.rows >= 1 && j.rows <= NPU_EW_MAX_ROWS && j.cols >= 4 &&
+         j.cols <= NPU_EW_MAX_COLS && (j.cols & 3) == 0 &&
+         (((uintptr_t)j.x | (uintptr_t)j.out) & 3u) == 0;
+}
+
+static inline void npu_stage_cfg(uint32_t base, const NpuStage& s) {
+  cfu_op5(0, base, s.multiplier);
+  cfu_op5(0, base + 1,
+          ((uint32_t)(s.activation_max & 0xFF) << 22) |
+              ((uint32_t)(s.activation_min & 0xFF) << 14) |
+              ((uint32_t)(s.output_offset & 0x1FF) << 5) |
+              (uint32_t)(-s.shift));
+  cfu_op5(0, base + 2,
+          ((uint32_t)(s.off_b & 0x1FF) << 9) | (uint32_t)(s.off_a & 0x1FF));
+}
+
+static inline void npu_lntail_run(const NpuLnTailJob& j) {
+  const size_t bytes = (size_t)j.rows * j.cols;
+  npu_clean_range(j.x, bytes);
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_LNTAIL);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
+  cfu_op5(0, NPU_FC_ROWS, j.rows);
+  cfu_op5(0, NPU_FC_OUTC, j.cols);
+  cfu_op5(0, NPU_FC_YSTRIDE, j.cols);
+  cfu_op5(0, NPU_FC_Y_PTR, j.out);
+  cfu_op5(0, NPU_FC_W_PTR, j.x);
+  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)bytes / 4u);
+  npu_stage_cfg(NPU_FC_L1, j.stage[0]);
+  npu_stage_cfg(NPU_FC_L2, j.stage[1]);
+  npu_stage_cfg(NPU_FC_L3, j.stage[2]);
+  npu_stage_cfg(NPU_FC_L4, j.stage[3]);
+  cfu_op5(0, NPU_FC_MULT, j.stage[4].multiplier);
+  cfu_op5(0, NPU_FC_RSHIFT, -j.stage[4].shift);
+  cfu_op5(0, NPU_FC_OUT_OFF, j.stage[4].output_offset);
+  cfu_op5(0, NPU_FC_ACT_MIN, j.stage[4].activation_min);
+  cfu_op5(0, NPU_FC_ACT_MAX, j.stage[4].activation_max);
+  npu_vec_load_bytes(NPU_VEC_ROW, j.r, j.rows);
+  npu_vec_load_bytes(NPU_VEC_ROW2, j.mean, j.rows);
+  npu_vec_load_bytes(NPU_VEC_COL, j.gamma, j.cols);
+  for (int c = 0; c < j.cols; ++c) {
+    npu_vec_write(NPU_VEC_COLW, (uint32_t)c, (uint32_t)j.beta_scaled[c]);
+  }
+  for (uint32_t v = 0; v < 256; ++v) {
+    npu_vec_write(NPU_VEC_TAB3, v, (uint32_t)j.sub_table2[v]);
+    npu_vec_write(NPU_VEC_TAB1, v, (uint32_t)j.add_table_a[v]);
+    npu_vec_write(NPU_VEC_TAB2, v, (uint32_t)j.add_table_d[v]);
+  }
+  npu_prepare_output(j.out, bytes);
+  cfu_op6(0, 0, 0);
 }
 
 static inline bool npu_rowsum_supported(const int8_t* in, int rows, int cols) {

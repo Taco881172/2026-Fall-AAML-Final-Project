@@ -4,6 +4,8 @@
 // Glue between the TFLM micro kernels, fast_ops.h and graph_plan.h.
 // Only used when GRAPH_OPT_ENABLE is 1.
 
+#include <string.h>
+
 #include "fast_ops.h"
 #include "graph_plan.h"
 #include "npu_api.h"
@@ -63,6 +65,112 @@ inline bool BinarySupported(const TfLiteEvalTensor* in1,
          Geometry(in1->dims, in2->dims, out->dims, g);
 }
 
+// The scale tables of ADD / SUB / SQUARED_DIFFERENCE depend only on the
+// node's quantization parameters, so they are built once per node (at
+// Prepare, see WarmScaleTables) and kept. `scratch` is used when the pool is
+// full. The parameters are compared on every use, so a table can never be
+// used with other parameters than the ones it was built from.
+struct ScaleTableEntry {
+  int tensor;
+  int32_t key[7];
+  fastops::ScaleTables tables;
+};
+
+inline const fastops::ScaleTables& ScaleTablesFor(
+    int out_index, const tflite::ArithmeticParams& p,
+    fastops::ScaleTables* scratch) {
+  static const int kPool = 128;
+  static const int kMaxTensors = 1024;
+  static ScaleTableEntry pool[kPool];
+  static int16_t slot_plus1[kMaxTensors];
+  static int used = 0;
+  const int32_t key[7] = {p.input1_offset,     p.input2_offset,
+                          p.left_shift,        p.input1_multiplier,
+                          p.input1_shift,      p.input2_multiplier,
+                          p.input2_shift};
+  ScaleTableEntry* e = nullptr;
+  if (out_index >= 0 && out_index < kMaxTensors) {
+    if (slot_plus1[out_index] != 0) {
+      e = &pool[slot_plus1[out_index] - 1];
+      if (e->tensor == out_index && memcmp(e->key, key, sizeof(key)) == 0) {
+        return e->tables;
+      }
+    } else if (used < kPool) {
+      e = &pool[used++];
+      slot_plus1[out_index] = static_cast<int16_t>(used);
+    }
+  }
+  if (e == nullptr) {
+    fastops::BuildScaleTables(p, scratch);
+    return *scratch;
+  }
+  e->tensor = out_index;
+  memcpy(e->key, key, sizeof(key));
+  fastops::BuildScaleTables(p, &e->tables);
+  return e->tables;
+}
+
+inline void WarmScaleTables(int out_index, const tflite::ArithmeticParams& p) {
+  fastops::ScaleTables scratch;
+  ScaleTablesFor(out_index, p, &scratch);
+}
+
+// An op with one operand that is a single value is a function of one int8:
+// its 256 results are tabulated once per node and kept. The entry remembers
+// what it was built from (parameters, which operand, the value) and is
+// rebuilt when any of that differs.
+inline int OpKind(const fastops::AddLike& f) { return static_cast<int>(f.combine); }
+inline int OpKind(const fastops::MulOp&) { return 100; }
+
+struct ScalarLutEntry {
+  int tensor;
+  int32_t key[14];
+  int8_t lut[256];   // indexed by (uint8_t) of the varying operand
+};
+
+template <typename F>
+inline const int8_t* ScalarLutFor(int out_index, const F& f, int8_t value,
+                                  bool value_is_second, int8_t* scratch) {
+  static const int kPool = 64;
+  static const int kMaxTensors = 1024;
+  static ScalarLutEntry pool[kPool];
+  static int16_t slot_plus1[kMaxTensors];
+  static int used = 0;
+  const tflite::ArithmeticParams& p = f.p;
+  const int32_t key[14] = {OpKind(f),           value_is_second ? 1 : 0,
+                           value,               p.input1_offset,
+                           p.input2_offset,     p.left_shift,
+                           p.input1_multiplier, p.input1_shift,
+                           p.input2_multiplier, p.input2_shift,
+                           p.output_offset,     p.output_multiplier,
+                           p.output_shift,
+                           (p.quantized_activation_min & 0xFFFF) |
+                               (p.quantized_activation_max << 16)};
+  ScalarLutEntry* e = nullptr;
+  if (out_index >= 0 && out_index < kMaxTensors) {
+    if (slot_plus1[out_index] != 0) {
+      e = &pool[slot_plus1[out_index] - 1];
+      if (e->tensor == out_index && memcmp(e->key, key, sizeof(key)) == 0) {
+        return e->lut;
+      }
+    } else if (used < kPool) {
+      e = &pool[used++];
+      slot_plus1[out_index] = static_cast<int16_t>(used);
+    }
+  }
+  int8_t* lut = e != nullptr ? e->lut : scratch;
+  for (int v = -128; v < 128; ++v) {
+    lut[static_cast<uint8_t>(v)] =
+        value_is_second ? f(static_cast<int8_t>(v), value)
+                        : f(value, static_cast<int8_t>(v));
+  }
+  if (e != nullptr) {
+    e->tensor = out_index;
+    memcpy(e->key, key, sizeof(key));
+  }
+  return lut;
+}
+
 #if NPU_ENABLE
 // Element-wise work below this many elements is not worth the fixed cost of
 // setting the NPU up (tables, cache handling).
@@ -87,10 +195,12 @@ inline void FillNpuJob(const fastops::MulOp& f, NpuEwJob* job) {
 
 // Hands the operation to the NPU when it fits; the result is identical to
 // fastops::Run() (checked by the co-simulation self-test and trace).
+// mean_use (graph_plan.h, MeanUse): 1 = also fetch the row sums the NPU made
+// on the side, 2 = fetch them and do not write the tensor at all.
 template <typename F>
 inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
                          const int8_t* in1, const int8_t* in2, int8_t* out,
-                         const F& f) {
+                         const F& f, int out_index, int mean_use) {
   if (rows * g.cols < kNpuMinElements) return false;
   NpuEwJob job;
   FillNpuJob(f, &job);
@@ -110,7 +220,14 @@ inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
       !npu_ew_supported(job)) {
     return false;
   }
+  const bool sums = NPU_REV >= 2 && mean_use != 0 && rows <= gplan::kMaxRowSums;
+  job.sums_only = sums && mean_use == 2;
   npu_ew_run(job);
+  if (sums) {
+    npu_read_rowsums(rows, gplan::RowSumBuffer());
+    gplan::SetRowSums(out_index, rows, g.cols);
+    if (job.sums_only) gplan::SetVirtual(out_index);
+  }
   return true;
 }
 #endif  // NPU_ENABLE
@@ -124,17 +241,64 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
   if (!BinarySupported(in1, in2, out, &g)) return false;
   const int rows =
       fastops::RowsForPrefix(g, gplan::NeededPrefix(context, node));
-  const bool uniform1 = gplan::Period(node->inputs->data[0]) == 1;
-  const bool uniform2 = gplan::Period(node->inputs->data[1]) == 1;
+  const int out_index = node->outputs->data[0];
+  gplan::ResetForm(out_index);
+  gplan::ClearRowSums(out_index);
+  const int t1 = node->inputs->data[0], t2 = node->inputs->data[1];
+  const bool uniform1 = gplan::Period(t1) == 1;
+  const bool uniform2 = gplan::Period(t2) == 1;
+  // A full operand whose rows are all the same row is a per-column operand.
+  const uint32_t cols = static_cast<uint32_t>(g.cols);
+  if (g.kind1 == fastops::kFull && g.rows > 1 && cols > 1 &&
+      gplan::Period(t1) == cols) {
+    g.kind1 = fastops::kCol;
+  }
+  if (g.kind2 == fastops::kFull && g.rows > 1 && cols > 1 &&
+      gplan::Period(t2) == cols) {
+    g.kind2 = fastops::kCol;
+  }
+  // The inputs may be compact or aliased (graph_plan.h, forms): take what
+  // this operand kind reads, and make sure it is there.
+  const int8_t* d1 = uniform1 ? gplan::PrefixOf(t1, in1, 1)
+                              : (g.kind1 == fastops::kCol
+                                     ? gplan::PrefixOf(t1, in1, cols)
+                                     : gplan::FullDataOf(t1, in1));
+  const int8_t* d2 = uniform2 ? gplan::PrefixOf(t2, in2, 1)
+                              : (g.kind2 == fastops::kCol
+                                     ? gplan::PrefixOf(t2, in2, cols)
+                                     : gplan::FullDataOf(t2, in2));
 #if NPU_ENABLE
-  if (!uniform1 && !uniform2 &&
-      TryNpuBinary(g, rows, in1->data.int8, in2->data.int8, out->data.int8,
-                   f)) {
-    return true;
+  if (!uniform1 && !uniform2) {
+    // Operands the NPU wrote itself need no write-back walk; a result the
+    // NPU writes in full is in DDR for its own readers.
+    NpuPromiseScope promises;
+    if (g.kind1 == fastops::kFull && gplan::InDdr(t1)) npu_promise_in_ddr(d1);
+    if (g.kind2 == fastops::kFull && gplan::InDdr(t2)) npu_promise_in_ddr(d2);
+    if (TryNpuBinary(g, rows, d1, d2, out->data.int8, f, out_index,
+                     gplan::MeanUse(context, out_index))) {
+      if (rows == g.rows && !gplan::IsVirtual(out_index)) {
+        gplan::SetInDdr(out_index);
+      }
+      return true;
+    }
   }
 #endif
-  fastops::Run(g, rows, in1->data.int8, uniform1, in2->data.int8, uniform2,
-               out->data.int8, f);
+  // One operand is a single value: one table lookup per element.
+  const fastops::Kind k1 = uniform1 ? fastops::kScalar : g.kind1;
+  const fastops::Kind k2 = uniform2 ? fastops::kScalar : g.kind2;
+  if ((k1 == fastops::kFull && k2 == fastops::kScalar) ||
+      (k1 == fastops::kScalar && k2 == fastops::kFull)) {
+    const bool second = k2 == fastops::kScalar;
+    int8_t scratch_lut[256];
+    const int8_t* lut = ScalarLutFor(out_index, f, second ? d2[0] : d1[0],
+                                     second, scratch_lut);
+    const int8_t* in = second ? d1 : d2;
+    int8_t* o = out->data.int8;
+    const int n = rows * g.cols;
+    for (int i = 0; i < n; ++i) o[i] = lut[static_cast<uint8_t>(in[i])];
+    return true;
+  }
+  fastops::Run(g, rows, d1, uniform1, d2, uniform2, out->data.int8, f);
   return true;
 }
 

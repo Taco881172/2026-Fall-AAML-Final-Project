@@ -10,7 +10,11 @@
 #   make dump            public cases, dump every node output -> build/host/dump
 #   make opt-check       golden vs opt on public + 30 random cases, node by node
 #   make cosim           build build/host/host_cosim
-#   make cosim-selftest  random dot products and FC jobs, RTL vs C (with AXI stalls)
+#   make cosim-selftest  random jobs of every kind the NPU does, RTL vs C
+#                        (dot products, FC incl. column sums / head-split /
+#                        transposed output, element-wise incl. row sums,
+#                        BATCH_MATMUL, attention heads, LayerNorm tails; with
+#                        and without AXI stalls)
 #   make cosim-quick     sample 0 up to node 35 (4 FC + 2 BMM), diff vs golden
 #   make cosim-full      all public cases through the RTL, diff vs golden
 #   make clean
@@ -53,6 +57,10 @@ VDIR   := $(BUILD_DIR)/vnpu
 VLIB   := $(VDIR)/libVNPU.a
 RTL    := $(wildcard $(HW_SRCS)/*.v) $(wildcard $(HW_SRCS)/*.sv)
 COMMON += -DNPU_ENABLE=1 -DGRAPH_OPT_ENABLE=1 -DHOST_COSIM=1
+# NPU_REV=1: software for the previous RTL (point HW_SRCS at it), see npu_api.h
+ifneq ($(NPU_REV),)
+COMMON += -DNPU_REV=$(NPU_REV)
+endif
 EXTRA_OBJS := $(OBJ)/npu_cosim.o
 EXTRA_LIBS := $(VLIB) $(VDIR)/libverilated.a -lpthread
 else ifeq ($(FLAVOR),opt)
@@ -164,6 +172,8 @@ cosim-selftest: cosim
 	$(COSIM_BIN) $(MODEL) --selftest-mat 60 --seed 17 --axi-stall 30
 	$(COSIM_BIN) $(MODEL) --selftest-attn 40
 	$(COSIM_BIN) $(MODEL) --selftest-attn 40 --seed 19 --axi-stall 30
+	$(COSIM_BIN) $(MODEL) --selftest-ln 60
+	$(COSIM_BIN) $(MODEL) --selftest-ln 60 --seed 23 --axi-stall 30
 
 cosim-quick: cosim
 	@test -f $(GOLDEN_TRACE) || { echo "run 'make run' first (golden trace missing)"; exit 1; }

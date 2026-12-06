@@ -18,6 +18,17 @@
 //     row-local (output row r only depends on input row r). Liveness then
 //     flows backwards as "only the first P bytes of this tensor are needed"
 //     and row-local kernels stop after the rows that are needed.
+//  5. Forms. Between kernels that all know about it ("aware" kernels: ADD,
+//     MUL, SOFTMAX, BATCH_MATMUL, TRANSPOSE, RESHAPE, FULLY_CONNECTED) a
+//     tensor does not have to be a full copy in its own memory:
+//       compact  only its first period is written (the rest is repetition)
+//       alias    its bytes live in another buffer (same layout)
+//       virtual  it is not computed at all: a later node gets the result
+//                straight from an earlier one (reshape / transpose chains
+//                around BATCH_MATMUL)
+//     A producer only does this when every consumer is an aware kernel; an
+//     aware kernel that has no shortcut for the form it receives calls
+//     MaterializeInputs() and carries on with normal tensors.
 //
 // Set GRAPH_OPT_ENABLE to 0 to get the plain reference behaviour (the host
 // golden model is built that way).
@@ -82,6 +93,124 @@ void SetPeriod(int tensor, uint32_t bytes);
 void SetGroupRep(int tensor, uint32_t row_bytes, uint32_t reps);
 bool GroupRep(int tensor, uint32_t* row_bytes, uint32_t* reps);
 
+// ---- forms (see 5. above) --------------------------------------------------
+// Producer side. Every kernel that can leave something other than a plain
+// tensor behind (a form, column sums, row sums) calls ResetForm() on its
+// output first, whichever path it then takes: nothing from the previous
+// Invoke survives.
+void ResetForm(int tensor);
+// True when every consumer of `tensor` is an aware kernel (and it is not a
+// graph output): only then may the tensor be left compact / aliased.
+bool ConsumersAware(TfLiteContext* context, int tensor);
+// Only the first `period` bytes are (or will be) written.
+void SetCompact(int tensor, uint32_t period);
+// The bytes of the tensor are at `data`, not in its own memory.
+void SetAlias(int tensor, const void* data);
+// The tensor is not computed this Invoke.
+void SetVirtual(int tensor);
+bool IsVirtual(int tensor);
+// The whole tensor, in its own memory, was written directly to DDR by the
+// NPU and the CPU has not written it since: the NPU can read it again
+// without a write-back walk (npu_api.h, npu_promise_in_ddr). Set by the
+// producer after ResetForm(); cleared by ResetForm() and by anything here
+// that writes into the tensor.
+void SetInDdr(int tensor);
+bool InDdr(int tensor);
+// Consumer side.
+uint32_t ValidBytes(int tensor);   // 0 = all of it, else the leading bytes
+const void* Alias(int tensor);     // nullptr = the tensor's own memory
+// Where the bytes of input `tensor` are (alias or own memory).
+const int8_t* DataOf(int tensor, const TfLiteEvalTensor* eval);
+// Same, after making sure the first `bytes` bytes are really there.
+const int8_t* PrefixOf(int tensor, const TfLiteEvalTensor* eval, size_t bytes);
+// Same, with the whole tensor there (expands a compact tensor in place).
+const int8_t* FullDataOf(int tensor, const TfLiteEvalTensor* eval);
+// Turn every input of `node` into a normal tensor in its own memory.
+void MaterializeInputs(TfLiteContext* context, const TfLiteNode* node);
+
+// ---- reshape / transpose chains around BATCH_MATMUL -------------------------
+// Split:  FULLY_CONNECTED [N, H*D] -> RESHAPE [1,N,H,D] -> TRANSPOSE(0,2,1,3)
+//         [1,H,N,D] -> BATCH_MATMUL operand.   The FULLY_CONNECTED may write
+//         the last tensor directly (to an alias buffer) and the two nodes in
+//         between do nothing.
+// Merge:  BATCH_MATMUL [1,H,N,D] -> TRANSPOSE(0,2,1,3) -> RESHAPE [N, H*D]
+//         -> aware consumers.               Same, written by the BATCH_MATMUL.
+struct SplitRole {
+  int end_tensor;    // the TRANSPOSE output
+  int heads;         // H
+  int depth;         // D
+  int slot;          // which alias buffer
+  int bmm_operand;   // 0 = lhs, 1 = rhs of the BATCH_MATMUL
+  int bmm_lhs;       // the BATCH_MATMUL's lhs tensor
+  int bmm_out;       // the BATCH_MATMUL's output tensor
+  bool bmm_adj_x;
+  bool bmm_adj_y;
+};
+bool SplitRoleOf(TfLiteContext* context, int fc_output, SplitRole* role);
+// The tensor at the end of the merge chain starting at `bmm_output`, or -1.
+int MergeEndOf(TfLiteContext* context, int bmm_output);
+// For the output of a RESHAPE / TRANSPOSE inside such a chain: the tensor at
+// the end of the chain, or -1. When that tensor has been provided by the
+// head of the chain this Invoke, the node has nothing to do.
+int ChainEndOf(TfLiteContext* context, int tensor);
+void SetProvided(int tensor);
+bool Provided(int tensor);
+// Static buffers for aliases (slot 0..3), nullptr when `bytes` do not fit.
+int8_t* SlotBuffer(int slot, size_t bytes);
+const int kMergeSlot = 2;
+
+// Column sums standing in for a tensor: when the lhs of a BATCH_MATMUL is one
+// repeated value p, the product only needs the column sums of the rhs,
+//   sum_c (v[c][j] + v_off) * (p + p_off) = (p + p_off) * (S[j] + C * v_off),
+// so the FULLY_CONNECTED producing the rhs hands over S (one sum per output
+// channel, over all rows) instead of the tensor. One set at a time.
+const int kMaxColumnSums = 1024;
+int32_t* ColumnSumBuffer();
+void SetColumnSums(int tensor, int count);          // sums are in the buffer
+const int32_t* ColumnSums(int tensor, int* count);  // nullptr = none
+
+// ---- LayerNorm tail (ln_chain.h) --------------------------------------------
+// Five consecutive nodes
+//   n1  S = MUL(R, G)     R one value per row, G constant, one per column
+//   n2  A = MUL(X, S)     X a full tensor
+//   n3  M = MUL(Mean, S)  Mean one value per row
+//   n4  D = SUB(B, M)     B constant, one per column (first operand)
+//   n5  Y = ADD(A, D)
+// where S only feeds n2 and n3, and A, M, D only feed the next node shown.
+struct LnChain {
+  int s, a, m, d, y;            // output tensors of n1..n5
+  int r, g, x, mean, b;         // the other operands
+  bool r_first;                 // n1: R is input 0
+  bool x_first;                 // n2: X is input 0
+  bool mean_first;              // n3: Mean is input 0
+  bool a_first;                 // n5: A is input 0
+  int rows, cols;
+};
+// 0 = `tensor` is not the output of such a node, else 1..5 (n1..n5).
+int LnRoleOf(TfLiteContext* context, int tensor, LnChain* chain);
+
+// The transposed copy of its rhs that a BATCH_MATMUL keeps (registered at
+// Prepare). The FULLY_CONNECTED at the head of the split chain may fill it
+// directly; SetTransposedReady() then tells the BATCH_MATMUL not to transpose.
+void SetTransposedBuffer(int rhs_tensor, void* data, size_t bytes);
+int8_t* TransposedBuffer(int rhs_tensor, size_t bytes);
+void SetTransposedReady(int rhs_tensor);
+bool TransposedReady(int rhs_tensor);
+
+// Row sums standing in for (or coming with) a tensor: the NPU sums every
+// output row of an element-wise job on the side, which is all a following
+// MEAN over the last axis needs. One set at a time.
+//   0  no MEAN reads this tensor
+//   1  a MEAN over the last axis reads it (and so may others)
+//   2  its only reader is such a MEAN, and that is the very next node: the
+//      tensor itself need not be written at all
+int MeanUse(TfLiteContext* context, int tensor);
+int32_t* RowSumBuffer();
+void SetRowSums(int tensor, int rows, int cols);  // sums are in the buffer
+const int32_t* RowSums(int tensor, int rows, int cols);  // nullptr = none
+void ClearRowSums(int tensor);
+const int kMaxRowSums = 256;
+
 #else  // !GRAPH_OPT_ENABLE
 
 inline void MarkUniformOutput(int, int, int8_t) {}
@@ -101,6 +230,29 @@ inline uint32_t Period(int) { return 0; }
 inline void SetPeriod(int, uint32_t) {}
 inline void SetGroupRep(int, uint32_t, uint32_t) {}
 inline bool GroupRep(int, uint32_t*, uint32_t*) { return false; }
+inline bool IsVirtual(int) { return false; }
+inline uint32_t ValidBytes(int) { return 0; }
+inline const void* Alias(int) { return nullptr; }
+inline const int8_t* DataOf(int, const TfLiteEvalTensor* eval) {
+  return eval->data.int8;
+}
+inline const int8_t* PrefixOf(int, const TfLiteEvalTensor* eval, size_t) {
+  return eval->data.int8;
+}
+inline const int8_t* FullDataOf(int, const TfLiteEvalTensor* eval) {
+  return eval->data.int8;
+}
+inline void ResetForm(int) {}
+inline void SetVirtual(int) {}
+inline void SetInDdr(int) {}
+inline bool InDdr(int) { return false; }
+struct LnChain {};
+inline int LnRoleOf(TfLiteContext*, int, LnChain*) { return 0; }
+inline int MeanUse(TfLiteContext*, int) { return 0; }
+inline int32_t* RowSumBuffer() { return nullptr; }
+inline void SetRowSums(int, int, int) {}
+inline void ClearRowSums(int) {}
+const int kMaxRowSums = 0;
 
 #endif  // GRAPH_OPT_ENABLE
 
@@ -112,6 +264,40 @@ inline void Replicate(void* data, size_t block, size_t total) {
     const size_t n = filled < total - filled ? filled : total - filled;
     memcpy(p + filled, p, n);
     filled += n;
+  }
+}
+
+// sums[c] = sum over the `rows` rows of data[r][c] (int8, row-major).
+inline void SumColumns(const int8_t* data, int rows, int cols, int32_t* sums) {
+  // Four columns at a time: bias every byte to 0..255 and keep two 16-bit
+  // running sums in each of two words (rows * 255 must fit in 16 bits).
+  static uint32_t even[256], odd[256];
+  typedef uint32_t __attribute__((may_alias)) Word;
+  if ((reinterpret_cast<uintptr_t>(data) & 3u) == 0 && (cols & 3) == 0 &&
+      rows <= 257 && cols <= 1024) {
+    const int words = cols / 4;
+    memset(even, 0, sizeof(uint32_t) * words);
+    memset(odd, 0, sizeof(uint32_t) * words);
+    const Word* w = reinterpret_cast<const Word*>(data);
+    for (int r = 0; r < rows; ++r) {
+      for (int k = 0; k < words; ++k) {
+        const uint32_t v = *w++ ^ 0x80808080u;
+        even[k] += v & 0x00FF00FFu;
+        odd[k] += (v >> 8) & 0x00FF00FFu;
+      }
+    }
+    const int32_t bias = 128 * rows;
+    for (int k = 0; k < words; ++k) {
+      sums[4 * k] = static_cast<int32_t>(even[k] & 0xFFFFu) - bias;
+      sums[4 * k + 1] = static_cast<int32_t>(odd[k] & 0xFFFFu) - bias;
+      sums[4 * k + 2] = static_cast<int32_t>(even[k] >> 16) - bias;
+      sums[4 * k + 3] = static_cast<int32_t>(odd[k] >> 16) - bias;
+    }
+    return;
+  }
+  for (int c = 0; c < cols; ++c) sums[c] = 0;
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) sums[c] += data[r * cols + c];
   }
 }
 

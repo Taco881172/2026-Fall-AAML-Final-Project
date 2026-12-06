@@ -66,6 +66,10 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
   TFLITE_DCHECK(node->user_data != nullptr);
   SoftmaxParams op_data = *static_cast<SoftmaxParams*>(node->user_data);
 
+#if GRAPH_OPT_ENABLE
+  gplan::ResetForm(node->outputs->data[0]);
+#endif
+
 #if GRAPH_OPT_ENABLE && NPU_ENABLE
   {
     // Attention chain: the input is still pending. Record this softmax (its
@@ -98,18 +102,53 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
         dims->size >= 1) {
       const size_t depth = static_cast<size_t>(dims->data[dims->size - 1]);
       const size_t total = gplan::NumElements(dims);
-      const size_t p = gplan::Period(node->inputs->data[0]);
+      const int in_index = node->inputs->data[0];
+      const size_t p = gplan::Period(in_index);
+      const bool aware = gplan::ConsumersAware(context, out_index);
+      // The whole input is one value: every row is the same row of `depth`
+      // equal values, and so every output element is the same value. Run the
+      // real routine on one such row.
+      static int8_t one_row_in[1024], one_row_out[1024];
+      if (p == 1 && depth > 1 && depth <= sizeof(one_row_in)) {
+        const int8_t value = gplan::PrefixOf(in_index, input, 1)[0];
+        memset(one_row_in, value, depth);
+        const int32_t row_dims[2] = {1, static_cast<int32_t>(depth)};
+        const RuntimeShape row_shape(2, row_dims);
+        tflite::reference_ops::Softmax(op_data, row_shape, one_row_in,
+                                       row_shape, one_row_out);
+        bool all_equal = true;
+        for (size_t c = 1; c < depth; ++c) {
+          all_equal = all_equal && one_row_out[c] == one_row_out[0];
+        }
+        if (all_equal) {
+          int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
+          if (aware) {
+            out[0] = one_row_out[0];
+            gplan::SetCompact(out_index, 1);
+          } else {
+            memset(out, one_row_out[0], total);
+            gplan::SetPeriod(out_index, 1);
+          }
+          return kTfLiteOk;
+        }
+      }
       if (p > 0 && depth > 0 && p % depth == 0 && p < total && total % p == 0) {
         const int32_t block_dims[2] = {static_cast<int32_t>(p / depth),
                                        static_cast<int32_t>(depth)};
         const RuntimeShape block_shape(2, block_dims);
         tflite::reference_ops::Softmax(
-            op_data, block_shape, tflite::micro::GetTensorData<int8_t>(input),
+            op_data, block_shape, gplan::PrefixOf(in_index, input, p),
             block_shape, tflite::micro::GetTensorData<int8_t>(output));
-        gplan::Replicate(tflite::micro::GetTensorData<int8_t>(output), p, total);
-        gplan::SetPeriod(out_index, static_cast<uint32_t>(p));
+        if (aware) {
+          gplan::SetCompact(out_index, static_cast<uint32_t>(p));
+        } else {
+          gplan::Replicate(tflite::micro::GetTensorData<int8_t>(output), p,
+                           total);
+          gplan::SetPeriod(out_index, static_cast<uint32_t>(p));
+        }
         return kTfLiteOk;
       }
+      gplan::MaterializeInputs(context, node);
 
       // Rows with the same input have the same output: remember each distinct
       // row (hash + full compare) and copy its result instead of recomputing.
@@ -142,6 +181,7 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
       }
     }
     gplan::SetPeriod(out_index, 0);
+    gplan::MaterializeInputs(context, node);
   }
 #endif  // GRAPH_OPT_ENABLE
 

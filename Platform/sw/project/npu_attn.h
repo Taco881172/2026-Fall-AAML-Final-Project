@@ -22,10 +22,6 @@
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
-#define NPU_FLAG_POSTLUT 1u   // scores go through postlut
-#define NPU_FLAG_MAXTRACK 2u  // keep the maximum of every row
-#define NPU_FLAG_KEEP_Y 4u    // leave the result in the Y store, no write-back
-
 enum { NPU_OP_SMSUM = 6, NPU_OP_SMOUT = 7 };
 enum { NPU_VEC_RMULT = 4, NPU_VEC_RSHIFT = 5, NPU_VEC_POSTLUT = 6 };
 
@@ -88,6 +84,12 @@ struct NpuAttnJob {
   int32_t out_min;
   int32_t out_max;
   int8_t* out;           // rows x v_rows, row-major, any address
+  // Bytes between two output rows; 0 = v_rows (rows back to back). A larger
+  // stride leaves room for the other heads: out = base + head * v_rows with
+  // stride heads * v_rows gives [row][head][j].
+  int out_stride = 0;
+  // The caller already did npu_prepare_output() on the whole output.
+  bool output_prepared = false;
 };
 
 inline bool NpuAttnSupported(const NpuAttnJob& j) {
@@ -98,8 +100,8 @@ inline bool NpuAttnSupported(const NpuAttnJob& j) {
          padded <= NPU_FC_MAX_OUTC && ((j.keys * j.depth) & 3) == 0 &&
          ((j.v_rows * j.keys) & 3) == 0 && ((uintptr_t)j.k & 3u) == 0 &&
          ((uintptr_t)j.vt & 3u) == 0 && npu_offset_ok(j.q_offset) &&
-         npu_offset_ok(j.k_offset) && npu_offset_ok(j.p_offset) &&
-         npu_offset_ok(j.v_offset) && j.score_multiplier >= 0 &&
+         npu_weight_offset_ok(j.k_offset) && npu_offset_ok(j.p_offset) &&
+         npu_weight_offset_ok(j.v_offset) && j.score_multiplier >= 0 &&
          j.score_shift <= 0 && j.score_shift >= -31 &&
          j.score_offset >= -256 && j.score_offset <= 255 &&
          j.score_min >= -128 && j.score_max <= 127 &&
@@ -115,13 +117,18 @@ inline bool NpuAttnSupported(const NpuAttnJob& j) {
 inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   const int padded_keys = (j.keys + 3) & ~3;
   const int padded_out = (j.v_rows + 3) & ~3;
-  const bool direct = padded_out == j.v_rows && ((uintptr_t)j.out & 3u) == 0;
+  const int stride = j.out_stride > 0 ? j.out_stride : j.v_rows;
+  const bool direct = padded_out == j.v_rows && (stride & 3) == 0 &&
+                      ((uintptr_t)j.out & 3u) == 0;
   int8_t* y = direct ? j.out : npu_mat_scratch();
+  const int y_stride = direct ? stride : padded_out;
   const uint32_t skip = (uint32_t)((uintptr_t)j.q & 3u);
   const int32_t* zeros = npu_zero_bias();
 
   npu_clean_range(zeros, sizeof(int32_t) * NPU_FC_MAX_OUTC);
-  npu_prepare_output(y, (size_t)j.rows * padded_out);
+  if (!direct || !j.output_prepared) {
+    npu_prepare_output(y, (size_t)(j.rows - 1) * y_stride + padded_out);
+  }
 
   if (!tables_loaded) {
     for (uint32_t v = 0; v < 256; ++v) {
@@ -185,7 +192,7 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(j.v_rows * j.keys) / 4u);
   cfu_op5(0, NPU_FC_OUTC, padded_out);
   cfu_op5(0, NPU_FC_Y_PTR, y);
-  cfu_op5(0, NPU_FC_YSTRIDE, padded_out);
+  cfu_op5(0, NPU_FC_YSTRIDE, y_stride);
   cfu_op5(0, NPU_FC_IN_OFF, j.p_offset);
   cfu_op5(0, NPU_FC_MULT, j.out_multiplier);
   cfu_op5(0, NPU_FC_RSHIFT, -j.out_shift);
@@ -197,7 +204,7 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   if (!direct) {
     for (int r = 0; r < j.rows; ++r) {
       const int8_t* src = y + (size_t)r * padded_out;
-      int8_t* dst = j.out + (size_t)r * j.v_rows;
+      int8_t* dst = j.out + (size_t)r * stride;
       for (int c = 0; c < j.v_rows; ++c) dst[c] = src[c];
     }
   }
