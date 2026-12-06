@@ -152,22 +152,27 @@ struct MeanTable {
   float input_scale;
   float output_scale;
   int32_t threshold[255];
-  // Where to start looking: the steps are evenly spaced, so the step of a
-  // sum is close to first + (sum - threshold[first]) * slope / 65536.
-  int32_t first;
-  int32_t slope;
 };
 
-// Number of steps at or below `sum`, i.e. MeanFinish(sum) + 128. The guess
-// only decides where the search starts; the two loops make the answer exact.
+// Number of steps at or below `sum`, i.e. MeanFinish(sum) + 128: the number
+// of thresholds <= sum. The thresholds never decrease (several can be equal
+// when the output moves more than one step per unit of the sum, and the ones
+// past the top of the range are INT32_MAX), so a binary search finds it in
+// eight comparisons whatever the spacing. (A search that started from a
+// linear guess walked up to 255 entries per row whenever the steps were too
+// dense for the guess to be computed in 32 bits: 270,000 cycles per MEAN on
+// the board.)
 inline int MeanSteps(const MeanTable* t, int32_t sum) {
-  int g = t->first;
-  const int32_t d = sum - t->threshold[t->first];
-  if (d > 0) g += static_cast<int>((d * t->slope) >> 16);
-  if (g > 255) g = 255;
-  while (g < 255 && t->threshold[g] <= sum) ++g;
-  while (g > 0 && t->threshold[g - 1] > sum) --g;
-  return g;
+  int lo = 0, hi = 255;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (t->threshold[mid] <= sum) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 const int kMeanPool = 64;
 const int kMeanMaxTensors = 1024;
@@ -248,23 +253,6 @@ void BuildMeanTable(int out_tensor, const OpDataReduce* op, int cols) {
     t->threshold[i] = b;
     width = b - s;
     s = b;
-  }
-  // Search hint: the steps between the first and the last one inside the
-  // range of possible sums.
-  int first = 0, last = 254;
-  while (first < 254 && t->threshold[first + 1] <= lo) ++first;
-  while (last > first &&
-         t->threshold[last] == std::numeric_limits<int32_t>::max()) {
-    --last;
-  }
-  t->first = first;
-  t->slope = 0;
-  if (last > first && t->threshold[last] > t->threshold[first]) {
-    t->slope = static_cast<int32_t>(
-        (static_cast<int64_t>(last - first) << 16) /
-        (t->threshold[last] - t->threshold[first]));
-    // (sum - threshold[first]) * slope must fit 32 bits
-    if (static_cast<int64_t>(hi - lo) * t->slope > 0x7FFFFFFF) t->slope = 0;
   }
 #if FAST_OPS_SELFCHECK
   // Host only: every possible sum against the float expression.

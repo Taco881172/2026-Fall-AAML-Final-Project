@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/lite/micro/kernels/softmax.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "attn_chain.h"
@@ -58,6 +59,63 @@ void SoftmaxQuantized(const TfLiteEvalTensor* input, TfLiteEvalTensor* output,
         tflite::micro::GetTensorData<int16_t>(output));
   }
 }
+
+#if GRAPH_OPT_ENABLE
+// Softmax of a row whose `depth` inputs are all equal. reference_ops::Softmax
+// only uses the differences to the row maximum (all 0 here), so the result
+// does not depend on the value: it is computed once, at Prepare, by running
+// the real routine on such a row. (At Eval that cost 129,000 cycles per node
+// on the board, six nodes per inference.)
+struct UniformRow {
+  int tensor;       // output tensor of the node
+  int depth;
+  bool all_equal;   // every output of the row is the same value
+  int8_t value;
+};
+const int kUniformPool = 32;
+UniformRow uniform_pool[kUniformPool];
+int uniform_used = 0;
+
+void ComputeUniformRow(const SoftmaxParams& op_data, int depth,
+                       int8_t in_value, UniformRow* row) {
+  static int8_t one_row_in[1024], one_row_out[1024];
+  memset(one_row_in, in_value, static_cast<size_t>(depth));
+  const int32_t row_dims[2] = {1, depth};
+  const RuntimeShape row_shape(2, row_dims);
+  tflite::reference_ops::Softmax(op_data, row_shape, one_row_in, row_shape,
+                                 one_row_out);
+  row->depth = depth;
+  row->value = one_row_out[0];
+  row->all_equal = true;
+  for (int c = 1; c < depth; ++c) {
+    row->all_equal = row->all_equal && one_row_out[c] == one_row_out[0];
+  }
+}
+
+void WarmUniformRow(const SoftmaxParams& op_data, int tensor, int depth) {
+  if (depth < 2 || depth > 1024) return;
+  UniformRow* row = nullptr;
+  for (int i = 0; i < uniform_used; ++i) {
+    if (uniform_pool[i].tensor == tensor) row = &uniform_pool[i];
+  }
+  if (row == nullptr) {
+    if (uniform_used >= kUniformPool) return;
+    row = &uniform_pool[uniform_used++];
+  }
+  row->tensor = -1;  // not usable until complete
+  ComputeUniformRow(op_data, depth, 0, row);
+  row->tensor = tensor;
+}
+
+const UniformRow* FindUniformRow(int tensor, int depth) {
+  for (int i = 0; i < uniform_used; ++i) {
+    if (uniform_pool[i].tensor == tensor && uniform_pool[i].depth == depth) {
+      return &uniform_pool[i];
+    }
+  }
+  return nullptr;
+}
+#endif  // GRAPH_OPT_ENABLE
 
 TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
   const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
@@ -108,25 +166,34 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
       // The whole input is one value: every row is the same row of `depth`
       // equal values, and so every output element is the same value. Run the
       // real routine on one such row.
-      static int8_t one_row_in[1024], one_row_out[1024];
-      if (p == 1 && depth > 1 && depth <= sizeof(one_row_in)) {
+      if (p == 1 && depth > 1 && depth <= 1024) {
         const int8_t value = gplan::PrefixOf(in_index, input, 1)[0];
-        memset(one_row_in, value, depth);
-        const int32_t row_dims[2] = {1, static_cast<int32_t>(depth)};
-        const RuntimeShape row_shape(2, row_dims);
-        tflite::reference_ops::Softmax(op_data, row_shape, one_row_in,
-                                       row_shape, one_row_out);
-        bool all_equal = true;
-        for (size_t c = 1; c < depth; ++c) {
-          all_equal = all_equal && one_row_out[c] == one_row_out[0];
+        UniformRow fresh;
+        const UniformRow* row =
+            FindUniformRow(out_index, static_cast<int>(depth));
+#if FAST_OPS_SELFCHECK
+        // Host only: the row prepared with input 0 against the real input.
+        ComputeUniformRow(op_data, static_cast<int>(depth), value, &fresh);
+        if (row != nullptr && (row->all_equal != fresh.all_equal ||
+                               row->value != fresh.value)) {
+          fprintf(stderr, "[selfcheck] SOFTMAX tensor %d uniform row MISMATCH\n",
+                  out_index);
+        } else if (row != nullptr) {
+          fprintf(stderr, "[selfcheck] SOFTMAX tensor %d uniform row ok\n",
+                  out_index);
         }
-        if (all_equal) {
+#endif
+        if (row == nullptr) {
+          ComputeUniformRow(op_data, static_cast<int>(depth), value, &fresh);
+          row = &fresh;
+        }
+        if (row->all_equal) {
           int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
           if (aware) {
-            out[0] = one_row_out[0];
+            out[0] = row->value;
             gplan::SetCompact(out_index, 1);
           } else {
-            memset(out, one_row_out[0], total);
+            memset(out, row->value, total);
             gplan::SetPeriod(out_index, 1);
           }
           return kTfLiteOk;
@@ -207,11 +274,12 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
 }
 }  // namespace
 
-#if GRAPH_OPT_ENABLE && NPU_ENABLE
+#if GRAPH_OPT_ENABLE
 namespace {
 
-// The exp() tables an attention chain needs (attn_chain.h) are built here,
-// at Prepare, so that Invoke only looks them up.
+// Everything Invoke would otherwise compute from the parameters alone is
+// built here, at Prepare: the result of a row of equal inputs, and (with the
+// NPU) the exp() tables an attention chain needs (attn_chain.h).
 TfLiteStatus SoftmaxPrepareWithTables(TfLiteContext* context,
                                       TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(SoftmaxPrepare(context, node));
@@ -220,7 +288,15 @@ TfLiteStatus SoftmaxPrepareWithTables(TfLiteContext* context,
   TfLiteTensor* output = micro_context->AllocateTempOutputTensor(node, 0);
   if (input != nullptr && output != nullptr && input->type == kTfLiteInt8 &&
       output->type == kTfLiteInt8 && node->user_data != nullptr) {
-    attn::WarmSoftmax(*static_cast<SoftmaxParams*>(node->user_data));
+    const SoftmaxParams& params =
+        *static_cast<SoftmaxParams*>(node->user_data);
+    if (input->dims != nullptr && input->dims->size >= 1) {
+      WarmUniformRow(params, node->outputs->data[0],
+                     input->dims->data[input->dims->size - 1]);
+    }
+#if NPU_ENABLE
+    attn::WarmSoftmax(params);
+#endif
   }
   if (input != nullptr) micro_context->DeallocateTempTfLiteTensor(input);
   if (output != nullptr) micro_context->DeallocateTempTfLiteTensor(output);
@@ -237,6 +313,6 @@ TfLiteRegistration Register_SOFTMAX() {
 TfLiteRegistration Register_SOFTMAX() {
   return tflite::micro::RegisterOp(SoftmaxInit, SoftmaxPrepare, SoftmaxEval);
 }
-#endif  // GRAPH_OPT_ENABLE && NPU_ENABLE
+#endif  // GRAPH_OPT_ENABLE
 
 }  // namespace tflite
