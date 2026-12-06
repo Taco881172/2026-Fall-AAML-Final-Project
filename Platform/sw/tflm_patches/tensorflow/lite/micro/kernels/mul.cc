@@ -187,6 +187,24 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
         } dims256 = {1, {256}};
         int8_t table_in[256], table_out[256];
         memcpy(table_in, attn::Table(), 256);
+        // Same table, same value, same parameters as last time: same result.
+        const int32_t step_key[attn::kStepKeyInts] = {
+            x,
+            other->data.int8[0],
+            data->input1_zero_point,
+            data->input2_zero_point,
+            data->output_zero_point,
+            data->output_multiplier,
+            data->output_shift,
+            data->output_activation_min,
+            data->output_activation_max};
+        const int8_t* kept = attn::CachedStep(out_index, step_key, table_in);
+        if (kept != nullptr) {
+          attn::SetTable(kept, out_index);
+          attn::MarkVirtual(out_index, true);
+          gplan::SetPeriod(out_index, 0);
+          return kTfLiteOk;
+        }
         TfLiteEvalTensor t_in = {}, t_out = {};
         t_in.data.int8 = table_in;
         t_out.data.int8 = table_out;
@@ -194,6 +212,7 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
         t_in.type = t_out.type = kTfLiteInt8;
         EvalMulQuantizedReference(context, node, data, x == 0 ? &t_in : other,
                                   x == 0 ? other : &t_in, &t_out);
+        attn::StoreStep(out_index, step_key, table_in, table_out);
         attn::SetTable(table_out, out_index);
         attn::MarkVirtual(out_index, true);
         gplan::SetPeriod(out_index, 0);

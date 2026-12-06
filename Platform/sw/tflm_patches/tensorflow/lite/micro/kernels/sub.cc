@@ -189,6 +189,9 @@ TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
 
 TfLiteStatus SubEval(TfLiteContext* context, TfLiteNode* node) {
   auto* params = reinterpret_cast<TfLiteSubParams*>(node->builtin_data);
+#if GRAPH_OPT_ENABLE
+  if (gplan::IsDead(context, node)) return kTfLiteOk;  // nobody reads it
+#endif
 
   const TfLiteEvalTensor* input1 =
       tflite::micro::GetEvalInput(context, node, kSubInputTensor1);

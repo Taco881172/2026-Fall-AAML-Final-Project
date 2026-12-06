@@ -186,14 +186,40 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
         const RuntimeShape s256(1, d256);
         const RuntimeShape s1(1, d1);
         const int8_t value = other->data.int8[0];
-        int8_t table_out[256];
+        int8_t table_in[256], table_out[256];
+        memcpy(table_in, attn::Table(), 256);
+        // Same table, same value, same parameters as last time: same result
+        // (attn_chain.h, CachedStep).
+        const int32_t step_key[attn::kStepKeyInts] = {
+            x,
+            value,
+            op_params.input1_offset,
+            op_params.input2_offset,
+            op_params.output_offset,
+            op_params.output_multiplier,
+            op_params.output_shift,
+            op_params.left_shift,
+            op_params.input1_multiplier,
+            op_params.input1_shift,
+            op_params.input2_multiplier,
+            op_params.input2_shift,
+            op_params.quantized_activation_min,
+            op_params.quantized_activation_max};
+        const int8_t* kept = attn::CachedStep(out_index, step_key, table_in);
+        if (kept != nullptr) {
+          attn::SetTable(kept, out_index);
+          attn::MarkVirtual(out_index, true);
+          gplan::SetPeriod(out_index, 0);
+          return kTfLiteOk;
+        }
         if (x == 0) {
           reference_integer_ops::BroadcastAdd4DSlow(
-              op_params, s256, attn::Table(), s1, &value, s256, table_out);
+              op_params, s256, table_in, s1, &value, s256, table_out);
         } else {
           reference_integer_ops::BroadcastAdd4DSlow(
-              op_params, s1, &value, s256, attn::Table(), s256, table_out);
+              op_params, s1, &value, s256, table_in, s256, table_out);
         }
+        attn::StoreStep(out_index, step_key, table_in, table_out);
         attn::SetTable(table_out, out_index);
         attn::MarkVirtual(out_index, true);
         gplan::SetPeriod(out_index, 0);

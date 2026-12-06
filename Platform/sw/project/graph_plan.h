@@ -62,6 +62,10 @@ void DeclareReadsPrefix(int output_tensor, int input_tensor, uint32_t bytes);
 void DeclareRowLocal(int output_tensor, uint32_t out_cols, int input_tensor,
                      uint32_t in_cols);
 
+// Call at the end of Prepare: works the plan out as soon as every node that
+// can declare something has done so (otherwise the first Invoke does it).
+void PrepareDone(TfLiteContext* context, const TfLiteNode* node);
+
 // ---- Eval time ------------------------------------------------------------
 bool UniformOutput(int output_tensor, int8_t* value);
 // True when nothing that is actually evaluated reads this node's output.
@@ -219,6 +223,7 @@ inline bool IsDead(TfLiteContext*, const TfLiteNode*) { return false; }
 inline bool IsDeadTensor(int) { return false; }
 inline void DeclareReadsPrefix(int, int, uint32_t) {}
 inline void DeclareRowLocal(int, uint32_t, int, uint32_t) {}
+inline void PrepareDone(TfLiteContext*, const TfLiteNode*) {}
 inline uint32_t NeededPrefix(TfLiteContext*, const TfLiteNode*) { return 0; }
 inline uint32_t NeededPrefixOfTensor(int) { return 0; }
 enum ChainRole { kChainNone = 0, kChainScores, kChainTable, kChainProbs };

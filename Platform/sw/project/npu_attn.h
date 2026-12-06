@@ -111,6 +111,32 @@ inline bool NpuAttnSupported(const NpuAttnJob& j) {
          j.out_min <= j.out_max;
 }
 
+// GetReciprocal() of a row sum, remembered. It depends on nothing but the sum,
+// and the rows of a layer share few distinct sums, so most rows find theirs
+// here instead of running the routine again. An entry is only used for
+// exactly the sum it was computed from.
+inline void NpuRowReciprocal(int32_t sum_of_exps, int32_t* shifted_scale,
+                             int* num_bits_over_unit) {
+  enum { kSlots = 512 };  // 2^9, see the shift below
+  struct Entry {
+    int32_t sum;
+    int32_t scale;
+    int16_t bits;
+    int16_t valid;
+  };
+  static Entry memo[kSlots];
+  Entry& e = memo[((uint32_t)sum_of_exps * 2654435761u) >> 23];
+  if (!e.valid || e.sum != sum_of_exps) {
+    int bits = 0;
+    e.scale = tflite::GetReciprocal(sum_of_exps, 12, &bits);
+    e.bits = (int16_t)bits;
+    e.sum = sum_of_exps;
+    e.valid = 1;
+  }
+  *shifted_scale = e.scale;
+  *num_bits_over_unit = e.bits;
+}
+
 // The caller has written q, k and vt back to DDR (npu_clean_range).
 // tables_loaded: tab1/tab2/postlut in the NPU already hold this job's tables
 // (they are the same for every head of a layer).
@@ -167,8 +193,8 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   for (int r = 0; r < j.rows; ++r) {
     const int32_t sum_of_exps = (int32_t)cfu_op7(1, r, 0);
     int num_bits_over_unit;
-    const int32_t shifted_scale =
-        tflite::GetReciprocal(sum_of_exps, 12, &num_bits_over_unit);
+    int32_t shifted_scale;
+    NpuRowReciprocal(sum_of_exps, &shifted_scale, &num_bits_over_unit);
     npu_vec_write(NPU_VEC_RMULT, (uint32_t)r, (uint32_t)shifted_scale);
     npu_vec_write(NPU_VEC_RSHIFT, (uint32_t)r,
                   (uint32_t)(num_bits_over_unit + 31 - 8));

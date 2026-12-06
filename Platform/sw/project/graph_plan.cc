@@ -609,6 +609,47 @@ void DeclareRowLocal(int output_tensor, uint32_t out_cols, int input_tensor,
   }
 }
 
+// Called at the end of a kernel's Prepare. When no node after this one can
+// still declare anything (only kernels that never call the functions above
+// follow), the plan is worked out now, so the first Invoke does not pay for
+// it. If this guess were ever wrong, the late declaration starts a new plan
+// (BeginDeclaration) and the first Eval works it out, as before.
+void PrepareDone(TfLiteContext* context, const TfLiteNode* node) {
+  if (finalized || node->outputs == nullptr || node->outputs->size < 1) return;
+  const tflite::Model* model =
+      tflite::GetMicroContext(context)->*Get(ModelMember());
+  if (model == nullptr || model->subgraphs() == nullptr ||
+      model->subgraphs()->size() != 1 || model->operator_codes() == nullptr) {
+    return;
+  }
+  const tflite::SubGraph* graph = model->subgraphs()->Get(0);
+  if (graph->operators() == nullptr) return;
+  const auto* ops = graph->operators();
+  const auto* codes = model->operator_codes();
+  const int out0 = node->outputs->data[0];
+  int self = -1;
+  for (uint32_t n = 0; n < ops->size(); ++n) {
+    const tflite::Operator* op = ops->Get(n);
+    if (op->outputs() != nullptr && op->outputs()->size() > 0 &&
+        op->outputs()->Get(0) == out0) {
+      self = static_cast<int>(n);
+      break;
+    }
+  }
+  if (self < 0) return;
+  for (uint32_t n = static_cast<uint32_t>(self) + 1; n < ops->size(); ++n) {
+    const tflite::BuiltinOperator code =
+        tflite::GetBuiltinCode(codes->Get(ops->Get(n)->opcode_index()));
+    if (code != tflite::BuiltinOperator_DEQUANTIZE &&
+        code != tflite::BuiltinOperator_QUANTIZE &&
+        code != tflite::BuiltinOperator_CAST &&
+        code != tflite::BuiltinOperator_GATHER) {
+      return;  // a kernel that may still declare something comes later
+    }
+  }
+  Finalize(context);
+}
+
 uint32_t NeededPrefixOfTensor(int tensor) {
   if (!finalized || !usable || !InRange(tensor)) return 0;
   return needed[tensor] == kAll ? 0 : needed[tensor];

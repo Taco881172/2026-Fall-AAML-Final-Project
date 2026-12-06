@@ -173,8 +173,9 @@ inline const int8_t* ScalarLutFor(int out_index, const F& f, int8_t value,
 
 #if NPU_ENABLE
 // Element-wise work below this many elements is not worth the fixed cost of
-// setting the NPU up (tables, cache handling).
-const int kNpuMinElements = 4096;
+// setting the NPU up (tables, cache handling). One row of 512 is: on the CPU
+// it takes about 60000 cycles, on the NPU a tenth of that.
+const int kNpuMinElements = 512;
 
 inline void FillNpuJob(const fastops::AddLike& f, NpuEwJob* job) {
   job->op = f.combine == fastops::kAdd

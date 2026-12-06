@@ -65,6 +65,18 @@ const int8_t* Table();
 // Replace the table and move the pending value to `tensor`.
 void SetTable(const int8_t* table, int tensor);
 
+// The table a MUL / ADD of the chain makes depends only on the table it
+// starts from, the single value of its other operand and the node's own
+// parameters. `key` holds those last two (kStepKeyInts values, unused ones
+// 0). The result is kept per node and handed back as long as the key and the
+// starting table are byte for byte the ones it was made from; otherwise
+// CachedStep() returns nullptr and the node runs its kernel as before.
+const int kStepKeyInts = 16;
+const int8_t* CachedStep(int tensor, const int32_t* key,
+                         const int8_t* table_in);
+void StoreStep(int tensor, const int32_t* key, const int8_t* table_in,
+               const int8_t* table_out);
+
 // ---- SOFTMAX -----------------------------------------------------------------
 void SetSoftmax(const tflite::SoftmaxParams& params, int tensor);
 // Build the exp() tables of this softmax now (called at Prepare, so that

@@ -76,6 +76,18 @@ const SoftmaxTables* TablesFor(const tflite::SoftmaxParams& params) {
 int forced_fallback = 0;
 bool last_exec_merged = false;
 
+// CachedStep / StoreStep (attn_chain.h).
+struct StepEntry {
+  int tensor;
+  int32_t key[kStepKeyInts];
+  int8_t table_in[256];
+  int8_t table_out[256];
+};
+const int kStepPool = 48;
+StepEntry step_pool[kStepPool];
+int8_t step_slot_plus1[kMaxTensors];
+int step_used = 0;
+
 void Reset() {
   st.pending = false;
   st.probs = false;
@@ -86,6 +98,33 @@ void Reset() {
 }
 
 }  // namespace
+
+const int8_t* CachedStep(int tensor, const int32_t* key,
+                         const int8_t* table_in) {
+  if (tensor < 0 || tensor >= kMaxTensors || step_slot_plus1[tensor] == 0) {
+    return nullptr;
+  }
+  const StepEntry& e = step_pool[step_slot_plus1[tensor] - 1];
+  if (e.tensor != tensor || memcmp(e.key, key, sizeof(e.key)) != 0 ||
+      memcmp(e.table_in, table_in, 256) != 0) {
+    return nullptr;
+  }
+  return e.table_out;
+}
+
+void StoreStep(int tensor, const int32_t* key, const int8_t* table_in,
+               const int8_t* table_out) {
+  if (tensor < 0 || tensor >= kMaxTensors) return;
+  if (step_slot_plus1[tensor] == 0) {
+    if (step_used >= kStepPool) return;  // pool full: this node is not kept
+    step_slot_plus1[tensor] = static_cast<int8_t>(++step_used);
+  }
+  StepEntry& e = step_pool[step_slot_plus1[tensor] - 1];
+  e.tensor = tensor;
+  memcpy(e.key, key, sizeof(e.key));
+  memcpy(e.table_in, table_in, 256);
+  memcpy(e.table_out, table_out, 256);
+}
 
 bool Pending(int tensor) { return st.pending && st.tensor == tensor; }
 bool PendingProbs(int tensor) { return Pending(tensor) && st.probs; }

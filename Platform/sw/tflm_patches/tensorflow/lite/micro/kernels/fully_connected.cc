@@ -401,6 +401,8 @@ TfLiteStatus PrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
   if (input != nullptr) micro_context->DeallocateTempTfLiteTensor(input);
   if (filter != nullptr) micro_context->DeallocateTempTfLiteTensor(filter);
   if (output != nullptr) micro_context->DeallocateTempTfLiteTensor(output);
+  // The last node of this model that declares anything is a FULLY_CONNECTED.
+  gplan::PrepareDone(context, node);
 #endif  // GRAPH_OPT_ENABLE
   return kTfLiteOk;
 }
