@@ -156,8 +156,10 @@ struct MeanTable {
   int32_t output_zp;
   uint32_t input_scale_bits;
   uint32_t output_scale_bits;
-  int32_t sum_lo;      // smallest possible sum, -128 * cols
-  int32_t shift;       // bucket of a sum: (sum - sum_lo) >> shift
+  int32_t first_sum;   // the smallest threshold (INT32_MAX when there is none)
+  int32_t last_sum;    // the largest threshold that a sum can reach
+  int32_t steps_all;   // number of thresholds up to last_sum
+  int32_t shift;       // bucket of a sum: (sum - first_sum) >> shift
   int32_t threshold[255];
   // first[b] = number of thresholds below the first sum of bucket b, so the
   // answer for any sum of bucket b lies in [first[b], first[b + 1]].
@@ -186,13 +188,18 @@ inline int MeanStepsBetween(const MeanTable* t, int32_t sum, int lo, int hi) {
   }
   return lo;
 }
-// The same for a sum in [-128 cols, 127 cols]. Searching all 255 thresholds
-// takes eight unpredictable comparisons per row, so the range of sums is cut
-// into at most kMeanBuckets equal buckets and first[] says where the
-// thresholds of each bucket start: most buckets hold no threshold at all and
-// the loop does not run.
+// The same for any sum. Searching all 255 thresholds takes eight unpredictable
+// comparisons per row, so the sums between the first and the last threshold
+// are cut into at most kMeanBuckets equal buckets and first[] says where the
+// thresholds of each bucket start. Only that stretch: the output of these
+// MEANs moves a step every few units of the sum, so all the thresholds sit
+// within about a thousand consecutive sums out of 130,000 (buckets over the
+// whole range left 5 to 7 comparisons per row). With one sum per bucket
+// (shift 0) first[b + 1] is the answer and the loop does not run.
 inline int MeanSteps(const MeanTable* t, int32_t sum) {
-  const uint32_t b = static_cast<uint32_t>(sum - t->sum_lo) >> t->shift;
+  if (sum < t->first_sum) return 0;
+  if (sum > t->last_sum) return t->steps_all;
+  const uint32_t b = static_cast<uint32_t>(sum - t->first_sum) >> t->shift;
   return MeanStepsBetween(t, sum, t->first[b], t->first[b + 1]);
 }
 const int kMeanPool = 64;
@@ -275,17 +282,28 @@ void BuildMeanTable(int out_tensor, const OpDataReduce* op, int cols) {
     width = b - s;
     s = b;
   }
-  // Buckets: the smallest shift that leaves at most kMeanBuckets of them.
-  t->sum_lo = lo;
+  // Buckets over [first threshold, last threshold a sum can reach]: the
+  // smallest shift that leaves at most kMeanBuckets of them.
+  t->steps_all = MeanStepsBetween(t, hi, 0, 255);
   t->shift = 0;
-  while ((static_cast<uint32_t>(hi - lo) >> t->shift) >= kMeanBuckets) {
-    ++t->shift;
-  }
-  for (int b = 0; b <= kMeanBuckets; ++b) {
-    // thresholds below the first sum of bucket b = thresholds <= that - 1
-    const int32_t before = lo + static_cast<int32_t>(
-                                    static_cast<uint32_t>(b) << t->shift) - 1;
-    t->first[b] = static_cast<uint8_t>(MeanStepsBetween(t, before, 0, 255));
+  if (t->steps_all == 0) {
+    t->first_sum = std::numeric_limits<int32_t>::max();  // every sum: 0 steps
+    t->last_sum = std::numeric_limits<int32_t>::max();
+    memset(t->first, 0, sizeof(t->first));
+  } else {
+    t->first_sum = t->threshold[0];
+    t->last_sum = t->threshold[t->steps_all - 1];
+    while ((static_cast<uint32_t>(t->last_sum - t->first_sum) >> t->shift) >=
+           kMeanBuckets) {
+      ++t->shift;
+    }
+    for (int b = 0; b <= kMeanBuckets; ++b) {
+      // thresholds below the first sum of bucket b = thresholds <= that - 1
+      const int32_t before =
+          t->first_sum +
+          static_cast<int32_t>(static_cast<uint32_t>(b) << t->shift) - 1;
+      t->first[b] = static_cast<uint8_t>(MeanStepsBetween(t, before, 0, 255));
+    }
   }
 #if FAST_OPS_SELFCHECK
   // Host only: every possible sum against the float expression.
