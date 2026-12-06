@@ -172,6 +172,8 @@ cosim-selftest: cosim
 	$(COSIM_BIN) $(MODEL) --selftest-attn 40 --seed 19 --axi-stall 30
 	$(COSIM_BIN) $(MODEL) --selftest-ln 60
 	$(COSIM_BIN) $(MODEL) --selftest-ln 60 --seed 23 --axi-stall 30
+	$(COSIM_BIN) $(MODEL) --selftest-copy 60
+	$(COSIM_BIN) $(MODEL) --selftest-copy 60 --seed 29 --axi-stall 30
 
 cosim-quick: cosim
 	@test -f $(GOLDEN_TRACE) || { echo "run 'make run' first (golden trace missing)"; exit 1; }

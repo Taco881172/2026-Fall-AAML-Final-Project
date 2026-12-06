@@ -132,6 +132,27 @@ const int8_t* FullDataOf(int tensor, const TfLiteEvalTensor* eval);
 // Turn every input of `node` into a normal tensor in its own memory.
 void MaterializeInputs(TfLiteContext* context, const TfLiteNode* node);
 
+// ---- rows standing in for a tensor (GATHER) ---------------------------------
+// Row r of the tensor is the `cols` bytes at table + index[r] * cols, for
+// r < count; `table` is constant model data. The tensor's own memory is not
+// written. An ADD reads the rows where they are (fast_kernel.h); anything
+// else that asks for the data (DataOf, PrefixOf, FullDataOf,
+// MaterializeInputs) gets them copied into the tensor first. Only for a
+// tensor whose consumers are all ADD nodes: every path of that kernel goes
+// through those calls. One at a time; the row numbers are copied (the tensor
+// they come from may be gone by the time the rows are read).
+struct RowSource {
+  const int8_t* table;
+  const int32_t* index;
+  int count;
+  int cols;
+};
+const int kMaxRowSourceRows = 512;
+bool ConsumersAllAdd(TfLiteContext* context, int tensor);
+void SetRowSource(int tensor, const int8_t* table, const int32_t* index,
+                  int count, int cols);
+const RowSource* RowSourceOf(int tensor);  // nullptr = a normal tensor
+
 // ---- reshape / transpose chains around BATCH_MATMUL -------------------------
 // Split:  FULLY_CONNECTED [N, H*D] -> RESHAPE [1,N,H,D] -> TRANSPOSE(0,2,1,3)
 //         [1,H,N,D] -> BATCH_MATMUL operand.   The FULLY_CONNECTED may write
@@ -172,6 +193,8 @@ const int kMaxColumnSums = 1024;
 int32_t* ColumnSumBuffer();
 void SetColumnSums(int tensor, int count);          // sums are in the buffer
 const int32_t* ColumnSums(int tensor, int* count);  // nullptr = none
+// The consumer has used the buffer for something else: no sums any more.
+void DropColumnSums(int tensor);
 
 // ---- LayerNorm tail (ln_chain.h) --------------------------------------------
 // Five consecutive nodes

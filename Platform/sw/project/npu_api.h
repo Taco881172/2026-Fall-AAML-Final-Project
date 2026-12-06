@@ -668,6 +668,77 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   if (j.sums_only) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
+// The job npu_ew_run() has just done, again on other data: only the addresses
+// of the full operands and of the output change (everything else is still set
+// in the NPU, the small memories included). The caller has dealt with the
+// cache for all of it; not for a sums_only job.
+static inline void npu_ew_rerun(const NpuEwJob& j) {
+  const bool full1 = j.kind1 == 1, full2 = j.kind2 == 1;
+  if (full1 && full2) {
+    cfu_op5(0, NPU_FC_X_PTR, j.in1);
+    cfu_op5(0, NPU_FC_W_PTR, j.in2);
+  } else {
+    cfu_op5(0, NPU_FC_W_PTR, full1 ? j.in1 : j.in2);
+  }
+  cfu_op5(0, NPU_FC_Y_PTR, j.out);
+  cfu_op6(0, full1 && full2 ? 1 : 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Row copies (GATHER)
+// ---------------------------------------------------------------------------
+// The NPU has no copy operation, but an element-wise MUL by 64 requantized
+// with multiplier 2^30 and a right shift of 5 is one: for every int8 x,
+//   MultiplyByQuantizedMultiplier(64 x, 2^30, -5) = (64 x / 2) / 32 = x
+// with nothing to round at either step. Copying through the NPU keeps the
+// data out of the D-cache: a row the CPU copies costs a read miss and a
+// write miss per cache line.
+#define NPU_COPY_MAX_COLS NPU_EW_MAX_COLS
+static inline int8_t* npu_copy_factor(void) {
+  static int8_t factor[NPU_COPY_MAX_COLS] __attribute__((aligned(32)));
+  return factor;
+}
+static inline bool npu_copy_supported(int cols, const int8_t* dst) {
+  return cols >= 4 && cols <= NPU_COPY_MAX_COLS && (cols & 3) == 0 &&
+         ((uintptr_t)dst & 3u) == 0;
+}
+static inline bool npu_copy_source_ok(const int8_t* src) {
+  return ((uintptr_t)src & 3u) == 0;
+}
+// Sets the NPU up for rows of `cols` bytes; all of them go to
+// [dst, dst + total_bytes), which the NPU writes directly in DDR.
+static inline void npu_copy_begin(int cols, int8_t* dst, size_t total_bytes) {
+  int8_t* factor = npu_copy_factor();
+  if (factor[0] != 64) {
+    for (int i = 0; i < NPU_COPY_MAX_COLS; ++i) factor[i] = 64;
+  }
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_MUL);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
+  cfu_op5(0, NPU_FC_ROWS, 1);
+  cfu_op5(0, NPU_FC_OUTC, cols);
+  cfu_op5(0, NPU_FC_YSTRIDE, cols);
+  cfu_op5(0, NPU_FC_MULT, 1u << 30);
+  cfu_op5(0, NPU_FC_RSHIFT, 5);
+  cfu_op5(0, NPU_FC_OUT_OFF, 0);
+  cfu_op5(0, NPU_FC_ACT_MIN, -128);
+  cfu_op5(0, NPU_FC_ACT_MAX, 127);
+  cfu_op5(0, NPU_FC_MUL_OFF1, 0);
+  cfu_op5(0, NPU_FC_MUL_OFF2, 0);
+  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)cols / 4u);
+  npu_vec_load_bytes(NPU_VEC_COL, factor, cols);
+  cfu_op5(0, NPU_FC_SEL_A, NPU_SRC_STREAM);
+  cfu_op5(0, NPU_FC_SEL_B, NPU_SRC_COL);
+  npu_prepare_output(dst, total_bytes);
+}
+// One row; src is word aligned and already in DDR (the CPU has not written
+// it), dst is inside the range given to npu_copy_begin().
+static inline void npu_copy_row(const int8_t* src, int8_t* dst) {
+  cfu_op5(0, NPU_FC_W_PTR, src);
+  cfu_op5(0, NPU_FC_Y_PTR, dst);
+  cfu_op6(0, 0, 0);
+}
+
 // ---------------------------------------------------------------------------
 // LayerNorm tail: five element-wise nodes in one pass (npu_fc.v, OP_LNTAIL)
 // ---------------------------------------------------------------------------

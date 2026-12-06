@@ -231,6 +231,81 @@ inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
   }
   return true;
 }
+
+// One operand is not in memory as a tensor: its rows are rows of a constant
+// table (graph_plan.h, RowSource; what GATHER leaves for an ADD). The NPU does
+// the operation row by row, reading each row from the table itself, so the
+// gathered tensor is never built. The other operand is a full tensor or one
+// value per column. False = nothing was done (the caller asks for the data,
+// which copies the rows, and carries on as usual).
+template <typename F>
+inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
+                           const TfLiteEvalTensor* in1,
+                           const TfLiteEvalTensor* in2, int8_t* out, const F& f,
+                           int out_index, int mean_use) {
+  const gplan::RowSource* s1 = gplan::RowSourceOf(t1);
+  const gplan::RowSource* s2 = gplan::RowSourceOf(t2);
+  if ((s1 == nullptr) == (s2 == nullptr)) return false;  // none, or both
+  const gplan::RowSource* src = s1 != nullptr ? s1 : s2;
+  const fastops::Kind gathered_kind = s1 != nullptr ? g.kind1 : g.kind2;
+  const fastops::Kind other_kind = s1 != nullptr ? g.kind2 : g.kind1;
+  if (gathered_kind != fastops::kFull || src->cols != g.cols ||
+      src->count != g.rows || rows < 1 || rows > g.rows ||
+      rows * g.cols < kNpuMinElements || mean_use == 2 ||
+      (other_kind != fastops::kFull && other_kind != fastops::kCol)) {
+    return false;
+  }
+  const size_t cols = static_cast<size_t>(g.cols);
+  const int t_other = s1 != nullptr ? t2 : t1;
+  const TfLiteEvalTensor* e_other = s1 != nullptr ? in2 : in1;
+  const bool other_full = other_kind == fastops::kFull;
+  const int8_t* other = other_full ? gplan::FullDataOf(t_other, e_other)
+                                   : gplan::PrefixOf(t_other, e_other, cols);
+  const int8_t* row0 = src->table + static_cast<size_t>(src->index[0]) * cols;
+  NpuEwJob job;
+  FillNpuJob(f, &job);
+  job.in1 = s1 != nullptr ? row0 : other;
+  job.kind1 = static_cast<int>(g.kind1);
+  job.in2 = s1 != nullptr ? other : row0;
+  job.kind2 = static_cast<int>(g.kind2);
+  job.out = out;
+  job.rows = 1;
+  job.cols = g.cols;
+  job.output_multiplier = f.p.output_multiplier;
+  job.output_shift = f.p.output_shift;
+  job.output_offset = f.p.output_offset;
+  job.activation_min = f.p.quantized_activation_min;
+  job.activation_max = f.p.quantized_activation_max;
+  // (cols is a multiple of four, so every row is aligned when the first is)
+  if (!npu_ew_supported(job) ||
+      (reinterpret_cast<uintptr_t>(src->table) & 3u) != 0) {
+    return false;
+  }
+  const bool sums = NPU_REV >= 2 && mean_use != 0 && rows <= gplan::kMaxRowSums;
+  int32_t* row_sums = gplan::RowSumBuffer();
+  // The cache, once for everything the NPU will read and write. (The table
+  // is model data: the CPU never writes it.)
+  if (other_full && !gplan::InDdr(t_other)) {
+    npu_clean_range(other, cols * static_cast<size_t>(rows));
+  }
+  npu_prepare_output(out, cols * static_cast<size_t>(rows));
+  for (int r = 0; r < rows; ++r) {
+    const int8_t* row = src->table + static_cast<size_t>(src->index[r]) * cols;
+    const int8_t* other_row = other_full ? other + static_cast<size_t>(r) * cols
+                                         : other;
+    job.in1 = s1 != nullptr ? row : other_row;
+    job.in2 = s1 != nullptr ? other_row : row;
+    job.out = out + static_cast<size_t>(r) * cols;
+    if (r == 0) {
+      npu_ew_run(job);
+    } else {
+      npu_ew_rerun(job);
+    }
+    if (sums) npu_read_rowsums(1, row_sums + r);
+  }
+  if (sums) gplan::SetRowSums(out_index, rows, g.cols);
+  return true;
+}
 #endif  // NPU_ENABLE
 
 // Eval: must take exactly the same decision as DeclareBinary().
@@ -258,6 +333,16 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
       gplan::Period(t2) == cols) {
     g.kind2 = fastops::kCol;
   }
+#if NPU_ENABLE
+  // An operand that is rows of a constant table (GATHER): read in place.
+  if (!uniform1 && !uniform2 &&
+      (gplan::RowSourceOf(t1) != nullptr || gplan::RowSourceOf(t2) != nullptr) &&
+      TryNpuGathered(g, rows, t1, t2, in1, in2, out->data.int8, f, out_index,
+                     gplan::MeanUse(context, out_index))) {
+    if (rows == g.rows) gplan::SetInDdr(out_index);
+    return true;
+  }
+#endif
   // The inputs may be compact or aliased (graph_plan.h, forms): take what
   // this operand kind reads, and make sure it is there.
   const int8_t* d1 = uniform1 ? gplan::PrefixOf(t1, in1, 1)

@@ -60,6 +60,7 @@ uint8_t provided[kMaxTensors];
 uint8_t in_ddr[kMaxTensors];
 // Static, from the graph.
 uint8_t consumers_aware[kMaxTensors];
+uint8_t consumers_all_add[kMaxTensors];
 int16_t skip_end_plus1[kMaxTensors];   // RESHAPE/TRANSPOSE output -> chain end
 int16_t merge_end_plus1[kMaxTensors];  // BATCH_MATMUL output -> chain end
 struct Split {
@@ -77,6 +78,9 @@ Split split_role[kMaxTensors];         // by FULLY_CONNECTED output
 
 const size_t kSlotBytes = 65536;
 alignas(64) int8_t slot_buffer[4][kSlotBytes];
+gplan::RowSource row_source;
+int32_t row_source_index[gplan::kMaxRowSourceRows];
+int row_source_tensor = -1;
 int32_t column_sums[gplan::kMaxColumnSums];
 int column_sums_tensor = -1;
 int column_sums_count = 0;
@@ -127,6 +131,7 @@ void Reset() {
   memset(provided, 0, sizeof(provided));
   memset(in_ddr, 0, sizeof(in_ddr));
   memset(consumers_aware, 0, sizeof(consumers_aware));
+  memset(consumers_all_add, 0, sizeof(consumers_all_add));
   memset(skip_end_plus1, 0, sizeof(skip_end_plus1));
   memset(merge_end_plus1, 0, sizeof(merge_end_plus1));
   memset(split_role, 0, sizeof(split_role));
@@ -138,6 +143,7 @@ void Reset() {
   memset(transposed_ready, 0, sizeof(transposed_ready));
   column_sums_tensor = -1;
   row_sums_tensor = -1;
+  row_source_tensor = -1;
 }
 
 // A Prepare-time call after a finished plan means a new interpreter is being
@@ -296,6 +302,7 @@ void Finalize(TfLiteContext* context) {
   memset(producer_plus1, 0, sizeof(producer_plus1));
   for (int t = 0; t < kMaxTensors; ++t) {
     consumers_aware[t] = consumers[t] != 0xFFFF;
+    consumers_all_add[t] = consumers[t] != 0xFFFF && consumers[t] != 0;
   }
   for (uint32_t n = 0; n < ops->size(); ++n) {
     const tflite::Operator* op = ops->Get(n);
@@ -313,7 +320,14 @@ void Finalize(TfLiteContext* context) {
                        code == tflite::BuiltinOperator_TRANSPOSE ||
                        code == tflite::BuiltinOperator_RESHAPE ||
                        code == tflite::BuiltinOperator_FULLY_CONNECTED;
-    if (aware || op->inputs() == nullptr) continue;
+    if (op->inputs() == nullptr) continue;
+    if (code != tflite::BuiltinOperator_ADD) {
+      for (uint32_t i = 0; i < op->inputs()->size(); ++i) {
+        const int t = op->inputs()->Get(i);
+        if (InRange(t)) consumers_all_add[t] = 0;
+      }
+    }
+    if (aware) continue;
     for (uint32_t i = 0; i < op->inputs()->size(); ++i) {
       const int t = op->inputs()->Get(i);
       if (InRange(t)) consumers_aware[t] = 0;
@@ -753,7 +767,46 @@ void ResetForm(int tensor) {
   transposed_ready[tensor] = 0;
   if (column_sums_tensor == tensor) column_sums_tensor = -1;
   if (row_sums_tensor == tensor) row_sums_tensor = -1;
+  if (row_source_tensor == tensor) row_source_tensor = -1;
 }
+
+bool ConsumersAllAdd(TfLiteContext* context, int tensor) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(tensor) && consumers_all_add[tensor] != 0;
+}
+
+void SetRowSource(int tensor, const int8_t* table, const int32_t* index,
+                  int count, int cols) {
+  if (!InRange(tensor) || count < 1 || count > kMaxRowSourceRows) return;
+  memcpy(row_source_index, index, sizeof(int32_t) * static_cast<size_t>(count));
+  row_source.table = table;
+  row_source.index = row_source_index;
+  row_source.count = count;
+  row_source.cols = cols;
+  row_source_tensor = tensor;
+}
+
+const RowSource* RowSourceOf(int tensor) {
+  return tensor >= 0 && tensor == row_source_tensor ? &row_source : nullptr;
+}
+
+namespace {
+// Copies the rows standing in for `tensor` into its own memory: from here on
+// it is a normal tensor (what the reference GATHER would have written).
+void CopyRowSource(int tensor, const TfLiteEvalTensor* eval) {
+  if (tensor < 0 || tensor != row_source_tensor) return;
+  row_source_tensor = -1;
+  virtual_now[tensor] = 0;
+  in_ddr[tensor] = 0;  // the CPU writes into it
+  int8_t* out = eval->data.int8;
+  const size_t cols = static_cast<size_t>(row_source.cols);
+  for (int r = 0; r < row_source.count; ++r) {
+    memcpy(out + static_cast<size_t>(r) * cols,
+           row_source.table + static_cast<size_t>(row_source.index[r]) * cols,
+           cols);
+  }
+}
+}  // namespace
 
 bool ConsumersAware(TfLiteContext* context, int tensor) {
   if (!finalized) Finalize(context);
@@ -793,6 +846,7 @@ const void* Alias(int tensor) {
 }
 
 const int8_t* DataOf(int tensor, const TfLiteEvalTensor* eval) {
+  CopyRowSource(tensor, eval);
   if (InRange(tensor) && alias_ptr[tensor] != nullptr) {
     return static_cast<const int8_t*>(alias_ptr[tensor]);
   }
@@ -827,6 +881,10 @@ void MaterializeInputs(TfLiteContext* context, const TfLiteNode* node) {
   if (node->inputs == nullptr) return;
   for (int i = 0; i < node->inputs->size; ++i) {
     const int t = node->inputs->data[i];
+    if (t >= 0 && t == row_source_tensor) {
+      TfLiteEvalTensor* own = context->GetEvalTensor(context, t);
+      if (own != nullptr && own->data.data != nullptr) CopyRowSource(t, own);
+    }
     if (!InRange(t) || (alias_ptr[t] == nullptr && valid_bytes[t] == 0)) {
       continue;
     }
@@ -947,6 +1005,9 @@ const int32_t* ColumnSums(int tensor, int* count) {
   if (tensor < 0 || column_sums_tensor != tensor) return nullptr;
   *count = column_sums_count;
   return column_sums;
+}
+void DropColumnSums(int tensor) {
+  if (column_sums_tensor == tensor) column_sums_tensor = -1;
 }
 
 }  // namespace gplan

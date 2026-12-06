@@ -13,7 +13,8 @@
 // enabled and every custom instruction runs on the Verilated hw/srcs/NPU.v.
 //   host_cosim <model.tflite> [...] [--selftest N] [--selftest-fc N]
 //              [--selftest-ew N] [--selftest-mat N] [--selftest-attn N]
-//              [--selftest-ln N] [--axi-latency C] [--axi-stall PERCENT]
+//              [--selftest-ln N] [--selftest-copy N]
+//              [--axi-latency C] [--axi-stall PERCENT]
 //              [--attn-fallback 1|2] [--ln-cpu] [--loose-ddr]
 
 #include <stdint.h>
@@ -424,6 +425,120 @@ int NpuFcSelfTest(int count) {
 #endif  // NPU_REV >= 2
   }
   printf("[cosim] selftest-fc: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
+         count, fail == 0 ? "ALL PASS" : "FAIL",
+         (unsigned long long)npu_cosim_cycles(),
+         (unsigned long long)npu_cosim_write_beats());
+  npu_cosim_finish();
+  return fail == 0 ? 0 : 1;
+}
+// The two uses of the NPU that the kernels make outside the job types above:
+//  - row copies (GATHER, npu_copy_*): every byte value, every row length, rows
+//    picked anywhere in a table;
+//  - requantization of ready-made 32-bit products (BATCH_MATMUL with a uniform
+//    lhs): one row, four zero weights per channel, the products as bias.
+int NpuCopySelfTest(int count) {
+  static int8_t table[64 * 512 + 64];
+  static int8_t pool_y[16 * 512 + 8192];
+  static int32_t products[NPU_FC_MAX_OUTC + 64];
+  static int8_t want[16 * 512];
+  const int kGuard = 96;
+  int fail = 0;
+  for (int t = 0; t < count && fail < 5; ++t) {
+    // ---- copies ----
+    const int cols = t == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));
+    const int rows = 1 + (int)(Rng() % 16u);
+    const int table_rows = (int)(sizeof(table) - 64) / cols;
+    int8_t* base = table + 4 * (Rng() % 16u);
+    for (int i = 0; i < table_rows * cols; ++i) {
+      // the first test holds every byte value in every row, twice
+      base[i] = t == 0 ? (int8_t)(i & 255) : (int8_t)Rng();
+    }
+    int8_t* y = pool_y + kGuard + 4 * (Rng() % 1000u);
+    memset(pool_y, 0x5A, sizeof(pool_y));
+    if (!npu_copy_supported(cols, y) || !npu_copy_source_ok(base)) {
+      printf("selftest-copy: generated an unsupported copy\n");
+      return 1;
+    }
+    npu_copy_begin(cols, y, (size_t)rows * cols);
+    for (int r = 0; r < rows; ++r) {
+      const int pick = (int)(Rng() % (uint32_t)table_rows);
+      memcpy(want + r * cols, base + pick * cols, (size_t)cols);
+      npu_copy_row(base + pick * cols, y + r * cols);
+    }
+    const int n = rows * cols;
+    int bad = memcmp(y, want, (size_t)n) != 0;
+    for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+      if ((p < y || p >= y + n) && *p != 0x5A) bad = 2;
+    }
+    if (bad) {
+      ++fail;
+      int first = 0;
+      while (first < n && y[first] == want[first]) ++first;
+      printf("selftest-copy FAIL (%s): rows=%d cols=%d first bad index %d "
+             "want=%d got=%d\n",
+             bad == 2 ? "wrote outside the output" : "wrong value", rows, cols,
+             first, first < n ? want[first] : 0, first < n ? y[first] : 0);
+    }
+
+    // ---- requantization of products ----
+    NpuFcJob j;
+    const int8_t* zeros = reinterpret_cast<const int8_t*>(npu_zero_bias());
+    int32_t* b = products + (Rng() % 64u);
+    j.input = zeros;
+    j.filter = zeros;
+    j.bias = b;
+    j.rows = 1;
+    j.accum_depth = 4;
+    j.out_depth = t == 1 ? NPU_FC_MAX_OUTC : 4 * (1 + (int)(Rng() % 128u));
+    j.input_offset = 0;
+    j.output_multiplier =
+        (Rng() & 1u) ? (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu)
+                     : (int32_t)(Rng() % 0x7FFFFFFFu);
+    j.output_shift = -(int)(Rng() % 20u);
+    j.output_offset = (int32_t)(Rng() % 256u) - 128;
+    j.activation_min = -128;
+    j.activation_max = 127;
+    y = pool_y + kGuard + 4 * (Rng() % 1000u);
+    j.output = y;
+    memset(pool_y, 0x5A, sizeof(pool_y));
+    // products of every size: a few bits up to the whole int32 range
+    const int bits = 8 + (int)(Rng() % 25u);
+    for (int i = 0; i < j.out_depth; ++i) {
+      const uint32_t v = bits >= 32 ? Rng() : (Rng() & ((1u << bits) - 1u));
+      b[i] = (int32_t)(v - (bits >= 32 ? 0u : (1u << (bits - 1))));
+      int32_t acc = tflite::MultiplyByQuantizedMultiplier(
+          b[i], j.output_multiplier, j.output_shift);
+      acc += j.output_offset;
+      if (acc < j.activation_min) acc = j.activation_min;
+      if (acc > j.activation_max) acc = j.activation_max;
+      want[i] = (int8_t)acc;
+    }
+    if (!npu_fc_supported(j)) {
+      printf("selftest-copy: generated an unsupported requant job\n");
+      return 1;
+    }
+    npu_clean_range(b, sizeof(int32_t) * (size_t)j.out_depth);
+    npu_clean_range(zeros, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+    npu_fc_run(j);
+    bad = memcmp(y, want, (size_t)j.out_depth) != 0;
+    for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+      if ((p < y || p >= y + j.out_depth) && *p != 0x5A) bad = 2;
+    }
+    if (bad) {
+      ++fail;
+      int first = 0;
+      while (first < j.out_depth && y[first] == want[first]) ++first;
+      printf("selftest-copy FAIL (requant, %s): out=%d mult=%d shift=%d "
+             "out_off=%d bits=%d first bad index %d product=%d want=%d got=%d\n",
+             bad == 2 ? "wrote outside the output" : "wrong value", j.out_depth,
+             (int)j.output_multiplier, j.output_shift, (int)j.output_offset,
+             bits, first, first < j.out_depth ? (int)b[first] : 0,
+             first < j.out_depth ? want[first] : 0,
+             first < j.out_depth ? y[first] : 0);
+    }
+  }
+  printf("[cosim] selftest-copy: %d rounds, %s (%llu NPU cycles, %llu write "
+         "beats)\n",
          count, fail == 0 ? "ALL PASS" : "FAIL",
          (unsigned long long)npu_cosim_cycles(),
          (unsigned long long)npu_cosim_write_beats());
@@ -958,6 +1073,39 @@ int NpuEwSelfTest(int count) {
              kNames[op], rows, cols, kinds[0], kinds[1]);
     }
 #endif  // NPU_REV >= 2
+    // The same result one row at a time: the first row as a job of its own,
+    // the others by re-running it on other addresses (npu_ew_rerun; what an
+    // ADD does with the rows of a GATHER), with the row sum read after each.
+    if (kinds[0] != 2 && kinds[1] != 2) {
+      memset(pool_y, 0x5A, sizeof(pool_y));
+      NpuEwJob row = j;
+      row.rows = 1;
+      row.sums_only = false;
+      bool rows_ok = npu_ew_supported(row);
+      for (int r = 0; r < rows && rows_ok; ++r) {
+        row.in1 = kinds[0] == 1 ? a + r * cols : a;
+        row.in2 = kinds[1] == 1 ? b + r * cols : b;
+        row.out = y + r * cols;
+        if (r == 0) {
+          npu_ew_run(row);
+        } else {
+          npu_ew_rerun(row);
+        }
+        int32_t sum = 0, want_sum = 0;
+        npu_read_rowsums(1, &sum);
+        for (int c = 0; c < cols; ++c) want_sum += want[r * cols + c];
+        if (sum != want_sum) rows_ok = false;
+      }
+      if (memcmp(y, want, (size_t)n) != 0) rows_ok = false;
+      for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y); ++q) {
+        if ((q < y || q >= y + n) && *q != 0x5A) rows_ok = false;
+      }
+      if (!rows_ok) {
+        ++fail;
+        printf("selftest-ew FAIL (row by row): %s rows=%d cols=%d kinds=%d,%d\n",
+               kNames[op], rows, cols, kinds[0], kinds[1]);
+      }
+    }
   }
   printf("[cosim] selftest-ew: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
          count, fail == 0 ? "ALL PASS" : "FAIL",
@@ -988,6 +1136,7 @@ int main(int argc, char** argv) {
   int selftest_mat = 0;
   int selftest_attn = 0;
   int selftest_ln = 0;
+  int selftest_copy = 0;
   bool loose_ddr = false;
   bool read_ahead = true;
   bool trace = true;
@@ -1023,6 +1172,8 @@ int main(int argc, char** argv) {
       selftest_attn = atoi(argv[++i]);
     } else if (a == "--selftest-ln" && i + 1 < argc) {
       selftest_ln = atoi(argv[++i]);
+    } else if (a == "--selftest-copy" && i + 1 < argc) {
+      selftest_copy = atoi(argv[++i]);
     } else if (a == "--loose-ddr") {
       loose_ddr = true;  // no strict DDR model (npu_cosim.h)
     } else if (a == "--axi-latency" && i + 1 < argc) {
@@ -1057,6 +1208,7 @@ int main(int argc, char** argv) {
   if (selftest_ew > 0) return NpuEwSelfTest(selftest_ew);
   if (selftest_mat > 0) return NpuMatSelfTest(selftest_mat);
   if (selftest_attn > 0) return NpuAttnSelfTest(selftest_attn);
+  if (selftest_copy > 0) return NpuCopySelfTest(selftest_copy);
 #if NPU_REV >= 3
   if (selftest_ln > 0) return NpuLnTailSelfTest(selftest_ln);
 #endif

@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <string.h>
+
 #include <limits>
 #if defined(FAST_OPS_SELFCHECK) && FAST_OPS_SELFCHECK
 #include <stdio.h>
@@ -144,26 +146,36 @@ inline int8_t MeanFinish(int32_t sum, size_t n, float scale, float bias,
 // sums [-128 n, 127 n]. The steps are located at Prepare by calling
 // MeanFinish() itself; Eval then finds the step by comparing integers.
 //   threshold[i] = smallest sum with MeanFinish(sum) >= -127 + i
+// The parameters are kept as bit patterns: a table is only ever used with
+// exactly the values it was built from.
+const int kMeanBuckets = 1024;
 struct MeanTable {
   int tensor;
   int32_t cols;
   int32_t input_zp;
   int32_t output_zp;
-  float input_scale;
-  float output_scale;
+  uint32_t input_scale_bits;
+  uint32_t output_scale_bits;
+  int32_t sum_lo;      // smallest possible sum, -128 * cols
+  int32_t shift;       // bucket of a sum: (sum - sum_lo) >> shift
   int32_t threshold[255];
+  // first[b] = number of thresholds below the first sum of bucket b, so the
+  // answer for any sum of bucket b lies in [first[b], first[b + 1]].
+  uint8_t first[kMeanBuckets + 1];
 };
 
+inline uint32_t FloatBits(float f) {
+  uint32_t u;
+  memcpy(&u, &f, sizeof(u));
+  return u;
+}
+
 // Number of steps at or below `sum`, i.e. MeanFinish(sum) + 128: the number
-// of thresholds <= sum. The thresholds never decrease (several can be equal
-// when the output moves more than one step per unit of the sum, and the ones
-// past the top of the range are INT32_MAX), so a binary search finds it in
-// eight comparisons whatever the spacing. (A search that started from a
-// linear guess walked up to 255 entries per row whenever the steps were too
-// dense for the guess to be computed in 32 bits: 270,000 cycles per MEAN on
-// the board.)
-inline int MeanSteps(const MeanTable* t, int32_t sum) {
-  int lo = 0, hi = 255;
+// of thresholds <= sum, looked for among threshold[lo..hi). The thresholds
+// never decrease (several can be equal when the output moves more than one
+// step per unit of the sum, and the ones past the top of the range are
+// INT32_MAX), so a binary search finds it whatever the spacing.
+inline int MeanStepsBetween(const MeanTable* t, int32_t sum, int lo, int hi) {
   while (lo < hi) {
     const int mid = (lo + hi) >> 1;
     if (t->threshold[mid] <= sum) {
@@ -173,6 +185,15 @@ inline int MeanSteps(const MeanTable* t, int32_t sum) {
     }
   }
   return lo;
+}
+// The same for a sum in [-128 cols, 127 cols]. Searching all 255 thresholds
+// takes eight unpredictable comparisons per row, so the range of sums is cut
+// into at most kMeanBuckets equal buckets and first[] says where the
+// thresholds of each bucket start: most buckets hold no threshold at all and
+// the loop does not run.
+inline int MeanSteps(const MeanTable* t, int32_t sum) {
+  const uint32_t b = static_cast<uint32_t>(sum - t->sum_lo) >> t->shift;
+  return MeanStepsBetween(t, sum, t->first[b], t->first[b + 1]);
 }
 const int kMeanPool = 64;
 const int kMeanMaxTensors = 1024;
@@ -189,8 +210,8 @@ const MeanTable* FindMeanTable(int out_tensor, const OpDataReduce* op,
   const MeanTable* t = &mean_pool[mean_slot_plus1[out_tensor] - 1];
   if (t->tensor != out_tensor || t->cols != cols ||
       t->input_zp != op->input_zp || t->output_zp != op->output_zp ||
-      t->input_scale != op->input_scale ||
-      t->output_scale != op->output_scale) {
+      t->input_scale_bits != FloatBits(op->input_scale) ||
+      t->output_scale_bits != FloatBits(op->output_scale)) {
     return nullptr;
   }
   return t;
@@ -254,6 +275,18 @@ void BuildMeanTable(int out_tensor, const OpDataReduce* op, int cols) {
     width = b - s;
     s = b;
   }
+  // Buckets: the smallest shift that leaves at most kMeanBuckets of them.
+  t->sum_lo = lo;
+  t->shift = 0;
+  while ((static_cast<uint32_t>(hi - lo) >> t->shift) >= kMeanBuckets) {
+    ++t->shift;
+  }
+  for (int b = 0; b <= kMeanBuckets; ++b) {
+    // thresholds below the first sum of bucket b = thresholds <= that - 1
+    const int32_t before = lo + static_cast<int32_t>(
+                                    static_cast<uint32_t>(b) << t->shift) - 1;
+    t->first[b] = static_cast<uint8_t>(MeanStepsBetween(t, before, 0, 255));
+  }
 #if FAST_OPS_SELFCHECK
   // Host only: every possible sum against the float expression.
   for (int32_t sum = lo; sum <= hi; ++sum) {
@@ -271,8 +304,8 @@ void BuildMeanTable(int out_tensor, const OpDataReduce* op, int cols) {
   t->cols = cols;
   t->input_zp = op->input_zp;
   t->output_zp = op->output_zp;
-  t->input_scale = op->input_scale;
-  t->output_scale = op->output_scale;
+  t->input_scale_bits = FloatBits(op->input_scale);
+  t->output_scale_bits = FloatBits(op->output_scale);
   t->tensor = out_tensor;
 }
 }  // namespace
@@ -463,17 +496,15 @@ TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
           const int8_t* in = tflite::micro::GetTensorData<int8_t>(input);
           int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
           const size_t num_elements_in_axis = static_cast<size_t>(cols);
-          const bool same_quantization =
-              op_data->input_zp == op_data->output_zp &&
-              op_data->input_scale == op_data->output_scale;
-          const int32_t input_zero_point = op_data->input_zp;
-          const int32_t output_zero_point = op_data->output_zp;
-          const float scale = op_data->input_scale / op_data->output_scale;
-          const float bias = -input_zero_point * scale;
+          // A table is only built (at Prepare) when the two quantizations
+          // differ, and only found when every parameter has the bits it was
+          // built from: with one, same_quantization is false. Looking for it
+          // first keeps the float comparisons out of the usual path.
           const MeanTable* table =
-              same_quantization
-                  ? nullptr
-                  : FindMeanTable(node->outputs->data[0], op_data, cols);
+              FindMeanTable(node->outputs->data[0], op_data, cols);
+          const bool same_quantization =
+              table == nullptr && op_data->input_zp == op_data->output_zp &&
+              op_data->input_scale == op_data->output_scale;
           const int32_t sum_lo = -128 * cols, sum_hi = 127 * cols;
           // Row sums: on the NPU for big tensors, otherwise right here.
           static int32_t own_sums[NPU_EW_MAX_ROWS];
@@ -507,15 +538,17 @@ TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
               for (int c = 0; c < cols; ++c) sum += in[c];
               in += cols;
             }
-            if (same_quantization) {
-              out[r] = static_cast<int8_t>(
-                  sum / static_cast<int32_t>(num_elements_in_axis));
-            } else if (table != nullptr && sum >= sum_lo && sum <= sum_hi) {
+            if (table != nullptr && sum >= sum_lo && sum <= sum_hi) {
               // number of steps at or below this sum (see MeanTable)
               out[r] = static_cast<int8_t>(MeanSteps(table, sum) - 128);
+            } else if (same_quantization) {
+              out[r] = static_cast<int8_t>(
+                  sum / static_cast<int32_t>(num_elements_in_axis));
             } else {
+              const float scale = op_data->input_scale / op_data->output_scale;
+              const float bias = -op_data->input_zp * scale;
               out[r] = MeanFinish(sum, num_elements_in_axis, scale, bias,
-                                  output_zero_point);
+                                  op_data->output_zp);
             }
           }
           gplan::SetPeriod(node->outputs->data[0], 0);

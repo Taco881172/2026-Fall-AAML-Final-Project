@@ -15,10 +15,12 @@ limitations under the License.
 
 #include "tensorflow/lite/kernels/internal/reference/batch_matmul.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "attn_chain.h"
 #include "graph_plan.h"
+#include "npu_api.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -468,6 +470,72 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
   return kTfLiteOk;
 }
 
+#if GRAPH_OPT_ENABLE
+// What BATCH_MATMUL makes of one accumulated product.
+inline int8_t RequantProduct(int32_t acc, const QuantizationOpData& q) {
+  int32_t v = MultiplyByQuantizedMultiplier(acc, q.output_multiplier,
+                                            q.output_shift) +
+              q.output_zero_point;
+  v = std::max(v, q.output_activation_min);
+  v = std::min(v, q.output_activation_max);
+  return static_cast<int8_t>(v);
+}
+
+// block[i] = RequantProduct(p_term * (sums[i] + v_term)) for i < count, with
+// the requantization done by the NPU: its matrix engine computes
+//   clamp(MultiplyByQuantizedMultiplier(bias[c] + sum_d w[c][d] * (x[d] + 0),
+//         multiplier, shift) + offset)
+// so one row with all-zero weights and bias[c] = the product is exactly that.
+// (On the CPU each of these takes about 85 cycles, 512 of them per node.)
+// The products are written over the column sums, which `sums` must be; they
+// are dropped. False = nothing was done, the caller computes the block.
+bool RequantProductsOnNpu(int rhs_index, const int32_t* sums, int count,
+                          int32_t p_term, int32_t v_term,
+                          const QuantizationOpData& q, int8_t* block) {
+#if NPU_ENABLE
+  int32_t* products = gplan::ColumnSumBuffer();
+  const int8_t* zeros = reinterpret_cast<const int8_t*>(npu_zero_bias());
+  NpuFcJob job;
+  job.input = zeros;            // one row of four bytes
+  job.filter = zeros;           // count rows of four zero weights
+  job.bias = products;
+  job.output = block;
+  job.rows = 1;
+  job.accum_depth = 4;
+  job.out_depth = count;
+  job.input_offset = 0;
+  job.output_multiplier = q.output_multiplier;
+  job.output_shift = q.output_shift;
+  job.output_offset = q.output_zero_point;
+  job.activation_min = q.output_activation_min;
+  job.activation_max = q.output_activation_max;
+  // the zeros are NPU_FC_MAX_OUTC words: enough weights for that many rows
+  if (products != sums || count > NPU_FC_MAX_OUTC || !npu_fc_supported(job)) {
+    return false;
+  }
+  for (int i = 0; i < count; ++i) products[i] = p_term * (sums[i] + v_term);
+  gplan::DropColumnSums(rhs_index);
+  npu_clean_range(products, sizeof(int32_t) * static_cast<size_t>(count));
+  npu_clean_range(zeros, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+  npu_fc_run(job);
+#if defined(HOST_COSIM) && HOST_COSIM
+  // Co-simulation only: the NPU against the kernel's own arithmetic.
+  for (int i = 0; i < count; ++i) {
+    if (block[i] != RequantProduct(products[i], q)) {
+      MicroPrintf("BATCH_MATMUL: NPU requant differs at %d", i);
+      abort();
+    }
+  }
+#endif
+  return true;
+#else
+  (void)rhs_index; (void)sums; (void)count; (void)p_term; (void)v_term;
+  (void)q; (void)block;
+  return false;
+#endif  // NPU_ENABLE
+}
+#endif  // GRAPH_OPT_ENABLE
+
 // Perform a batch matrix multiply on
 // LHS <..., A, B>  X  RHS<..., B, C>
 // where the leading dimensions of LHS and RHS obey broadcasting rules
@@ -524,14 +592,11 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
         const int32_t p_term =
             gplan::PrefixOf(lhs_index, &lhs_view, 1)[0] - q.lhs_zero_point;
         const int32_t v_term = -keys * q.rhs_zero_point;
-        for (int i = 0; i < count; ++i) {
-          int32_t v = MultiplyByQuantizedMultiplier(
-                          p_term * (sums[i] + v_term), q.output_multiplier,
-                          q.output_shift) +
-                      q.output_zero_point;
-          v = std::max(v, q.output_activation_min);
-          v = std::min(v, q.output_activation_max);
-          block[i] = static_cast<int8_t>(v);
+        if (!RequantProductsOnNpu(rhs_index, sums, count, p_term, v_term, q,
+                                  block)) {
+          for (int i = 0; i < count; ++i) {
+            block[i] = RequantProduct(p_term * (sums[i] + v_term), q);
+          }
         }
         gplan::SetAlias(merge_end, block);
         gplan::SetCompact(merge_end, static_cast<uint32_t>(count));
