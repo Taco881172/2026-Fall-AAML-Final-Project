@@ -9,26 +9,31 @@
 //   1. BIAS    read bias[0..outc)            -> bias RAM
 //   2. XLOAD   read x[rows][accum]           -> X store (skipped when the
 //              (optional)                       store already holds this x)
-//   3. WSTREAM read w[outc][accum] once, two weight bytes per cycle. Both
+//   3. WSTREAM read w[outc][accum] once, four weight bytes per cycle. All
 //              are multiplied with the matching x bytes of all tokens at the
 //              same time (125 MAC lanes; one DSP48 does one weight for two
-//              lanes, see npu_mac_pair).
+//              lanes, see npu_mac_pair; the device has 240 DSP48E1, so the
+//              last LUT_PAIRS pairs of lanes use multipliers in ordinary
+//              logic, npu_mac_pair_lut).
 //      at the end of each weight row the 125 sums are copied out and
 //      requantised one per cycle (bias, offset correction, fixed-point
 //      multiply, rounding shift, clamp) into the Y store, while the next
 //      row is already accumulating.
 //   4. YWRITE  write y back to memory, one AXI burst sequence per token row.
 //
-// X store: 125 block RAMs (one per token) x 1024 words of two bytes, read
-// two columns at a time.
-// The input offset is folded out of the lanes:
-//   sum w*(x+off) = sum w*x + off * sum w      (sum w is tracked per row)
+// X store: 125 block RAMs (one per token) x 512 words of four bytes, read
+// four columns at a time and loaded a word per cycle.
+// Both offsets are folded out of the lanes, which multiply plain bytes:
+//   sum (w+woff)*(x+off) = sum w*x + woff * sum x + off * sum (w+woff)
+// (sum x is kept per token when the X store is written, the sums of w per
+// weight row.)
+// The read side asks for the next bus burst while the previous one is still
+// arriving (CFG RD_MODE), so a row of weights is not held up between bursts.
 //
 // All pointers must be 4-byte aligned, accum and outc multiples of 4.
 //
 // The same engine does BATCH_MATMUL, where the "weights" are activations too:
-//   - W_OFF is added to every streamed byte (a weight offset), so the lanes
-//     multiply an 8-bit x with a 9-bit w;
+//   - W_OFF is a weight offset (applied outside the lanes, see above);
 //   - X_SKIP drops the first 0..3 bytes of the x stream, so x itself may start
 //     at any address (rows of 125 bytes are not word aligned);
 //   - the row length (accum) can be any number of bytes, only the total
@@ -41,11 +46,14 @@
 // The requantisation, Y store and write-back are the ones used by FC.
 // Each operand comes from one of four places:
 //   STREAM  a full rows x cols tensor read from memory while computing
-//   STORE   a full tensor loaded into the X store first
+//   STORE   a full tensor loaded first, into the Y store: the pass reads it
+//           there and writes its result over it
 //   ROW     one value per row,    written by the CPU into rowvec
 //   COL     one value per column, written by the CPU into colvec
-// tab1/tab2 (256 x 32 bit) are written by the CPU: they hold the per-operand
-// fixed-point scaling of ADD/SUB/SQDIFF, computed with the TFLM routine.
+// tab1/tab2 (256 x 32 bit) hold the per-operand fixed-point scaling of
+// ADD/SUB/SQDIFF, computed by the CPU with the TFLM routine. Like the other
+// small memories they are written by the CPU word by word (VEC) or read by
+// the NPU from memory in one burst (a start with start_vload).
 //
 // Attention without leaving the NPU (one head at a time):
 //   1. FC mode (Q.K^T) with FLAGS: every requantised score goes through
@@ -87,79 +95,127 @@
 //     through a 4-entry FIFO).
 //////////////////////////////////////////////////////////////////////////////////
 
-// Two bytes per word, written one byte or both at a time.
+// Four bytes per word, written whole or byte by byte. `en` selects the
+// lane, `we` (shared by all lanes) the bytes.
 module npu_xram (
     input             clk,
-    input      [1:0]  we,
-    input      [9:0]  waddr,
-    input      [15:0] wdata,
-    input      [9:0]  raddr,
-    output reg [15:0] rdata
+    input             en,
+    input      [3:0]  we,
+    input      [8:0]  waddr,
+    input      [31:0] wdata,
+    input      [8:0]  raddr,
+    output reg [31:0] rdata
 );
-    (* ram_style = "block" *) reg [15:0] mem [0:1023];
+    (* ram_style = "block" *) reg [31:0] mem [0:511];
     always @(posedge clk) begin
-        if (we[0]) mem[waddr][7:0]  <= wdata[7:0];
-        if (we[1]) mem[waddr][15:8] <= wdata[15:8];
+        if (en) begin
+            if (we[0]) mem[waddr][7:0]   <= wdata[7:0];
+            if (we[1]) mem[waddr][15:8]  <= wdata[15:8];
+            if (we[2]) mem[waddr][23:16] <= wdata[23:16];
+            if (we[3]) mem[waddr][31:24] <= wdata[31:24];
+        end
         rdata <= mem[raddr];
     end
 endmodule
 
-// Multiply-accumulate for two lanes (lo, hi), two weights per cycle, on two
+// Multiply-accumulate for two lanes (lo, hi), four weights per cycle, on four
 // DSP48E1. One multiplier does one weight for both lanes:
-//     (hi * 2^16 + lo) * w  =  (hi * w) * 2^16 + (lo * w)
-// With |w| <= 255 (the software only uses weight offsets that guarantee it),
-// |lo * w| <= 128 * 255 < 2^15, so lo * w occupies the low 16 bits as a
-// signed number, and the upper part is hi * w minus one when lo * w is
-// negative (its sign bit borrows). Adding that sign bit back gives hi * w
-// exactly. hi * 2^16 + lo itself fits the 25-bit multiplier input.
-// The sums are kept in ordinary registers (the DSP post-adder cannot keep
-// two of them apart).
+//     (hi * 2^17 + lo') * w  =  (hi * w) * 2^17 + (lo' * w)
+// and the post-adder of the second DSP of a couple adds two such products
+// (weights 0+1 and 2+3). lo' = lo + 128 is lane lo's byte as an unsigned
+// number (the caller takes 128 * sum(w) off again): hi * 2^17 + lo' then
+// always fits the 25-bit multiplier input, and with |w| <= 128 the sum of two
+// lo' * w is within +-65280, a signed 17-bit number. So the low 17 bits of
+// the couple's sum are lane lo's part, and the upper bits are lane hi's part
+// minus one when the low part is negative (its sign bit borrows); adding that
+// bit back gives it exactly.
+// The sums over the row are kept in ordinary registers (the DSP post-adder
+// cannot keep two of them apart).
 module npu_mac_pair (
     input                    clk,
-    input      signed [7:0]  xlo0,    // lane lo: x byte for weight 0
-    input      signed [7:0]  xlo1,    //          x byte for weight 1
-    input      signed [7:0]  xhi0,    // lane hi
-    input      signed [7:0]  xhi1,
-    input      signed [8:0]  w0,      // weights, already offset (0 = unused)
-    input      signed [8:0]  w1,
+    input             [31:0] xlo,     // lane lo: the x bytes for weights 0..3
+    input             [31:0] xhi,     // lane hi
+    input      signed [7:0]  w0,      // weights (0 = unused)
+    input      signed [7:0]  w1,
+    input      signed [7:0]  w2,
+    input      signed [7:0]  w3,
     input                    v,       // x/w valid
     input                    first,   // first element of a row: restart the sums
-    output     signed [31:0] acc_lo,
-    output     signed [31:0] acc_hi
+    output     signed [27:0] acc_lo,  // sum of w * (lo + 128)
+    output     signed [27:0] acc_hi   // sum of w * hi
 );
-    // |sum| <= 2048 * 128 * 255 < 2^26: 28 bits hold it
+    // |sum| <= 2048 * 255 * 128 < 2^26: 28 bits hold it
     (* use_dsp = "no" *) reg signed [27:0] a_lo, a_hi;
-    assign acc_lo = {{4{a_lo[27]}}, a_lo};
-    assign acc_hi = {{4{a_hi[27]}}, a_hi};
-    reg signed [24:0] ad0, ad1;
-    reg signed [8:0]  b0, b1;
-    (* use_dsp = "yes" *) reg signed [33:0] m0, m1;
-    reg signed [33:0] q0, q1;
-    // the small adders and the accumulators stay in ordinary logic: a DSP
-    // slice each would leave none for anything else
-    (* use_dsp = "no" *) reg signed [17:0] s_lo, s_hi;
-    // Every pair keeps its own copy of the control bits: they enable 64
+    assign acc_lo = a_lo;
+    assign acc_hi = a_hi;
+    reg signed [24:0] ad0, ad1, ad2, ad3;
+    reg signed [7:0]  b0, b1, b2, b3;
+    (* use_dsp = "yes" *) reg signed [32:0] m0, m1, m2, m3;
+    (* use_dsp = "yes" *) reg signed [33:0] q01, q23;
+    (* use_dsp = "no" *)  reg signed [18:0] s_lo, s_hi;
+    // Every pair keeps its own copy of the control bits: they enable 56
     // accumulator bits right next to them. (Merged into one register for all
     // pairs they would have to reach across the whole array in one cycle.)
     (* dont_touch = "true" *) reg v1, v2, v3, v4, f1, f2, f3, f4;
-    wire signed [24:0] hi0_sh = {xhi0[7], xhi0, 16'd0};
-    wire signed [24:0] hi1_sh = {xhi1[7], xhi1, 16'd0};
-    wire signed [15:0] l0 = q0[15:0];
-    wire signed [15:0] l1 = q1[15:0];
-    wire signed [16:0] h0 = q0[32:16];
-    wire signed [16:0] h1 = q1[32:16];
-    wire signed [17:0] borrow = {17'd0, q0[15]} + {17'd0, q1[15]};
+    wire signed [16:0] l01 = q01[16:0];
+    wire signed [16:0] l23 = q23[16:0];
+    wire signed [16:0] h01 = q01[33:17];
+    wire signed [16:0] h23 = q23[33:17];
     always @(posedge clk) begin
-        ad0 <= hi0_sh + xlo0;
-        ad1 <= hi1_sh + xlo1;
-        b0  <= w0;
-        b1  <= w1;
-        m0  <= ad0 * b0;
-        m1  <= ad1 * b1;
-        q0  <= m0;
-        q1  <= m1;
-        s_lo <= l0 + l1;
-        s_hi <= h0 + h1 + borrow;
+        ad0 <= {xhi[7:0],   9'd0, ~xlo[7],  xlo[6:0]};
+        ad1 <= {xhi[15:8],  9'd0, ~xlo[15], xlo[14:8]};
+        ad2 <= {xhi[23:16], 9'd0, ~xlo[23], xlo[22:16]};
+        ad3 <= {xhi[31:24], 9'd0, ~xlo[31], xlo[30:24]};
+        b0  <= w0;  b1 <= w1;  b2 <= w2;  b3 <= w3;
+        m0  <= ad0 * b0;  m1 <= ad1 * b1;  m2 <= ad2 * b2;  m3 <= ad3 * b3;
+        q01 <= m0 + m1;
+        q23 <= m2 + m3;
+        s_lo <= l01 + l23;
+        s_hi <= h01 + h23 + $signed({18'd0, q01[16]}) + $signed({18'd0, q23[16]});
+        v1 <= v;   v2 <= v1;  v3 <= v2;  v4 <= v3;
+        f1 <= first;  f2 <= f1;  f3 <= f2;  f4 <= f3;
+        if (v4) begin
+            a_lo <= f4 ? {{9{s_lo[18]}}, s_lo} : a_lo + {{9{s_lo[18]}}, s_lo};
+            a_hi <= f4 ? {{9{s_hi[18]}}, s_hi} : a_hi + {{9{s_hi[18]}}, s_hi};
+        end
+    end
+endmodule
+
+// Two lanes without DSP48E1 (there are not enough of them for every pair):
+// eight small multipliers in ordinary logic, same timing. Here both lanes
+// are plain: acc_lo = sum of w * lo.
+module npu_mac_pair_lut (
+    input                    clk,
+    input             [31:0] xlo,
+    input             [31:0] xhi,
+    input      signed [7:0]  w0,
+    input      signed [7:0]  w1,
+    input      signed [7:0]  w2,
+    input      signed [7:0]  w3,
+    input                    v,
+    input                    first,
+    output     signed [27:0] acc_lo,
+    output     signed [27:0] acc_hi
+);
+    (* use_dsp = "no" *) reg signed [27:0] a_lo, a_hi;
+    assign acc_lo = a_lo;
+    assign acc_hi = a_hi;
+    reg signed [7:0]  xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3;
+    reg signed [7:0]  b0, b1, b2, b3;
+    (* use_dsp = "no" *) reg signed [15:0] ml0, ml1, ml2, ml3, mh0, mh1, mh2, mh3;
+    (* use_dsp = "no" *) reg signed [16:0] ql01, ql23, qh01, qh23;
+    (* use_dsp = "no" *) reg signed [17:0] s_lo, s_hi;
+    (* dont_touch = "true" *) reg v1, v2, v3, v4, f1, f2, f3, f4;
+    always @(posedge clk) begin
+        xl0 <= xlo[7:0];  xl1 <= xlo[15:8];  xl2 <= xlo[23:16];  xl3 <= xlo[31:24];
+        xh0 <= xhi[7:0];  xh1 <= xhi[15:8];  xh2 <= xhi[23:16];  xh3 <= xhi[31:24];
+        b0  <= w0;  b1 <= w1;  b2 <= w2;  b3 <= w3;
+        ml0 <= xl0 * b0;  ml1 <= xl1 * b1;  ml2 <= xl2 * b2;  ml3 <= xl3 * b3;
+        mh0 <= xh0 * b0;  mh1 <= xh1 * b1;  mh2 <= xh2 * b2;  mh3 <= xh3 * b3;
+        ql01 <= ml0 + ml1;  ql23 <= ml2 + ml3;
+        qh01 <= mh0 + mh1;  qh23 <= mh2 + mh3;
+        s_lo <= ql01 + ql23;
+        s_hi <= qh01 + qh23;
         v1 <= v;   v2 <= v1;  v3 <= v2;  v4 <= v3;
         f1 <= first;  f2 <= f1;  f3 <= f2;  f4 <= f3;
         if (v4) begin
@@ -265,7 +321,9 @@ module npu_requant #(
     end
 endmodule
 
-module npu_fc (
+module npu_fc #(
+    parameter LUT_PAIRS = 8              // MAC pairs without DSP48E1
+) (
     input             clk,
     input             rst_n,
 
@@ -275,6 +333,7 @@ module npu_fc (
     input      [31:0] cfg_data,
     // small memories written by the CPU: 0 rowvec, 1 colvec, 2 tab1, 3 tab2,
     // 4 rmult, 5 rshift, 6 postlut, 7 rowvec2, 8 colw, 9 tab3
+    // (or filled from memory by a start with start_vload, see below)
     input             vec_we,
     input      [3:0]  vec_sel,
     input      [9:0]  vec_idx,
@@ -287,6 +346,12 @@ module npu_fc (
     // start a block; load_x = 1 reads x into the X store first
     input             start,
     input             start_load_x,
+    // start_vload = 1: instead of a block, read vl_cnt words at vl_ptr into
+    // the small memory vl_sel, from its index 0
+    input             start_vload,
+    input      [3:0]  vl_sel,
+    input      [10:0] vl_cnt,
+    input      [31:0] vl_ptr,
     output            busy,
     output reg        done,
 
@@ -297,6 +362,7 @@ module npu_fc (
     input             m_arready,
     input      [31:0] m_rdata,
     input             m_rvalid,
+    input             m_rlast,
     output            m_rready,
 
     // AXI write
@@ -333,6 +399,9 @@ module npu_fc (
     //   +0 multiplier   +1 {act_max, act_min, out_off[8:0], rshift[4:0]}
     //   +2 {offset of the second operand [8:0], of the first [8:0]}
     localparam CFG_L1 = 6'd24, CFG_L2 = 6'd27, CFG_L3 = 6'd30, CFG_L4 = 6'd33;
+    // RD_MODE bit 0: ask for the next read burst while the previous one is
+    // still arriving (two outstanding bursts). 0 after reset.
+    localparam CFG_RD_MODE = 6'd36;
     localparam SEL_STREAM = 2'd0, SEL_STORE = 2'd1, SEL_ROW = 2'd2,
                SEL_COL = 2'd3;
 
@@ -366,6 +435,7 @@ module npu_fc (
     reg [29:0] l1_misc, l2_misc, l3_misc, l4_misc;
     reg [17:0] l1_offs, l2_offs, l3_offs;
     wire       lntail = (op_mode == OP_LNTAIL);
+    reg        rd_two;               // two outstanding read bursts allowed
 
     always @(posedge clk) begin
         if (cfg_we) begin
@@ -411,6 +481,7 @@ module npu_fc (
                 CFG_L3 + 6'd2: l3_offs <= cfg_data[17:0];
                 CFG_L4:        l4_mult <= cfg_data;
                 CFG_L4 + 6'd1: l4_misc <= cfg_data[29:0];
+                CFG_RD_MODE:   rd_two  <= cfg_data[0];
                 default: ;
             endcase
         end
@@ -419,22 +490,25 @@ module npu_fc (
     // ------------------------------------------------------------------
     // main sequencer
     // ------------------------------------------------------------------
-    localparam S_IDLE = 3'd0, S_BIAS = 3'd1, S_XLOAD = 3'd2, S_WSTREAM = 3'd3,
-               S_WFIN = 3'd4, S_YWRITE = 3'd5, S_DONE = 3'd6, S_EW = 3'd7;
-    reg [2:0] state;
+    localparam S_IDLE = 4'd0, S_BIAS = 4'd1, S_XLOAD = 4'd2, S_WSTREAM = 4'd3,
+               S_WFIN = 4'd4, S_YWRITE = 4'd5, S_DONE = 4'd6, S_EW = 4'd7,
+               S_VLOAD = 4'd8;
+    reg [3:0] state;
     reg       load_x_r;
     assign busy = (state != S_IDLE);
 
     // ------------------------------------------------------------------
     // AXI reader: `rd_total` beats starting at `rd_base`, split into bursts of
-    // at most 256 beats that do not cross a 4 KB boundary.
+    // at most 256 beats that do not cross a 4 KB boundary. With RD_MODE.0 the
+    // next burst is requested while the previous one is still arriving, so
+    // the slave's latency is not paid between bursts.
     // ------------------------------------------------------------------
-    localparam R_IDLE = 2'd0, R_CALC = 2'd1, R_AR = 2'd2, R_DATA = 2'd3;
+    localparam R_IDLE = 2'd0, R_CALC = 2'd1, R_AR = 2'd2;
     reg  [1:0]  r_state;
     reg  [31:0] r_addr;
-    reg  [19:0] r_left;       // beats still to receive
-    reg  [8:0]  r_beats;      // beats in the current burst (1..256)
-    reg  [8:0]  r_cnt;
+    reg  [19:0] r_left;       // beats still to request
+    reg  [8:0]  r_beats;      // beats in the burst being requested (1..256)
+    reg  [1:0]  r_out;        // bursts requested and not completely received
     reg         rd_go;        // one-cycle request from the sequencer
     reg  [31:0] rd_base;
     reg  [19:0] rd_total;
@@ -443,20 +517,20 @@ module npu_fc (
     wire [10:0] r_cap     = (r_to_4k > 11'd256) ? 11'd256 : r_to_4k;
     wire [8:0]  r_beats_n = (r_left < {9'd0, r_cap}) ? r_left[8:0] : r_cap[8:0];
 
-    // Read FIFO between the bus and the consumer. The bus fills it as fast
-    // as it can, so the next burst is requested (and its latency spent)
-    // while the consumer is still working through the previous one.
+    // Read FIFO between the bus and the consumer.
     (* ram_style = "distributed" *) reg [31:0] rf_mem [0:63];
     reg  [5:0]  rf_wr, rf_rd;
     reg  [6:0]  rf_cnt;                               // 0..64
     wire        rf_valid = (rf_cnt != 7'd0);
     wire [31:0] rf_data  = rf_mem[rf_rd];
-    assign m_rready = (r_state == R_DATA) && !rf_cnt[6];
+    assign m_rready = (r_out != 2'd0) && !rf_cnt[6];
     wire axi_fire   = m_rready && m_rvalid;           // bus -> FIFO
+    wire ar_fire    = m_arvalid && m_arready;
+    wire last_fire  = axi_fire && m_rlast;
     wire beat_ready;                                  // consumer can take a beat
     wire beat_fire  = rf_valid && beat_ready;         // FIFO -> consumer
     // nothing requested, nothing on the way, nothing buffered
-    wire rd_idle    = (r_state == R_IDLE) && !rd_go && !rf_valid;
+    wire rd_idle    = (r_state == R_IDLE) && !rd_go && (r_out == 2'd0) && !rf_valid;
 
     always @(posedge clk) begin
         if (axi_fire) rf_mem[rf_wr] <= m_rdata;
@@ -476,67 +550,58 @@ module npu_fc (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             r_state   <= R_IDLE;
+            r_out     <= 2'd0;
             m_arvalid <= 1'b0;
         end else begin
+            r_out <= r_out + {1'b0, ar_fire} - {1'b0, last_fire};
             case (r_state)
                 R_IDLE: if (rd_go) begin
                     r_addr  <= rd_base;
                     r_left  <= rd_total;
                     r_state <= R_CALC;
                 end
-                R_CALC: begin
+                R_CALC: if (r_out == 2'd0 || (rd_two && r_out == 2'd1)) begin
                     r_beats   <= r_beats_n;
                     m_araddr  <= r_addr;
                     m_arlen   <= r_beats_n[7:0] - 8'd1;
                     m_arvalid <= 1'b1;
-                    r_cnt     <= 9'd0;
                     r_state   <= R_AR;
                 end
                 R_AR: if (m_arready) begin
                     m_arvalid <= 1'b0;
-                    r_state   <= R_DATA;
+                    r_addr    <= r_addr + {21'd0, r_beats, 2'b00};
+                    r_left    <= r_left - {11'd0, r_beats};
+                    r_state   <= (r_left == {11'd0, r_beats}) ? R_IDLE : R_CALC;
                 end
-                R_DATA: if (axi_fire) begin
-                    r_cnt  <= r_cnt + 9'd1;
-                    r_left <= r_left - 20'd1;
-                    if (r_cnt + 9'd1 == r_beats) begin
-                        r_addr <= r_addr + {21'd0, r_beats, 2'b00};
-                        if (r_left == 20'd1) begin
-                            r_state <= R_IDLE;
-                        end else begin
-                            r_state <= R_CALC;
-                        end
-                    end
-                end
+                default: r_state <= R_IDLE;
             endcase
         end
     end
 
     // ------------------------------------------------------------------
-    // byte serialiser: bus beats (four bytes) in, one or two bytes per cycle
+    // byte serialiser: bus beats (four bytes) in, up to four bytes per cycle
     // out. Up to eight bytes are held, the next byte in hold[7:0]; a new beat
     // is accepted whenever at most four will be left.
     // ------------------------------------------------------------------
     reg  [63:0] hold;                 // bytes beyond bcnt are zero
     reg  [3:0]  bcnt;                 // bytes in `hold`
     wire        bs_valid  = (bcnt != 4'd0);
-    wire        bs_valid2 = (bcnt >= 4'd2);
     wire [7:0]  bs_data   = hold[7:0];
-    wire [7:0]  bs_data1  = hold[15:8];
-    wire        bs_take;              // the active consumer takes bytes ...
-    wire        bs_take2;             // ... two of them
+    wire [2:0]  bs_n;                 // bytes the active consumer takes (0..4)
     wire        ser_phase = (state == S_XLOAD) || (state == S_WSTREAM) ||
                             (state == S_EW);
-    wire [3:0]  bcnt_after = bs_take ? (bs_take2 ? bcnt - 4'd2 : bcnt - 4'd1) : bcnt;
-    wire [63:0] hold_after = bs_take ? (bs_take2 ? {16'd0, hold[63:16]}
-                                                 : {8'd0, hold[63:8]})
-                                     : hold;
+    wire [3:0]  bcnt_after = bcnt - {1'b0, bs_n};
+    wire [63:0] hold_after = (bs_n == 3'd0) ? hold
+                           : (bs_n == 3'd1) ? {8'd0,  hold[63:8]}
+                           : (bs_n == 3'd2) ? {16'd0, hold[63:16]}
+                           : (bs_n == 3'd3) ? {24'd0, hold[63:24]}
+                           :                  {32'd0, hold[63:32]};
     wire [63:0] beat_placed = (bcnt_after == 4'd0) ? {32'd0, rf_data}
                             : (bcnt_after == 4'd1) ? {24'd0, rf_data, 8'd0}
                             : (bcnt_after == 4'd2) ? {16'd0, rf_data, 16'd0}
                             : (bcnt_after == 4'd3) ? {8'd0, rf_data, 24'd0}
                             :                        {rf_data, 32'd0};
-    assign beat_ready = (state == S_BIAS) ? 1'b1
+    assign beat_ready = (state == S_BIAS || state == S_VLOAD) ? 1'b1
                       : ser_phase ? (bcnt_after <= 4'd4)
                       : 1'b0;
 
@@ -580,64 +645,101 @@ module npu_fc (
     reg  [6:0]        q8_t;
     reg  [8:0]        q8_oc;
     reg  [7:0]        q8_y;
-    // Two bytes per cycle, except: the leading bytes that are dropped, the
-    // last byte of a row of odd length, and whatever follows the last row
-    // (padding up to a whole bus word). xd is even whenever a pair is taken.
+    // A whole word (four bytes) per cycle, except: the leading bytes that are
+    // dropped, the last word of a row whose length is not a multiple of four,
+    // and whatever follows the last row (padding up to a whole bus word).
+    // Every row starts a new word in its lane.
     reg  [1:0]       xskip_cnt;          // leading bytes still to drop
-    reg  [10:0]      xd;                 // column being written
+    reg  [10:0]      xd;                 // column being written (multiple of 4)
+    reg  [11:0]      x_rem;              // bytes left in the row
     reg  [7:0]       xr;                 // rows stored so far
     reg  [LANES-1:0] xt_onehot;          // token being written
     wire             x_skipb  = (xskip_cnt != 2'd0);
     wire             x_all    = (xr == rows);
-    wire             x_last1  = ({1'b0, xd} == accum_m1);          // one byte left in the row
-    wire             x_last2  = ({1'b0, xd} + 12'd1 == accum_m1);  // two left
-    wire             x_single = x_skipb || x_all || x_last1;
-    wire             x_take   = (state == S_XLOAD) && (x_single ? bs_valid : bs_valid2);
-    wire             x_take2  = x_take && !x_single;
-    wire             x_store  = x_take && !x_skipb && !x_all;
-    reg              xw_en;
-    reg  [1:0]       xw_we;
-    reg  [LANES-1:0] xw_onehot;
-    (* max_fanout = 32 *) reg [9:0]  xw_addr;
-    (* max_fanout = 32 *) reg [15:0] xw_data;
+    wire             x_single = x_skipb || x_all;
+    wire             x_last   = (x_rem <= 12'd4);
+    wire [2:0]       x_n      = x_single ? 3'd1 : x_last ? x_rem[2:0] : 3'd4;
+    wire             x_take   = (state == S_XLOAD) && (bcnt >= {1'b0, x_n});
+    wire             x_store  = x_take && !x_single;
+    reg              xw_en;              // a word or byte is being stored
+    reg  [3:0]       xw_we;
+    reg  [LANES-1:0] xw_lane;            // X store lane written (none: all 0)
+    reg              yl_we;              // the word goes to the Y store instead
+    reg  [6:0]       xw_t;
+    (* max_fanout = 32 *) reg [8:0]  xw_addr;
+    (* max_fanout = 32 *) reg [31:0] xw_data;
+    wire             ew_mode_x = (op_mode != OP_FC);   // (ew_mode, declared below)
 
     always @(posedge clk) begin
-        // written from the x stream, or (SMOUT) from the requantisation output
+        // FC: the x stream goes to the X store. Element-wise: the STORE
+        // operand goes to the Y store, where the pass reads it and writes its
+        // result over it. SMOUT writes the requantisation output (the
+        // softmax result) to the X store, byte by byte.
         xw_en     <= sm_out ? q8_v : x_store;
-        xw_onehot <= sm_out ? ({{(LANES-1){1'b0}}, 1'b1} << q8_t) : xt_onehot;
-        xw_addr   <= sm_out ? {2'b00, q8_oc[8:1]} : xd[10:1];
-        xw_data   <= sm_out ? {q8_y, q8_y}
-                   : x_take2 ? {bs_data1, bs_data} : {bs_data, bs_data};
-        xw_we     <= sm_out ? (q8_oc[0] ? 2'b10 : 2'b01)
-                   : x_take2 ? 2'b11 : (xd[0] ? 2'b10 : 2'b01);
+        xw_lane   <= sm_out ? (q8_v ? ({{(LANES-1){1'b0}}, 1'b1} << q8_t) : {LANES{1'b0}})
+                   : (x_store && !ew_mode_x) ? xt_onehot : {LANES{1'b0}};
+        yl_we     <= x_store && ew_mode_x && !sm_out;
+        xw_t      <= xr[6:0];
+        xw_addr   <= sm_out ? {2'b00, q8_oc[8:2]} : xd[10:2];
+        xw_data   <= sm_out ? {4{q8_y}} : hold[31:0];
+        xw_we     <= sm_out ? (4'b0001 << q8_oc[1:0]) : 4'b1111;
         if (state != S_XLOAD)        xskip_cnt <= x_skip;
         else if (x_take && x_skipb)  xskip_cnt <= xskip_cnt - 2'd1;
         if (state != S_XLOAD) begin
             xd        <= 11'd0;
+            x_rem     <= accum;
             xr        <= 8'd0;
             xt_onehot <= {{(LANES-1){1'b0}}, 1'b1};
         end else if (x_store) begin
-            if (x_last1 || (x_take2 && x_last2)) begin
+            if (x_last) begin
                 xd        <= 11'd0;
+                x_rem     <= accum;
                 xr        <= xr + 8'd1;
                 xt_onehot <= {xt_onehot[LANES-2:0], 1'b0};
             end else begin
-                xd <= x_take2 ? xd + 11'd2 : xd + 11'd1;
+                xd    <= xd + 11'd4;
+                x_rem <= x_rem - 12'd4;
             end
         end
+    end
+
+    // Sum of every row stored in the X store (the weight offset is applied
+    // outside the lanes: sum (w + w_off) * x = sum w * x + w_off * sum x).
+    // Rows written by SMOUT are summed further down (rw_acc).
+    wire signed [9:0] x_b0 = {{2{hold[7]}},  hold[7:0]};
+    wire signed [9:0] x_b1 = (x_n >= 3'd2) ? {{2{hold[15]}}, hold[15:8]}  : 10'sd0;
+    wire signed [9:0] x_b2 = (x_n >= 3'd3) ? {{2{hold[23]}}, hold[23:16]} : 10'sd0;
+    wire signed [9:0] x_b3 = (x_n >= 3'd4) ? {{2{hold[31]}}, hold[31:24]} : 10'sd0;
+    reg               xs_v, xs_first, xs_last;
+    reg  [6:0]        xs_t;
+    reg  signed [9:0] xs_part;
+    reg  signed [18:0] xs_acc;
+    wire signed [18:0] xs_next = (xs_first ? 19'sd0 : xs_acc) + {{9{xs_part[9]}}, xs_part};
+    always @(posedge clk) begin
+        xs_v     <= x_store && !ew_mode_x;
+        xs_first <= (xd == 11'd0);
+        xs_last  <= x_last;
+        xs_t     <= xr[6:0];
+        xs_part  <= (x_b0 + x_b1) + (x_b2 + x_b3);
+        if (xs_v) xs_acc <= xs_next;
     end
 
     // ------------------------------------------------------------------
     // weight stream -> MAC lanes
     // ------------------------------------------------------------------
-    reg  [10:0] wd;                       // column of the next weight byte (even)
-    wire        w_last1 = ({1'b0, wd} == accum_m1);          // one byte left in the row
-    wire        w_last2 = ({1'b0, wd} + 12'd1 == accum_m1);  // two left
-    wire        w_last  = w_last1 || w_last2;                // this take ends the row
-    reg         fin_pending;              // a finished row is not requantised yet
-    wire        w_take  = (state == S_WSTREAM) && (w_last1 ? bs_valid : bs_valid2) &&
-                          !(w_last && fin_pending);
-    wire        w_take2 = w_take && !w_last1;
+    reg  [10:0] wd;                       // column of the next weight byte (multiple of 4)
+    reg  [11:0] w_rem;                    // weight bytes left in the row
+    wire        w_last = (w_rem <= 12'd4);                  // this take ends the row
+    wire [2:0]  w_n    = w_last ? w_rem[2:0] : 3'd4;
+    // Rows whose sums wait for the requantisation: 0, 1 or (for a moment) 2.
+    // The last bytes of a row may only be taken when the sums of the row
+    // before will have left the shadow registers by the time these arrive.
+    reg  [1:0]  fin_cnt;
+    reg         ser_near_end;             // at most four tokens left to serialise
+    wire        fin_pending = (fin_cnt != 2'd0);
+    wire        w_fin_ok = (fin_cnt == 2'd0) || (fin_cnt == 2'd1 && ser_near_end);
+    wire        w_take = (state == S_WSTREAM) && (bcnt >= {1'b0, w_n}) &&
+                         !(w_last && !w_fin_ok);
     // element-wise issue (declared here, defined further down)
     wire        ew_mode   = (op_mode != OP_FC);
     wire        ew_stream = !sm_mode &&
@@ -645,24 +747,32 @@ module npu_fc (
                              (sel_b == SEL_STREAM) || lntail);
     reg         e_active;
     wire        e_take = (state == S_EW) && e_active && (!ew_stream || bs_valid);
-    assign bs_take  = x_take || w_take || (e_take && ew_stream);
-    assign bs_take2 = x_take2 || w_take2;
+    assign bs_n = x_take ? x_n : w_take ? w_n : (e_take && ew_stream) ? 3'd1 : 3'd0;
 
     // p0: bytes taken; p1: X store output valid, weights offset;
     // p2..p5: the lanes (npu_mac_pair) work; p6_cap: their sums are final
-    reg        p0_v, p0_v1, p0_first, p0_last;
-    reg [7:0]  p0_w0, p0_w1;
-    (* max_fanout = 32 *) reg [9:0] p0_d;          // pair of columns
+    reg        p0_v, p0_first, p0_last;
+    reg [2:0]  p0_n;
+    reg [7:0]  p0_w0, p0_w1, p0_w2, p0_w3;
+    (* max_fanout = 32 *) reg [8:0] p0_d;          // word of four columns
     reg        p1_v, p1_first, p1_last;
-    (* max_fanout = 32 *) reg signed [8:0] p1_w0;  // weight + W_OFF
-    (* max_fanout = 32 *) reg signed [8:0] p1_w1;  // second weight, 0 when there is none
+    // the weights for the lanes, 0 where the row has no byte
+    (* max_fanout = 32 *) reg signed [7:0] p1_r0;
+    (* max_fanout = 32 *) reg signed [7:0] p1_r1;
+    (* max_fanout = 32 *) reg signed [7:0] p1_r2;
+    (* max_fanout = 32 *) reg signed [7:0] p1_r3;
+    reg [2:0]  p1_n;
     reg        p2_v, p2_first, p2_last;
     reg        p3_v, p3_first, p3_last;
     reg        p4_v, p4_first, p4_last;
     reg        p5_v, p5_first, p5_last;
-    reg signed [9:0] p2_ws, p3_ws, p4_ws, p5_ws;   // sum of the two weights
+    reg signed [10:0] p2_ws, p3_ws, p4_ws, p5_ws;  // sum of the four weights
+    reg signed [12:0] p2_wo;              // W_OFF times the number of weights
+    reg signed [10:0] p3_wr, p4_wr, p5_wr; // sum of the four weights, without W_OFF
     reg        p6_cap;                    // lane sums are final for one row
-    reg signed [20:0] sum_w;              // sum of the (offset) weights of the row
+    reg signed [20:0] sum_w;              // sum of the weights of the row
+    reg signed [20:0] sum_wo;             // sum of the weights + W_OFF
+    wire signed [12:0] w_off_x = {{4{w_off[8]}}, w_off};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -679,70 +789,128 @@ module npu_fc (
         end
     end
     always @(posedge clk) begin
-        p0_w0 <= bs_data;  p0_w1 <= bs_data1;  p0_v1 <= w_take2;
-        p0_d  <= wd[10:1];  p0_first <= (wd == 11'd0);  p0_last <= w_last;
-        p1_w0 <= {p0_w0[7], p0_w0} + w_off;
-        p1_w1 <= p0_v1 ? ({p0_w1[7], p0_w1} + w_off) : 9'sd0;
+        p0_w0 <= hold[7:0];    p0_w1 <= hold[15:8];
+        p0_w2 <= hold[23:16];  p0_w3 <= hold[31:24];
+        p0_n  <= w_n;
+        p0_d  <= wd[10:2];  p0_first <= (wd == 11'd0);  p0_last <= w_last;
+        p1_r0 <= p0_w0;
+        p1_r1 <= (p0_n >= 3'd2) ? p0_w1 : 8'sd0;
+        p1_r2 <= (p0_n >= 3'd3) ? p0_w2 : 8'sd0;
+        p1_r3 <= (p0_n >= 3'd4) ? p0_w3 : 8'sd0;
+        p1_n  <= p0_n;
         p1_first <= p0_first;  p1_last <= p0_last;
-        p2_ws <= {p1_w0[8], p1_w0} + {p1_w1[8], p1_w1};
+        p2_ws <= ({{3{p1_r0[7]}}, p1_r0} + {{3{p1_r1[7]}}, p1_r1}) +
+                 ({{3{p1_r2[7]}}, p1_r2} + {{3{p1_r3[7]}}, p1_r3});
+        p2_wo <= (p1_n == 3'd1) ? w_off_x
+               : (p1_n == 3'd2) ? (w_off_x <<< 1)
+               : (p1_n == 3'd3) ? (w_off_x <<< 1) + w_off_x
+               :                  (w_off_x <<< 2);
         p2_first <= p1_first;  p2_last <= p1_last;
-        p3_ws <= p2_ws;   p3_first <= p2_first;  p3_last <= p2_last;
-        p4_ws <= p3_ws;   p4_first <= p3_first;  p4_last <= p3_last;
-        p5_ws <= p4_ws;   p5_first <= p4_first;  p5_last <= p4_last;
-        if (p5_v) sum_w <= p5_first ? {{11{p5_ws[9]}}, p5_ws} : sum_w + {{11{p5_ws[9]}}, p5_ws};
-        if (state != S_WSTREAM) wd <= 11'd0;
-        else if (w_take) wd <= w_last ? 11'd0 : wd + 11'd2;
+        p3_ws <= p2_ws + $signed(p2_wo[10:0]);       // weights + W_OFF (fits: 4 * 255)
+        p3_first <= p2_first;  p3_last <= p2_last;
+        p3_wr <= p2_ws;
+        p4_ws <= p3_ws;   p4_first <= p3_first;  p4_last <= p3_last;  p4_wr <= p3_wr;
+        p5_ws <= p4_ws;   p5_first <= p4_first;  p5_last <= p4_last;  p5_wr <= p4_wr;
+        if (p5_v) begin
+            sum_wo <= p5_first ? {{10{p5_ws[10]}}, p5_ws} : sum_wo + {{10{p5_ws[10]}}, p5_ws};
+            sum_w  <= p5_first ? {{10{p5_wr[10]}}, p5_wr} : sum_w  + {{10{p5_wr[10]}}, p5_wr};
+        end
+        if (state != S_WSTREAM) begin
+            wd    <= 11'd0;
+            w_rem <= accum;
+        end else if (w_take) begin
+            wd    <= w_last ? 11'd0 : wd + 11'd4;
+            w_rem <= w_last ? accum : w_rem - 12'd4;
+        end
     end
 
-    wire [15:0]        xq  [0:LANES];        // [LANES] is a dummy partner
-    wire signed [31:0] acc [0:LANES];
-    assign xq[LANES] = 16'd0;
-    // the X store is read by pairs of columns: the weight columns for FC,
-    // the element's column in element-wise mode
-    (* max_fanout = 32 *) reg [10:0] e0_c_rd;
-    wire [9:0] x_raddr = ew_mode ? e0_c_rd[10:1] : p0_d;
+    wire [31:0]        xq  [0:LANES];        // [LANES] is a dummy partner
+    wire signed [27:0] acc [0:LANES];
+    assign xq[LANES] = 32'd0;
+    // The X store is read a word of four columns at a time.
+    // The last LUT_PAIRS pairs are built without DSP48E1 (the device has 240).
+    localparam PAIRS     = (LANES + 1) / 2;
+    localparam DSP_LANES = 2 * (PAIRS - LUT_PAIRS);
     genvar gi;
     generate
         for (gi = 0; gi < LANES; gi = gi + 1) begin : lane
             npu_xram u_xram (
-                .clk(clk), .we({2{xw_en && xw_onehot[gi]}} & xw_we), .waddr(xw_addr),
-                .wdata(xw_data), .raddr(x_raddr), .rdata(xq[gi]));
+                .clk(clk), .en(xw_lane[gi]), .we(xw_we), .waddr(xw_addr),
+                .wdata(xw_data), .raddr(p0_d), .rdata(xq[gi]));
         end
         for (gi = 0; gi < LANES; gi = gi + 2) begin : pair
-            npu_mac_pair u_mac (
-                .clk(clk),
-                .xlo0(xq[gi][7:0]),     .xlo1(xq[gi][15:8]),
-                .xhi0(xq[gi + 1][7:0]), .xhi1(xq[gi + 1][15:8]),
-                .w0(p1_w0), .w1(p1_w1), .v(p1_v), .first(p1_first),
-                .acc_lo(acc[gi]), .acc_hi(acc[gi + 1]));
+            if (gi < DSP_LANES) begin : d
+                npu_mac_pair u_mac (
+                    .clk(clk), .xlo(xq[gi]), .xhi(xq[gi + 1]),
+                    .w0(p1_r0), .w1(p1_r1), .w2(p1_r2), .w3(p1_r3),
+                    .v(p1_v), .first(p1_first),
+                    .acc_lo(acc[gi]), .acc_hi(acc[gi + 1]));
+            end else begin : l
+                npu_mac_pair_lut u_mac (
+                    .clk(clk), .xlo(xq[gi]), .xhi(xq[gi + 1]),
+                    .w0(p1_r0), .w1(p1_r1), .w2(p1_r2), .w3(p1_r3),
+                    .v(p1_v), .first(p1_first),
+                    .acc_lo(acc[gi]), .acc_hi(acc[gi + 1]));
+            end
         end
     endgenerate
 
     // ------------------------------------------------------------------
-    // per-row finish: copy the sums out, then requantise one per cycle
+    // per-row finish: copy the sums out, then requantise one per cycle.
+    // The copies are read through a two-stage multiplexer (s1, s2), so a
+    // token reaches the requantisation (q0) three cycles after it is selected.
     // ------------------------------------------------------------------
-    wire signed [31:0] shadow_w [0:LANES];   // shift chain, [0] is the next token
+    wire signed [27:0] shadow_w [0:127];
     reg  [9:0]  oc_cnt;                  // row (output channel) being accumulated
     reg  [9:0]  cap_oc;
-    reg signed [20:0] cap_sw;
+    reg signed [20:0] cap_sw;            // sum of the row's weights
+    reg signed [20:0] cap_swo;           // ... with W_OFF added to each
     reg signed [31:0] cap_bias;
-    reg  [1:0]  ser_wait;
     reg         ser_active;
-    reg  [7:0]  ser_t;                   // token being serialised
+    reg  [7:0]  ser_t;                   // token being selected
     reg signed [29:0] off_prod;
-    reg signed [31:0] row_const;         // bias + in_off * sum_w
+    reg signed [31:0] lo_base;
+    reg signed [31:0] row_const;         // bias + in_off * sum (w + w_off)
+    reg signed [31:0] row_const_lo;      // the same - 128 * sum w (lane lo of a DSP pair)
 
-    assign shadow_w[LANES] = 32'sd0;
     generate
-        for (gi = 0; gi < LANES; gi = gi + 1) begin : shd
-            reg signed [31:0] sh;
-            always @(posedge clk) begin
-                if (p6_cap)          sh <= acc[gi];           // parallel load
-                else if (ser_active) sh <= shadow_w[gi + 1];  // shift towards [0]
+        for (gi = 0; gi < 128; gi = gi + 1) begin : shd
+            if (gi < LANES) begin : r
+                reg signed [27:0] sh;
+                always @(posedge clk) begin
+                    if (p6_cap) sh <= acc[gi];
+                end
+                assign shadow_w[gi] = sh;
+            end else begin : z
+                assign shadow_w[gi] = 28'sd0;
             end
-            assign shadow_w[gi] = sh;
         end
     endgenerate
+
+    reg signed [27:0] sg [0:15];         // stage 1: one of eight, sixteen times
+    reg               s1_v, s2_v;
+    reg  [6:0]        s1_t, s2_t;
+    reg  [9:0]        s1_oc, s2_oc;
+    reg               s2_lo;
+    reg signed [27:0] s2_x;              // stage 2: the selected sum
+    // row sums of the X store, and W_OFF times the selected one
+    (* ram_style = "distributed" *) reg [18:0] sx_mem [0:127];
+    reg  signed [18:0] sx1;
+    (* use_dsp = "no" *) reg signed [27:0] wsx2;
+    integer gk;
+    always @(posedge clk) begin
+        for (gk = 0; gk < 16; gk = gk + 1) begin
+            sg[gk] <= shadow_w[gk * 8 + ser_t[2:0]];
+        end
+        s1_t  <= ser_t[6:0];
+        s1_oc <= cap_oc;
+        sx1   <= sx_mem[ser_t[6:0]];
+        s2_x  <= sg[s1_t[6:3]];
+        s2_t  <= s1_t;
+        s2_oc <= s1_oc;
+        s2_lo <= !s1_t[0] && ({1'b0, s1_t} < DSP_LANES);
+        wsx2  <= sx1 * w_off;
+    end
 
     // ------------------------------------------------------------------
     // element-wise mode
@@ -762,13 +930,31 @@ module npu_fc (
     reg [4:0]  rshiftm [0:127];      // per-row softmax shift
     reg [7:0]  yq0, yq1, yq2, yq3;   // Y store read data (also read by the softmax passes)
 
+    // One write port for all of them: the CPU (VEC instruction) or, while a
+    // load from memory runs, the read FIFO.
+    reg  [3:0]  vl_sel_r;
+    reg  [9:0]  vl_idx;
+    wire        vl_fire = (state == S_VLOAD) && beat_fire;
+    wire        vw_we   = vec_we || vl_fire;
+    wire [3:0]  vw_sel  = vl_fire ? vl_sel_r : vec_sel;
+    wire [9:0]  vw_idx  = vl_fire ? vl_idx   : vec_idx;
+    wire [31:0] vw_data = vl_fire ? rf_data  : vec_data;
     always @(posedge clk) begin
-        if (vec_we && vec_sel == 4'd0) rowvec[vec_idx[4:0]] <= vec_data;
-        if (vec_we && vec_sel == 4'd1) colvec[vec_idx[6:0]] <= vec_data;
-        if (vec_we && vec_sel == 4'd4) rmult[vec_idx[6:0]]  <= vec_data;
-        if (vec_we && vec_sel == 4'd5) rshiftm[vec_idx[6:0]] <= vec_data[4:0];
-        if (vec_we && vec_sel == 4'd6) postlut[vec_idx[5:0]] <= vec_data;
-        if (vec_we && vec_sel == 4'd7) rowvec2[vec_idx[4:0]] <= vec_data;
+        if (state == S_IDLE) begin
+            vl_idx   <= 10'd0;
+            vl_sel_r <= vl_sel;
+        end else if (vl_fire) begin
+            vl_idx <= vl_idx + 10'd1;
+        end
+    end
+
+    always @(posedge clk) begin
+        if (vw_we && vw_sel == 4'd0) rowvec[vw_idx[4:0]] <= vw_data;
+        if (vw_we && vw_sel == 4'd1) colvec[vw_idx[6:0]] <= vw_data;
+        if (vw_we && vw_sel == 4'd4) rmult[vw_idx[6:0]]  <= vw_data;
+        if (vw_we && vw_sel == 4'd5) rshiftm[vw_idx[6:0]] <= vw_data[4:0];
+        if (vw_we && vw_sel == 4'd6) postlut[vw_idx[5:0]] <= vw_data;
+        if (vw_we && vw_sel == 4'd7) rowvec2[vw_idx[4:0]] <= vw_data;
     end
 
     // ------------------------------------------------------------------
@@ -841,7 +1027,7 @@ module npu_fc (
     reg [6:0]  e0_r, e1_r, e2_r, e3_r, e4_r, e5_r, e6_r;
     reg [8:0]  e0_c, e1_c, e2_c, e3_c, e4_c, e5_c, e6_c;
     reg [7:0]  e0_s, e1_s, e2_s;                 // stream byte
-    reg [7:0]  e1_rowb, e2_rowb, e1_colb, e2_colb, e2_st;
+    reg [7:0]  e1_rowb, e2_rowb, e1_colb, e2_colb;
     reg [7:0]  e3_a, e3_b;
     // softmax passes: Y store byte, row maximum, "last element of the row"
     reg [7:0]  e2_yb, e2_max;
@@ -856,10 +1042,10 @@ module npu_fc (
     wire [31:0] rowvec_w = rowvec[e0_r[6:2]];
     wire [31:0] colvec_w = colvec[e0_c[8:2]];
     wire [7:0]  sel_a_byte = (sel_a == SEL_STREAM) ? e2_s
-                           : (sel_a == SEL_STORE)  ? e2_st
+                           : (sel_a == SEL_STORE)  ? e2_yb
                            : (sel_a == SEL_ROW)    ? e2_rowb : e2_colb;
     wire [7:0]  sel_b_byte = (sel_b == SEL_STREAM) ? e2_s
-                           : (sel_b == SEL_STORE)  ? e2_st
+                           : (sel_b == SEL_STORE)  ? e2_yb
                            : (sel_b == SEL_ROW)    ? e2_rowb : e2_colb;
     wire signed [17:0] sq_in  = e5_sub[17:0];    // |tab1 - tab2| < 2^17
     wire signed [35:0] sq_out = sq_in * sq_in;
@@ -876,7 +1062,7 @@ module npu_fc (
         end
     end
     always @(posedge clk) begin
-        e0_r <= er;  e0_c <= ec;  e0_s <= bs_data;  e0_c_rd <= {2'b00, ec};
+        e0_r <= er;  e0_c <= ec;  e0_s <= bs_data;
         e0_rl <= e_row_last;
 
         e1_r <= e0_r;  e1_c <= e0_c;  e1_s <= e0_s;  e1_rl <= e0_rl;
@@ -885,7 +1071,6 @@ module npu_fc (
 
         e2_r <= e1_r;  e2_c <= e1_c;  e2_s <= e1_s;
         e2_rowb <= e1_rowb;  e2_colb <= e1_colb;
-        e2_st <= e1_c[0] ? xq[e1_r][15:8] : xq[e1_r][7:0];
         e2_rl <= e1_rl;
         e2_yb <= (e1_c[1:0] == 2'd0) ? yq0 : (e1_c[1:0] == 2'd1) ? yq1
                : (e1_c[1:0] == 2'd2) ? yq2 : yq3;
@@ -899,8 +1084,8 @@ module npu_fc (
         e3_a <= sm_mode ? (e2_max - e2_yb) : lntail ? t31_a : sel_a_byte;
         e3_b <= sm_mode ? (e2_max - e2_yb) : lntail ? t31_d : sel_b_byte;
 
-        if (vec_we && vec_sel == 4'd2) tab1[vec_idx[7:0]] <= vec_data;
-        if (vec_we && vec_sel == 4'd3) tab2[vec_idx[7:0]] <= vec_data;
+        if (vw_we && vw_sel == 4'd2) tab1[vw_idx[7:0]] <= vw_data;
+        if (vw_we && vw_sel == 4'd3) tab2[vw_idx[7:0]] <= vw_data;
         ta_q  <= tab1[e3_a];
         tb_q  <= tab2[e3_b];
         e4_ma <= {{2{e3_a[7]}}, e3_a} + {mul_off1[8], mul_off1};
@@ -933,8 +1118,8 @@ module npu_fc (
         else        t_v <= {t_v[30:1], e0_v && lntail};
     end
     always @(posedge clk) begin
-        if (vec_we && vec_sel == 4'd8) colw[vec_idx[8:0]] <= vec_data;
-        if (vec_we && vec_sel == 4'd9) tab3[vec_idx[7:0]] <= vec_data;
+        if (vw_we && vw_sel == 4'd8) colw[vw_idx[8:0]] <= vw_data;
+        if (vw_we && vw_sel == 4'd9) tab3[vw_idx[7:0]] <= vw_data;
         colw_q <= colw[e0_c];
         tab3_q <= tab3[t21_m];
 
@@ -984,10 +1169,14 @@ module npu_fc (
     reg  signed [17:0] rw_acc;
     wire signed [17:0] q8_sx   = {{10{q8_y[7]}}, q8_y};
     wire signed [17:0] rw_next = (q8_oc == 9'd0) ? q8_sx : rw_acc + q8_sx;
-    wire        rw_en = q8_v && ew_mode && !sm_mode;
-    wire        rw_wr = rw_en && (q8_oc == outc_m1[8:0]);
+    // SMOUT: the same sum, of the row it writes into the X store.
+    wire        rw_en = q8_v && ew_mode && (!sm_mode || sm_out);
+    wire        rw_last = rw_en && (q8_oc == outc_m1[8:0]);
+    wire        rw_wr = rw_last && !sm_out;
     always @(posedge clk) begin
         if (rw_en) rw_acc <= rw_next;
+        if (xs_v && xs_last)          sx_mem[xs_t] <= xs_next;
+        else if (rw_last && sm_out)   sx_mem[q8_t] <= {rw_next[17], rw_next};
     end
 
     // Row sums. ROWSUM adds the stream bytes of a row; SMSUM (softmax first
@@ -1055,41 +1244,43 @@ module npu_fc (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            fin_pending <= 1'b0;
-            ser_active  <= 1'b0;
-            ser_wait    <= 2'd0;
+            fin_cnt      <= 2'd0;
+            ser_near_end <= 1'b0;
+            ser_active   <= 1'b0;
+            s1_v <= 1'b0; s2_v <= 1'b0;
             oc_cnt      <= 10'd0;
             q0_v <= 1'b0; q1_v <= 1'b0; q2_v <= 1'b0; q3_v <= 1'b0;
             q4_v <= 1'b0; q5_v <= 1'b0; q6_v <= 1'b0; q7_v <= 1'b0;
         end else begin
             // a row is "pending" from the moment its last byte is taken until
-            // its last token has entered the requantisation pipeline
-            if (w_take && w_last) fin_pending <= 1'b1;
+            // its last token has been selected from the copies
+            fin_cnt <= fin_cnt + {1'b0, w_take && w_last}
+                               - {1'b0, ser_active && (ser_t + 8'd1 == rows)};
+            // next cycle: still selecting, at most six tokens left. The row
+            // that follows may then finish: its sums are copied seven cycles
+            // after its last bytes are taken, one cycle after the last of
+            // these tokens has been selected.
+            ser_near_end <= ser_active && (ser_t + 8'd1 != rows) &&
+                            ({1'b0, ser_t} + 9'd7 >= {1'b0, rows});
             if (state == S_IDLE) oc_cnt <= 10'd0;
 
             if (p6_cap) begin
                 cap_oc   <= oc_cnt;
                 cap_sw   <= sum_w;
+                cap_swo  <= sum_wo;
                 cap_bias <= bias_q;                // bias of the row just finished
                 oc_cnt   <= oc_cnt + 10'd1;
-                ser_wait <= 2'd3;
-            end else if (ser_wait != 2'd0) begin
-                ser_wait <= ser_wait - 2'd1;
-                if (ser_wait == 2'd1) begin
-                    ser_active <= 1'b1;
-                    ser_t      <= 8'd0;
-                end
-            end
-
-            q0_v <= ew_mode ? (e6_v && op_mode != OP_SMSUM) : ser_active;
-            q8_v <= q7_v;
-            if (ser_active) begin
-                if (ser_t + 8'd1 == rows) begin
-                    ser_active  <= 1'b0;
-                    fin_pending <= 1'b0;
-                end
+                ser_active <= 1'b1;                // token 0 is selected next cycle
+                ser_t      <= 8'd0;
+            end else if (ser_active) begin
+                if (ser_t + 8'd1 == rows) ser_active <= 1'b0;
                 ser_t <= ser_t + 8'd1;
             end
+            s1_v <= ser_active;
+            s2_v <= s1_v;
+
+            q0_v <= ew_mode ? (e6_v && op_mode != OP_SMSUM) : s2_v;
+            q8_v <= q7_v;
 
             q1_v <= q0_v; q2_v <= q1_v; q3_v <= q2_v; q4_v <= q3_v;
             q5_v <= q4_v; q6_v <= q5_v; q7_v <= q6_v;
@@ -1099,15 +1290,22 @@ module npu_fc (
     always @(posedge clk) begin
         // Row constant. bias_q follows oc_cnt, so it already shows the bias of
         // the row being accumulated when that row is captured (cap_bias).
-        // off_prod and row_const settle in the three cycles between the
-        // capture and the first token, and then stay put for the whole row.
-        bias_raddr <= oc_cnt[8:0];
-        off_prod   <= in_off * cap_sw;
-        row_const  <= cap_bias + {{2{off_prod[29]}}, off_prod};
+        // The row constants settle in the two cycles after the copy; the
+        // first token of the row needs them a cycle later, and they stay put
+        // until the next row is copied.
+        //   sum (w + w_off) * (x + in_off)
+        //     = sum w * x  +  w_off * sum x  +  in_off * sum (w + w_off)
+        bias_raddr   <= oc_cnt[8:0];
+        off_prod     <= in_off * cap_swo;
+        lo_base      <= cap_bias - {{4{cap_sw[20]}}, cap_sw, 7'd0};
+        row_const    <= cap_bias + {{2{off_prod[29]}}, off_prod};
+        row_const_lo <= lo_base  + {{2{off_prod[29]}}, off_prod};
 
-        q0_x  <= ew_mode ? e6_x : (shadow_w[0] + row_const);
-        q0_t  <= ew_mode ? e6_r : ser_t[6:0];
-        q0_oc <= ew_mode ? e6_c : cap_oc[8:0];
+        q0_x  <= ew_mode ? e6_x
+               : ({{4{s2_x[27]}}, s2_x} + (s2_lo ? row_const_lo : row_const) +
+                  {{4{wsx2[27]}}, wsx2});
+        q0_t  <= ew_mode ? e6_r : s2_t;
+        q0_oc <= ew_mode ? e6_c : s2_oc[8:0];
 
         // SaturatingRoundingDoublingHighMul(x, mult), mult >= 0
         q1_p <= q0_x * mult_s;        q1_t <= q0_t; q1_oc <= q0_oc;
@@ -1145,17 +1343,18 @@ module npu_fc (
     wire [13:0] y_waddr = f_flat ? flat_n[15:2] : {q8_t, q8_oc[8:2]};
     wire [1:0]  y_wlane = f_flat ? flat_n[1:0] : q8_oc[1:0];
     wire        y_we    = q8_v && !sm_out;       // SMOUT writes the X store instead
-    wire [13:0] y_rd    = sm_mode ? {e0_r, e0_c[8:2]} : y_raddr;
+    wire [13:0] y_rd    = (state == S_EW) ? {e0_r, e0_c[8:2]} : y_raddr;
+    wire [13:0] y_wa    = yl_we ? {xw_t, xw_addr[6:0]} : y_waddr;
     reg  [13:0] y_raddr;
     always @(posedge clk) begin
         if (state == S_IDLE)       flat_n <= 17'd0;
         else if (y_we && f_flat)   flat_n <= flat_n + 17'd1;
     end
     always @(posedge clk) begin
-        if (y_we && y_wlane == 2'd0) ymem0[y_waddr] <= q8_y;
-        if (y_we && y_wlane == 2'd1) ymem1[y_waddr] <= q8_y;
-        if (y_we && y_wlane == 2'd2) ymem2[y_waddr] <= q8_y;
-        if (y_we && y_wlane == 2'd3) ymem3[y_waddr] <= q8_y;
+        if (yl_we || (y_we && y_wlane == 2'd0)) ymem0[y_wa] <= yl_we ? xw_data[7:0]   : q8_y;
+        if (yl_we || (y_we && y_wlane == 2'd1)) ymem1[y_wa] <= yl_we ? xw_data[15:8]  : q8_y;
+        if (yl_we || (y_we && y_wlane == 2'd2)) ymem2[y_wa] <= yl_we ? xw_data[23:16] : q8_y;
+        if (yl_we || (y_we && y_wlane == 2'd3)) ymem3[y_wa] <= yl_we ? xw_data[31:24] : q8_y;
         yq0 <= ymem0[y_rd];
         yq1 <= ymem1[y_rd];
         yq2 <= ymem2[y_rd];
@@ -1304,7 +1503,12 @@ module npu_fc (
             case (state)
                 S_IDLE: if (start) begin
                     load_x_r <= start_load_x;
-                    if (!ew_mode) begin
+                    if (start_vload) begin              // fill a small memory
+                        rd_base  <= vl_ptr;
+                        rd_total <= {9'd0, vl_cnt};
+                        rd_go    <= 1'b1;
+                        state    <= S_VLOAD;
+                    end else if (!ew_mode) begin
                         rd_base  <= b_ptr;
                         rd_total <= {10'd0, outc};      // one 32-bit bias per channel
                         rd_go    <= 1'b1;
@@ -1361,7 +1565,7 @@ module npu_fc (
                 S_WFIN: begin
                     // every row has been captured and requantised once nothing
                     // is pending and the pipelines have had time to drain
-                    if (fin_pending || ser_active || ser_wait != 2'd0 ||
+                    if (fin_pending || ser_active || s1_v || s2_v ||
                         p0_v || p1_v || p2_v || p3_v || p4_v || p5_v || p6_cap ||
                         ew_busy) begin
                         drain <= 5'd24;
@@ -1375,6 +1579,7 @@ module npu_fc (
                     end
                 end
                 S_YWRITE: if (yw_done) state <= S_DONE;
+                S_VLOAD:  if (rd_idle) state <= S_DONE;
                 S_DONE: begin
                     done  <= 1'b1;
                     state <= S_IDLE;

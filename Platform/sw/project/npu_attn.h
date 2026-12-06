@@ -131,10 +131,8 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   }
 
   if (!tables_loaded) {
-    for (uint32_t v = 0; v < 256; ++v) {
-      npu_vec_write(NPU_VEC_TAB1, v, (uint32_t)j.exp_acc[v]);
-      npu_vec_write(NPU_VEC_TAB2, v, (uint32_t)j.exp_0[v]);
-    }
+    npu_vec_load_words(NPU_VEC_TAB1, j.exp_acc, 256);
+    npu_vec_load_words(NPU_VEC_TAB2, j.exp_0, 256);
     npu_vec_load_bytes(NPU_VEC_POSTLUT, j.post_lut, 256);
   }
 

@@ -2,7 +2,6 @@
 #define PLATFORM_SW_PROJECT_NPU_API_H_
 
 // Software side of the NPU (hw/srcs/NPU.v):
-//   - npu_dot():    AXI-burst dot product          (hw/srcs/npu_dot.v)
 //   - npu_fc_run(): whole FULLY_CONNECTED blocks   (hw/srcs/npu_fc.v)
 //   - npu_mat_run(): one BATCH_MATMUL matrix on the same engine
 //   - npu_ew_run(): element-wise ADD/SUB/SQDIFF/MUL on rows x cols tensors
@@ -29,7 +28,10 @@
 //   2  + column sums and row sums on the side, keep_y for element-wise jobs,
 //        FLAGS.flat (transposed write-back)
 //   3  + LayerNorm tail in one pass (OP_LNTAIL)
-// (Two weights per cycle, the read FIFO and the streaming write-back are not
+//   4  + small memories filled by the NPU from DDR (npu_vec_load_words),
+//        read-ahead on the bus (npu_set_read_ahead); the dot-product engine
+//        is gone (npu_dot is a loop on the CPU)
+// (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
 // History: the first RTL with 3 computed OP_LNTAIL wrongly on the board although
@@ -39,10 +41,10 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 3
+#define NPU_REV 4
 #endif
 
-#define NPU_MAX_N 2048        // bytes per dot product (a[] buffer in the NPU)
+#define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
 #define NPU_OFFSET_MIN (-256) // offset is a signed 9-bit field
 #define NPU_OFFSET_MAX 255
 #define NPU_CACHE_LINE 32u
@@ -92,6 +94,17 @@ enum {
   NPU_FC_X_SKIP = 22,
   NPU_FC_FLAGS = 23,   // attention only (npu_attn.h); 0 for everything else
 };
+
+// Read mode of the matrix engine: with bit 0 set it asks for the next read
+// burst while the previous one is still arriving. Off after reset; switched
+// on once at start-up (tflm_ops.cc) unless NPU_READ_AHEAD is 0.
+#ifndef NPU_READ_AHEAD
+#define NPU_READ_AHEAD (NPU_REV >= 4)
+#endif
+#define NPU_FC_RD_MODE 36
+static inline void npu_set_read_ahead(bool on) {
+  cfu_op5(0, NPU_FC_RD_MODE, on ? 1u : 0u);
+}
 
 // FLAGS bits.
 #define NPU_FLAG_POSTLUT 1u   // FC: results go through postlut (attention)
@@ -191,8 +204,19 @@ static inline bool npu_weight_offset_ok(int32_t offset) {
 // sum_{k<n} (a[k] + a_offset) * b[k], 1 <= n <= NPU_MAX_N.
 // reuse_a: a[] (same pointer, same n) is still in the NPU from the previous
 // call, so only b[] is read from memory.
+// NPU_HAS_DOT 0: the NPU has no dot-product engine any more (its DSP48E1s
+// went to the matrix engine); the few callers left get a plain loop.
+#ifndef NPU_HAS_DOT
+#define NPU_HAS_DOT (NPU_REV < 4)
+#endif
 static inline int32_t npu_dot(const int8_t* a, const int8_t* b,
                               int32_t a_offset, uint32_t n, bool reuse_a) {
+#if !NPU_HAS_DOT
+  (void)reuse_a;
+  int32_t acc = 0;
+  for (uint32_t k = 0; k < n; ++k) acc += ((int32_t)a[k] + a_offset) * b[k];
+  return acc;
+#endif
   cfu_op3(0, a, b);
   if (reuse_a) {
     return (int32_t)cfu_op4(1, n, a_offset);
@@ -490,9 +514,49 @@ static inline void npu_vec_write(uint32_t which, uint32_t index, uint32_t data) 
   cfu_op7(0, (which << 10) | index, data);
 }
 
+// Can the NPU read this address itself? Always on the board. In the host
+// co-simulation only the static image is visible to the simulated NPU (not
+// the stack or the heap), so those loads go through the CPU instead.
+#ifdef HOST_COSIM
+extern char __executable_start;
+extern char _end;
+static inline bool npu_can_read(const void* ptr, size_t bytes) {
+  return (uintptr_t)ptr >= (uintptr_t)&__executable_start &&
+         (uintptr_t)ptr + bytes <= (uintptr_t)&_end;
+}
+#else
+static inline bool npu_can_read(const void*, size_t) { return true; }
+#endif
+
+// 1: the small memories are filled by the NPU straight from DDR (one burst)
+// instead of one custom instruction per word.
+#ifndef NPU_VEC_FROM_DDR
+#define NPU_VEC_FROM_DDR (NPU_REV >= 4)
+#endif
+
+// Fills a small memory from `words` 32-bit words at ptr (word aligned).
+static inline void npu_vec_load_words(uint32_t which, const void* ptr,
+                                      int words) {
+  if (NPU_VEC_FROM_DDR && ((uintptr_t)ptr & 3u) == 0 && words >= 1 &&
+      npu_can_read(ptr, (size_t)words * 4)) {
+    npu_clean_range(ptr, (size_t)words * 4);
+    cfu_op6(1, (which << 12) | (uint32_t)words, ptr);
+    return;
+  }
+  const uint32_t* w = (const uint32_t*)ptr;
+  for (int i = 0; i < words; ++i) npu_vec_write(which, (uint32_t)i, w[i]);
+}
+
 // Packs `count` int8 values, four per word, into one of the small memories.
 static inline void npu_vec_load_bytes(uint32_t which, const int8_t* values,
                                       int count) {
+  // The bytes are already packed that way in memory. (Up to three bytes past
+  // the end are read along; the memory only uses `count` of them.)
+  if (NPU_VEC_FROM_DDR && ((uintptr_t)values & 3u) == 0 &&
+      npu_can_read(values, (size_t)((count + 3) & ~3))) {
+    npu_vec_load_words(which, values, (count + 3) / 4);
+    return;
+  }
   for (int i = 0; i < count; i += 4) {
     uint32_t word = 0;
     const int n = count - i < 4 ? count - i : 4;
@@ -595,10 +659,8 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   cfu_op5(0, NPU_FC_SEL_B, sel[1]);
 
   if (j.op != NPU_OP_MUL) {
-    for (uint32_t v = 0; v < 256; ++v) {
-      npu_vec_write(NPU_VEC_TAB1, v, (uint32_t)j.table1[v]);
-      npu_vec_write(NPU_VEC_TAB2, v, (uint32_t)j.table2[v]);
-    }
+    npu_vec_load_words(NPU_VEC_TAB1, j.table1, 256);
+    npu_vec_load_words(NPU_VEC_TAB2, j.table2, 256);
   }
 
   if (!j.sums_only) npu_prepare_output(j.out, bytes);
@@ -697,14 +759,10 @@ static inline void npu_lntail_run(const NpuLnTailJob& j) {
   npu_vec_load_bytes(NPU_VEC_ROW, j.r, j.rows);
   npu_vec_load_bytes(NPU_VEC_ROW2, j.mean, j.rows);
   npu_vec_load_bytes(NPU_VEC_COL, j.gamma, j.cols);
-  for (int c = 0; c < j.cols; ++c) {
-    npu_vec_write(NPU_VEC_COLW, (uint32_t)c, (uint32_t)j.beta_scaled[c]);
-  }
-  for (uint32_t v = 0; v < 256; ++v) {
-    npu_vec_write(NPU_VEC_TAB3, v, (uint32_t)j.sub_table2[v]);
-    npu_vec_write(NPU_VEC_TAB1, v, (uint32_t)j.add_table_a[v]);
-    npu_vec_write(NPU_VEC_TAB2, v, (uint32_t)j.add_table_d[v]);
-  }
+  npu_vec_load_words(NPU_VEC_COLW, j.beta_scaled, j.cols);
+  npu_vec_load_words(NPU_VEC_TAB3, j.sub_table2, 256);
+  npu_vec_load_words(NPU_VEC_TAB1, j.add_table_a, 256);
+  npu_vec_load_words(NPU_VEC_TAB2, j.add_table_d, 256);
   npu_prepare_output(j.out, bytes);
   cfu_op6(0, 0, 0);
 }

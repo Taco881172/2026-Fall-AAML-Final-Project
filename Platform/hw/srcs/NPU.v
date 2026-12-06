@@ -11,12 +11,16 @@
 //                                              line; the first and last line are
 //                                              written back first (a neighbour
 //                                              may share them)
-//   funct3 = 3  DOT_SET_PTR   rs1 = ptr_a, rs2 = ptr_b              (npu_dot.v)
-//   funct3 = 4  DOT_RUN       rs1 = N, rs2 = offset, funct7[0] = reuse a[]
-//                             returns the dot product
+//   funct3 = 3, 4             (the dot-product engine of the first stages; it
+//                             is gone, its DSP48E1s went to the matrix engine.
+//                             Both return 0 at once.)
 //   funct3 = 5  FC_CFG        rs1 = register index, rs2 = value      (npu_fc.v)
-//   funct3 = 6  FC_START      rs1[0] = load x into the X store first
-//                             returns 0 when the block has been written back
+//   funct3 = 6  FC_START      funct7[0] = 0: run a block
+//                               rs1[0] = load x into the X store first
+//                               returns 0 when the block has been written back
+//                             funct7[0] = 1: fill a small memory from DDR
+//                               rs1[15:12] = which (as for VEC),
+//                               rs1[10:0] = words, rs2 = address
 //   funct3 = 7  VEC           funct7[0] = 0: write a small memory,
 //                               rs1[13:10] = 0 rowvec, 1 colvec, 2 tab1, 3 tab2,
 //                                            4 rmult, 5 rshift, 6 postlut,
@@ -105,14 +109,11 @@ module NPU (
     input         dcache_done_i        // 1-cycle pulse: the requested operation has finished
 );
     localparam F_CACHE       = 3'd1;
-    localparam F_DOT_SET_PTR = 3'd3;
-    localparam F_DOT_RUN     = 3'd4;
     localparam F_FC_CFG      = 3'd5;
     localparam F_FC_START    = 3'd6;
     localparam F_VEC         = 3'd7;
 
     wire [2:0] f3     = funct3_i[2:0];
-    wire is_dot       = (f3 == F_DOT_SET_PTR) || (f3 == F_DOT_RUN);
     wire is_fc_cfg    = (f3 == F_FC_CFG);
     wire is_fc_start  = (f3 == F_FC_START);
     wire is_vec       = (f3 == F_VEC);
@@ -120,42 +121,12 @@ module NPU (
     wire [31:0] rs_data;
     wire [31:0] cs_data;
 
-    // matrix-engine wires (declared first: fc_busy steers the AXI sharing)
+    // matrix-engine wires
     wire        fc_busy;
     wire        fc_done;
     wire [31:0] fc_araddr, fc_awaddr, fc_wdata;
     wire [7:0]  fc_arlen, fc_awlen;
     wire        fc_arvalid, fc_rready, fc_awvalid, fc_wvalid, fc_wlast, fc_bready;
-
-    // ------------------------------------------------------------------
-    // dot-product engine
-    // ------------------------------------------------------------------
-    wire [31:0] dot_out;
-    wire        dot_done;
-    wire [31:0] dot_araddr;
-    wire [7:0]  dot_arlen;
-    wire        dot_arvalid;
-    wire        dot_rready;
-
-    npu_dot u_dot (
-        .clk(clk), .rst_n(rst_n),
-        .rs1_i(rs1_i), .rs2_i(rs2_i),
-        .NPU_out(dot_out), .NPU_start(NPU_start && is_dot), .NPU_done(dot_done),
-        .funct3_i(funct3_i), .funct7_i(funct7_i),
-        .M_AXI_AWADDR(), .M_AXI_AWLEN(), .M_AXI_AWSIZE(), .M_AXI_AWBURST(),
-        .M_AXI_AWLOCK(), .M_AXI_AWCACHE(), .M_AXI_AWPROT(), .M_AXI_AWQOS(),
-        .M_AXI_AWUSER(), .M_AXI_AWVALID(), .M_AXI_AWREADY(1'b0),
-        .M_AXI_WDATA(), .M_AXI_WSTRB(), .M_AXI_WLAST(), .M_AXI_WVALID(),
-        .M_AXI_WREADY(1'b0),
-        .M_AXI_BRESP(2'b00), .M_AXI_BVALID(1'b0), .M_AXI_BREADY(),
-        .M_AXI_ARADDR(dot_araddr), .M_AXI_ARLEN(dot_arlen), .M_AXI_ARSIZE(),
-        .M_AXI_ARBURST(), .M_AXI_ARLOCK(), .M_AXI_ARCACHE(), .M_AXI_ARPROT(),
-        .M_AXI_ARQOS(), .M_AXI_ARUSER(), .M_AXI_ARVALID(dot_arvalid),
-        .M_AXI_ARREADY(M_AXI_ARREADY && !fc_busy),
-        .M_AXI_RID(M_AXI_RID), .M_AXI_RDATA(M_AXI_RDATA),
-        .M_AXI_RRESP(M_AXI_RRESP), .M_AXI_RLAST(M_AXI_RLAST),
-        .M_AXI_RVALID(M_AXI_RVALID && !fc_busy), .M_AXI_RREADY(dot_rready)
-    );
 
     // ------------------------------------------------------------------
     // matrix engine
@@ -168,10 +139,13 @@ module NPU (
         .rs_idx(rs1_i[6:0]), .rs_data(rs_data),
         .cs_idx(rs1_i[8:0]), .cs_data(cs_data),
         .start(NPU_start && is_fc_start), .start_load_x(rs1_i[0]),
+        .start_vload(funct7_i[0]), .vl_sel(rs1_i[15:12]), .vl_cnt(rs1_i[10:0]),
+        .vl_ptr(rs2_i),
         .busy(fc_busy), .done(fc_done),
         .m_araddr(fc_araddr), .m_arlen(fc_arlen), .m_arvalid(fc_arvalid),
-        .m_arready(M_AXI_ARREADY && fc_busy),
-        .m_rdata(M_AXI_RDATA), .m_rvalid(M_AXI_RVALID && fc_busy),
+        .m_arready(M_AXI_ARREADY),
+        .m_rdata(M_AXI_RDATA), .m_rvalid(M_AXI_RVALID),
+        .m_rlast(M_AXI_RLAST),
         .m_rready(fc_rready),
         .m_awaddr(fc_awaddr), .m_awlen(fc_awlen), .m_awvalid(fc_awvalid),
         .m_awready(M_AXI_AWREADY),
@@ -181,12 +155,12 @@ module NPU (
     );
 
     // ------------------------------------------------------------------
-    // AXI master: read channel switched by fc_busy, write channel is npu_fc's
+    // AXI master: both channels are npu_fc's
     // ------------------------------------------------------------------
-    assign M_AXI_ARADDR  = fc_busy ? fc_araddr  : dot_araddr;
-    assign M_AXI_ARLEN   = fc_busy ? fc_arlen   : dot_arlen;
-    assign M_AXI_ARVALID = fc_busy ? fc_arvalid : dot_arvalid;
-    assign M_AXI_RREADY  = fc_busy ? fc_rready  : dot_rready;
+    assign M_AXI_ARADDR  = fc_araddr;
+    assign M_AXI_ARLEN   = fc_arlen;
+    assign M_AXI_ARVALID = fc_arvalid;
+    assign M_AXI_RREADY  = fc_rready;
     assign M_AXI_ARSIZE  = 3'b010;
     assign M_AXI_ARBURST = 2'b01;
     assign M_AXI_ARLOCK  = 1'b0;
@@ -272,7 +246,7 @@ module NPU (
     // funct3. A VEC read answers one cycle later: rs1/rs2 stay stable for the
     // whole instruction, so the sum memories get a full cycle to be read.
     wire vec_read = is_vec && funct7_i[0];
-    wire quick    = NPU_start && !is_dot && !is_fc_start && !is_cache && !vec_read;
+    wire quick    = NPU_start && !is_fc_start && !is_cache && !vec_read;
     reg  vec_rd_pending;
 
     always @(posedge clk or negedge rst_n) begin
@@ -282,9 +256,8 @@ module NPU (
             vec_rd_pending <= 1'b0;
         end else begin
             vec_rd_pending <= NPU_start && vec_read;
-            NPU_done <= dot_done || fc_done || cache_done || quick || vec_rd_pending;
-            if (dot_done)            NPU_out <= dot_out;
-            else if (fc_done)        NPU_out <= 32'd0;
+            NPU_done <= fc_done || cache_done || quick || vec_rd_pending;
+            if (fc_done)             NPU_out <= 32'd0;
             else if (vec_rd_pending) NPU_out <= rs1_i[10] ? cs_data : rs_data;
             else if (quick)          NPU_out <= 32'd0;
         end

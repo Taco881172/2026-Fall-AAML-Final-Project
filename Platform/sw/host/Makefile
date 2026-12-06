@@ -11,7 +11,7 @@
 #   make opt-check       golden vs opt on public + 30 random cases, node by node
 #   make cosim           build build/host/host_cosim
 #   make cosim-selftest  random jobs of every kind the NPU does, RTL vs C
-#                        (dot products, FC incl. column sums / head-split /
+#                        (FC incl. column sums / head-split /
 #                        transposed output, element-wise incl. row sums,
 #                        BATCH_MATMUL, attention heads, LayerNorm tails; with
 #                        and without AXI stalls)
@@ -162,8 +162,6 @@ cosim:
 	@$(MAKE) --no-print-directory FLAVOR=cosim all
 
 cosim-selftest: cosim
-	$(COSIM_BIN) $(MODEL) --selftest 20000
-	$(COSIM_BIN) $(MODEL) --selftest 20000 --seed 7 --axi-stall 30
 	$(COSIM_BIN) $(MODEL) --selftest-fc 40
 	$(COSIM_BIN) $(MODEL) --selftest-fc 40 --seed 11 --axi-stall 30
 	$(COSIM_BIN) $(MODEL) --selftest-ew 150

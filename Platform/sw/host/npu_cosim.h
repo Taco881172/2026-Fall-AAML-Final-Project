@@ -13,6 +13,10 @@ struct NpuCosimConfig {
   // 51 cycles per read burst including the NPU's own two FSM cycles.
   int ar_latency = 49;
   int stall_percent = 0;   // random ARREADY / RVALID stalls, for robustness
+  // true: the latency of a second outstanding burst runs while the first one
+  // is still delivering data (a pipelined slave). false: it starts only when
+  // the first burst is finished.
+  bool overlap = true;
   uint32_t seed = 1;
 };
 

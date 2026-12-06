@@ -272,7 +272,10 @@ void Tick() {
             (unsigned)top->dcache_addr_o);
   }
 
-  if (!bursts.empty() && bursts.front().wait > 0) --bursts.front().wait;
+  for (size_t i = 0; i < bursts.size(); ++i) {
+    if (bursts[i].wait > 0) --bursts[i].wait;
+    if (!cfg.overlap) break;
+  }
   if (r_fire) {
     ++beats_done;
     bursts.front().addr += 4;

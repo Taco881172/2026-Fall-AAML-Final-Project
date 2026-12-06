@@ -989,6 +989,7 @@ int main(int argc, char** argv) {
   int selftest_attn = 0;
   int selftest_ln = 0;
   bool loose_ddr = false;
+  bool read_ahead = true;
   bool trace = true;
 #ifdef HOST_COSIM
   NpuCosimConfig cosim_cfg;
@@ -1036,6 +1037,10 @@ int main(int argc, char** argv) {
 #endif
     } else if (a == "--axi-stall" && i + 1 < argc) {
       cosim_cfg.stall_percent = atoi(argv[++i]);
+    } else if (a == "--axi-serial") {
+      cosim_cfg.overlap = false;  // burst latencies one after the other
+    } else if (a == "--no-read-ahead") {
+      read_ahead = false;         // one outstanding read burst at a time
 #endif
     } else {
       fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -1046,6 +1051,7 @@ int main(int argc, char** argv) {
 #ifdef HOST_COSIM
   cosim_cfg.seed = rng_state;
   npu_cosim_configure(cosim_cfg);
+  npu_set_read_ahead(read_ahead);
   if (selftest > 0) return NpuSelfTest(selftest);
   if (selftest_fc > 0) return NpuFcSelfTest(selftest_fc);
   if (selftest_ew > 0) return NpuEwSelfTest(selftest_ew);

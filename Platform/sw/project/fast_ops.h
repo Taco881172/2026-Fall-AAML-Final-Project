@@ -139,6 +139,64 @@ struct MulOp {
   }
 };
 
+// ---- tables for "one operand is a single value" ----------------------------
+// lut[(uint8_t)v] = f(v, scalar), or f(scalar, v) when the scalar comes first.
+// Building it takes 256 evaluations of f, far more than a 125-element node
+// needs afterwards, so the tables are kept: one set per op type (F), found by
+// the output address and the scalar, and confirmed by every parameter f uses.
+inline int ScalarLutKind(const AddLike& f) { return static_cast<int>(f.combine); }
+inline int ScalarLutKind(const MulOp&) { return 0; }
+
+struct ScalarLutEntry {
+  const int8_t* out;
+  int kind;                // which function of the op type (AddLike: combine)
+  int8_t scalar;
+  bool scalar_first;
+  bool used;
+  int32_t params[12];
+  int8_t lut[256];
+};
+
+template <typename F>
+inline const int8_t* ScalarLut(const F& f, const int8_t* out, int8_t scalar,
+                               bool scalar_first) {
+  enum { kEntries = 32 };
+  static ScalarLutEntry entries[kEntries];
+  static int next = 0;
+  const tflite::ArithmeticParams& p = f.p;
+  const int kind = ScalarLutKind(f);
+  const int32_t params[12] = {
+      p.input1_offset,       p.input2_offset,     p.output_offset,
+      p.output_multiplier,   p.output_shift,      p.left_shift,
+      p.input1_multiplier,   p.input1_shift,      p.input2_multiplier,
+      p.input2_shift,        p.quantized_activation_min,
+      p.quantized_activation_max};
+  for (int i = 0; i < kEntries; ++i) {
+    ScalarLutEntry& e = entries[i];
+    if (!e.used || e.out != out || e.kind != kind || e.scalar != scalar ||
+        e.scalar_first != scalar_first) {
+      continue;
+    }
+    bool same = true;
+    for (int k = 0; k < 12; ++k) same = same && e.params[k] == params[k];
+    if (same) return e.lut;
+  }
+  ScalarLutEntry& e = entries[next];
+  next = (next + 1) % kEntries;
+  e.used = true;
+  e.out = out;
+  e.kind = kind;
+  e.scalar = scalar;
+  e.scalar_first = scalar_first;
+  for (int k = 0; k < 12; ++k) e.params[k] = params[k];
+  for (int v = -128; v < 128; ++v) {
+    e.lut[static_cast<uint8_t>(v)] =
+        scalar_first ? f(scalar, static_cast<int8_t>(v))
+                     : f(static_cast<int8_t>(v), scalar);
+  }
+  return e.lut;
+}
+
 // ---- driver ---------------------------------------------------------------
 // Computes the first `rows` rows of the output (rows <= g.rows).
 // uniform1/uniform2: the operand is known to hold one repeated value, so it
@@ -150,23 +208,16 @@ inline void Run(const Geometry& g, int rows, const int8_t* in1, bool uniform1,
   const Kind k2 = uniform2 ? kScalar : g.kind2;
   const int cols = g.cols;
 
-  // One operand is a single value: the op is a function of one int8.
+  // One operand is a single value: the op is a function of one int8, kept
+  // as a 256-entry table from one call to the next (ScalarLut).
   if (k1 == kFull && k2 == kScalar) {
-    int8_t lut[256];
-    const int8_t y = in2[0];
-    for (int v = -128; v < 128; ++v) {
-      lut[static_cast<uint8_t>(v)] = f(static_cast<int8_t>(v), y);
-    }
+    const int8_t* lut = ScalarLut(f, out, in2[0], false);
     const int n = rows * cols;
     for (int i = 0; i < n; ++i) out[i] = lut[static_cast<uint8_t>(in1[i])];
     return;
   }
   if (k1 == kScalar && k2 == kFull) {
-    int8_t lut[256];
-    const int8_t x = in1[0];
-    for (int v = -128; v < 128; ++v) {
-      lut[static_cast<uint8_t>(v)] = f(x, static_cast<int8_t>(v));
-    }
+    const int8_t* lut = ScalarLut(f, out, in1[0], true);
     const int n = rows * cols;
     for (int i = 0; i < n; ++i) out[i] = lut[static_cast<uint8_t>(in2[i])];
     return;
