@@ -144,7 +144,10 @@ enum { NPU_VEC_ROW = 0, NPU_VEC_COL = 1, NPU_VEC_TAB1 = 2, NPU_VEC_TAB2 = 3 };
 
 // Promises are made right before an NPU job and withdrawn right after it:
 // npu_promise_in_ddr(start of the tensor) ... job ... npu_clear_promises().
-static inline const void** npu_promises(void) {
+// inline, not static inline: one array for the whole program. With static
+// inline every file had its own, and a promise made in one file was not seen
+// by an npu_clean_range() the linker took from another (the walk was done).
+inline const void** npu_promises(void) {
   static const void* promised[2] = {nullptr, nullptr};
   return promised;
 }
@@ -168,7 +171,8 @@ struct NpuPromiseScope {
 
 // The output of the last npu_fc_run(), for a caller that cannot see whether
 // the job it handed down really ran on the matrix engine.
-static inline const void** npu_last_fc_output(void) {
+// inline, not static inline: one variable for the whole program (as above).
+inline const void** npu_last_fc_output(void) {
   static const void* last = nullptr;
   return &last;
 }
@@ -285,16 +289,19 @@ static inline bool npu_fc_supported(const NpuFcJob& j) {
 
 // Runs the job on the matrix engine, including the cache handling on both
 // sides. The output is in DDR (not in the cache) when this returns.
-static inline void npu_fc_run(const NpuFcJob& j) {
+// keep_y: the result stays in the NPU's Y store and is not written at all
+// (out_depth <= NPU_FC_MAX_OUTC: one block); an element-wise job reads it
+// there (NpuEwJob.store_operand) or npu_ystore_flush() writes it out.
+static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false) {
   const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
   npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
   if (j.bias == nullptr) {
     npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
   }
-  npu_prepare_output(j.output, (size_t)j.rows * j.out_depth);
+  if (!keep_y) npu_prepare_output(j.output, (size_t)j.rows * j.out_depth);
 
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
-  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_FLAGS, keep_y ? NPU_FLAG_KEEP_Y : 0);
   cfu_op5(0, NPU_FC_W_OFF, 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
@@ -320,7 +327,8 @@ static inline void npu_fc_run(const NpuFcJob& j) {
     cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
     cfu_op6(0, c0 == 0 ? 1 : 0, 0);
   }
-  *npu_last_fc_output() = j.output;
+  if (keep_y) cfu_op5(0, NPU_FC_FLAGS, 0);
+  *npu_last_fc_output() = keep_y ? nullptr : j.output;
 }
 
 // Sums the NPU computes on the side (npu_fc.v): the sum of every output row
@@ -589,6 +597,10 @@ struct NpuEwJob {
   int32_t activation_max;
   // Only the row sums are wanted (npu_read_rowsums): do not write `out`.
   bool sums_only = false;
+  // 1 or 2: that operand (a full tensor) is already in the Y store, left
+  // there by npu_fc_run(keep_y) with the same rows x cols layout; its
+  // pointer is not used. 0: none.
+  int store_operand = 0;
 };
 
 static inline bool npu_ew_supported(const NpuEwJob& j) {
@@ -634,9 +646,11 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   const int8_t* in[2] = {j.in1, j.in2};
   const int kind[2] = {j.kind1, j.kind2};
   for (int i = 0; i < 2; ++i) {
-    if (kind[i] == 1) {
+    if (kind[i] == 1 && j.store_operand == i + 1) {
+      sel[i] = NPU_SRC_STORE;              // read where it is, nothing to load
+    } else if (kind[i] == 1) {
       npu_clean_range(in[i], bytes);
-      if (i == 0 && full1 && full2) {
+      if (i == 0 && full1 && full2 && j.store_operand == 0) {
         sel[i] = NPU_SRC_STORE;
         load_store = true;
         cfu_op5(0, NPU_FC_X_PTR, in[i]);
@@ -731,6 +745,34 @@ static inline void npu_copy_begin(int cols, int8_t* dst, size_t total_bytes) {
   cfu_op5(0, NPU_FC_SEL_B, NPU_SRC_COL);
   npu_prepare_output(dst, total_bytes);
 }
+// The rows x cols result npu_fc_run(keep_y) left in the Y store, written to
+// dst (word aligned): the copy above with the store as its source.
+static inline void npu_ystore_flush(int8_t* dst, int rows, int cols) {
+  int8_t* factor = npu_copy_factor();
+  if (factor[0] != 64) {
+    for (int i = 0; i < NPU_COPY_MAX_COLS; ++i) factor[i] = 64;
+  }
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_MUL);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
+  cfu_op5(0, NPU_FC_ROWS, rows);
+  cfu_op5(0, NPU_FC_OUTC, cols);
+  cfu_op5(0, NPU_FC_YSTRIDE, cols);
+  cfu_op5(0, NPU_FC_Y_PTR, dst);
+  cfu_op5(0, NPU_FC_MULT, 1u << 30);
+  cfu_op5(0, NPU_FC_RSHIFT, 5);
+  cfu_op5(0, NPU_FC_OUT_OFF, 0);
+  cfu_op5(0, NPU_FC_ACT_MIN, -128);
+  cfu_op5(0, NPU_FC_ACT_MAX, 127);
+  cfu_op5(0, NPU_FC_MUL_OFF1, 0);
+  cfu_op5(0, NPU_FC_MUL_OFF2, 0);
+  npu_vec_load_bytes(NPU_VEC_COL, factor, cols);
+  cfu_op5(0, NPU_FC_SEL_A, NPU_SRC_STORE);
+  cfu_op5(0, NPU_FC_SEL_B, NPU_SRC_COL);
+  npu_prepare_output(dst, (size_t)rows * cols);
+  cfu_op6(0, 0, 0);
+}
+
 // One row; src is word aligned and already in DDR (the CPU has not written
 // it), dst is inside the range given to npu_copy_begin().
 static inline void npu_copy_row(const int8_t* src, int8_t* dst) {

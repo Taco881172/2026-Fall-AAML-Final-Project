@@ -296,6 +296,36 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               }
 #endif  // NPU_ENABLE
             }
+#if NPU_ENABLE
+            // Read only by the ADD right after this node (a residual
+            // connection): leave the result in the NPU, where that ADD reads
+            // it (graph_plan.h, Y store).
+            if (rows == batches && op_params.weights_offset == 0 &&
+                batches <= NPU_EW_MAX_ROWS && out_depth <= NPU_FC_MAX_OUTC &&
+                out_depth <= NPU_EW_MAX_COLS &&
+                gplan::YStoreCandidate(context, out_index)) {
+              NpuFcJob job;
+              job.input = in_data;
+              job.filter = filter_data;
+              job.bias = bias_data;
+              job.output = out_data;
+              job.rows = batches;
+              job.accum_depth = accum_depth;
+              job.out_depth = out_depth;
+              job.input_offset = op_params.input_offset;
+              job.output_multiplier = op_params.output_multiplier;
+              job.output_shift = op_params.output_shift;
+              job.output_offset = op_params.output_offset;
+              job.activation_min = op_params.quantized_activation_min;
+              job.activation_max = op_params.quantized_activation_max;
+              if (npu_fc_supported(job)) {
+                npu_fc_run(job, /*keep_y=*/true);
+                gplan::SetVirtual(out_index);
+                gplan::SetYStore(out_index, batches, out_depth);
+                break;
+              }
+            }
+#endif  // NPU_ENABLE
             // Whole layer, plain output.
             tflite::reference_integer_ops::FullyConnected(
                 op_params, tflite::micro::GetTensorShape(input), in_data,

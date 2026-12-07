@@ -199,9 +199,11 @@ inline void FillNpuJob(const fastops::MulOp& f, NpuEwJob* job) {
 // mean_use (graph_plan.h, MeanUse): 1 = also fetch the row sums the NPU made
 // on the side, 2 = fetch them and do not write the tensor at all.
 template <typename F>
+// store_operand (1 or 2): that operand is in the NPU's Y store (graph_plan.h).
 inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
                          const int8_t* in1, const int8_t* in2, int8_t* out,
-                         const F& f, int out_index, int mean_use) {
+                         const F& f, int out_index, int mean_use,
+                         int store_operand = 0) {
   if (rows * g.cols < kNpuMinElements) return false;
   NpuEwJob job;
   FillNpuJob(f, &job);
@@ -217,6 +219,7 @@ inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
   job.output_offset = f.p.output_offset;
   job.activation_min = f.p.quantized_activation_min;
   job.activation_max = f.p.quantized_activation_max;
+  job.store_operand = store_operand;
   if (g.kind1 == fastops::kScalar || g.kind2 == fastops::kScalar ||
       !npu_ew_supported(job)) {
     return false;
@@ -341,6 +344,42 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
                      gplan::MeanUse(context, out_index))) {
     if (rows == g.rows) gplan::SetInDdr(out_index);
     return true;
+  }
+#endif
+#if NPU_ENABLE
+  // An operand a FULLY_CONNECTED left in the NPU (graph_plan.h, Y store):
+  // read it there. (Should the NPU not take this job after all, the operand
+  // is written out by the calls below and everything goes on as usual.)
+  {
+    const int ys = gplan::YStoreTensor();
+    const bool s1 = ys >= 0 && t1 == ys, s2 = ys >= 0 && t2 == ys;
+    int ys_rows = 0, ys_cols = 0;
+    gplan::YStoreShape(&ys_rows, &ys_cols);
+    if (s1 != s2 && !uniform1 && !uniform2 &&
+        (s1 ? g.kind1 : g.kind2) == fastops::kFull && ys_cols == g.cols &&
+        ys_rows == g.rows && rows <= g.rows) {
+      const int t_other = s1 ? t2 : t1;
+      const TfLiteEvalTensor* e_other = s1 ? in2 : in1;
+      const fastops::Kind other_kind = s1 ? g.kind2 : g.kind1;
+      const int8_t* other =
+          other_kind == fastops::kCol ? gplan::PrefixOf(t_other, e_other, cols)
+                                      : gplan::FullDataOf(t_other, e_other);
+      NpuPromiseScope promises;
+      if (other_kind == fastops::kFull && gplan::InDdr(t_other)) {
+        npu_promise_in_ddr(other);
+      }
+      // (the other operand went through PrefixOf / FullDataOf: never ys)
+      if (gplan::YStoreTensor() == ys &&
+          TryNpuBinary(g, rows, s1 ? nullptr : other, s1 ? other : nullptr,
+                       out->data.int8, f, out_index,
+                       gplan::MeanUse(context, out_index), s1 ? 1 : 2)) {
+        gplan::ConsumeYStore(ys);
+        if (rows == g.rows && !gplan::IsVirtual(out_index)) {
+          gplan::SetInDdr(out_index);
+        }
+        return true;
+      }
+    }
   }
 #endif
   // The inputs may be compact or aliased (graph_plan.h, forms): take what

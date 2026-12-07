@@ -2,6 +2,8 @@
 
 #include "graph_plan.h"
 
+#include "npu_api.h"  // (also sets NPU_ENABLE when the build does not)
+
 #if GRAPH_OPT_ENABLE
 
 #ifdef GPLAN_TRACE
@@ -61,6 +63,7 @@ uint8_t in_ddr[kMaxTensors];
 // Static, from the graph.
 uint8_t consumers_aware[kMaxTensors];
 uint8_t consumers_all_add[kMaxTensors];
+uint8_t ystore_ok[kMaxTensors];        // FC output read only by the next ADD
 int16_t skip_end_plus1[kMaxTensors];   // RESHAPE/TRANSPOSE output -> chain end
 int16_t merge_end_plus1[kMaxTensors];  // BATCH_MATMUL output -> chain end
 struct Split {
@@ -81,6 +84,9 @@ alignas(64) int8_t slot_buffer[4][kSlotBytes];
 gplan::RowSource row_source;
 int32_t row_source_index[gplan::kMaxRowSourceRows];
 int row_source_tensor = -1;
+int ystore_tensor = -1;
+int ystore_rows = 0;
+int ystore_cols = 0;
 int32_t column_sums[gplan::kMaxColumnSums];
 int column_sums_tensor = -1;
 int column_sums_count = 0;
@@ -132,6 +138,7 @@ void Reset() {
   memset(in_ddr, 0, sizeof(in_ddr));
   memset(consumers_aware, 0, sizeof(consumers_aware));
   memset(consumers_all_add, 0, sizeof(consumers_all_add));
+  memset(ystore_ok, 0, sizeof(ystore_ok));
   memset(skip_end_plus1, 0, sizeof(skip_end_plus1));
   memset(merge_end_plus1, 0, sizeof(merge_end_plus1));
   memset(split_role, 0, sizeof(split_role));
@@ -144,6 +151,7 @@ void Reset() {
   column_sums_tensor = -1;
   row_sums_tensor = -1;
   row_source_tensor = -1;
+  ystore_tensor = -1;
 }
 
 // A Prepare-time call after a finished plan means a new interpreter is being
@@ -467,6 +475,38 @@ void Finalize(TfLiteContext* context) {
     ++ln_chains;
   }
 
+  // ---- FULLY_CONNECTED results an ADD reads from the NPU ---------------------
+  // The output t of FULLY_CONNECTED node n qualifies when its only reader is
+  // node n + 1, an int8 ADD of t and another tensor, of the same number of
+  // elements as t, that is not part of a LayerNorm tail or attention chain.
+  for (uint32_t n = 0; n + 1 < ops->size(); ++n) {
+    const tflite::Operator* fc = ops->Get(n);
+    const tflite::Operator* add = ops->Get(n + 1);
+    if (code_of(fc) != tflite::BuiltinOperator_FULLY_CONNECTED ||
+        code_of(add) != tflite::BuiltinOperator_ADD ||
+        fc->outputs() == nullptr || fc->outputs()->size() != 1 ||
+        add->inputs() == nullptr || add->inputs()->size() != 2 ||
+        add->outputs() == nullptr || add->outputs()->size() != 1) {
+      continue;
+    }
+    const int t = fc->outputs()->Get(0);
+    const int a0 = add->inputs()->Get(0), a1 = add->inputs()->Get(1);
+    const int y = add->outputs()->Get(0);
+    if (!InRange(t) || !InRange(y) || dead[t] || consumers[t] != 1 ||
+        only_consumer[t] != static_cast<int16_t>(n + 1) ||
+        (a0 == t) == (a1 == t) || !is_int8(t) || !is_int8(a0) ||
+        !is_int8(a1) || !is_int8(y) || ln_role[y] != 0 ||
+        chain_role[t] != 0 || chain_role[y] != 0) {
+      continue;
+    }
+    int total_t, last_t, total_y, last_y;
+    if (!shape_of(t, &total_t, &last_t) || !shape_of(y, &total_y, &last_y) ||
+        total_t != total_y || last_t != last_y) {
+      continue;
+    }
+    ystore_ok[t] = 1;
+  }
+
   // ---- reshape / transpose chains around BATCH_MATMUL ----------------------
   auto dims_of = [&](int t, int* dims) -> int {
     const tflite::Tensor* tensor = graph->tensors()->Get(t);
@@ -768,6 +808,7 @@ void ResetForm(int tensor) {
   if (column_sums_tensor == tensor) column_sums_tensor = -1;
   if (row_sums_tensor == tensor) row_sums_tensor = -1;
   if (row_source_tensor == tensor) row_source_tensor = -1;
+  if (ystore_tensor == tensor) ystore_tensor = -1;
 }
 
 bool ConsumersAllAdd(TfLiteContext* context, int tensor) {
@@ -784,6 +825,24 @@ void SetRowSource(int tensor, const int8_t* table, const int32_t* index,
   row_source.count = count;
   row_source.cols = cols;
   row_source_tensor = tensor;
+}
+
+bool YStoreCandidate(TfLiteContext* context, int fc_output) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(fc_output) && ystore_ok[fc_output] != 0;
+}
+void SetYStore(int tensor, int rows, int cols) {
+  ystore_tensor = tensor;
+  ystore_rows = rows;
+  ystore_cols = cols;
+}
+int YStoreTensor() { return ystore_tensor; }
+void YStoreShape(int* rows, int* cols) {
+  *rows = ystore_rows;
+  *cols = ystore_cols;
+}
+void ConsumeYStore(int tensor) {
+  if (ystore_tensor == tensor) ystore_tensor = -1;
 }
 
 const RowSource* RowSourceOf(int tensor) {
@@ -805,6 +864,19 @@ void CopyRowSource(int tensor, const TfLiteEvalTensor* eval) {
            row_source.table + static_cast<size_t>(row_source.index[r]) * cols,
            cols);
   }
+}
+// Has the NPU write the result it kept for `tensor` into the tensor's own
+// memory: from here on it is a normal tensor, in DDR.
+void FlushYStore(int tensor, const TfLiteEvalTensor* eval) {
+  if (tensor < 0 || tensor != ystore_tensor) return;
+  ystore_tensor = -1;
+#if NPU_ENABLE
+  npu_ystore_flush(eval->data.int8, ystore_rows, ystore_cols);
+  virtual_now[tensor] = 0;
+  in_ddr[tensor] = 1;
+#else
+  (void)eval;
+#endif
 }
 }  // namespace
 
@@ -847,6 +919,7 @@ const void* Alias(int tensor) {
 
 const int8_t* DataOf(int tensor, const TfLiteEvalTensor* eval) {
   CopyRowSource(tensor, eval);
+  FlushYStore(tensor, eval);
   if (InRange(tensor) && alias_ptr[tensor] != nullptr) {
     return static_cast<const int8_t*>(alias_ptr[tensor]);
   }
@@ -884,6 +957,10 @@ void MaterializeInputs(TfLiteContext* context, const TfLiteNode* node) {
     if (t >= 0 && t == row_source_tensor) {
       TfLiteEvalTensor* own = context->GetEvalTensor(context, t);
       if (own != nullptr && own->data.data != nullptr) CopyRowSource(t, own);
+    }
+    if (t >= 0 && t == ystore_tensor) {
+      TfLiteEvalTensor* own = context->GetEvalTensor(context, t);
+      if (own != nullptr && own->data.data != nullptr) FlushYStore(t, own);
     }
     if (!InRange(t) || (alias_ptr[t] == nullptr && valid_bytes[t] == 0)) {
       continue;

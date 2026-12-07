@@ -153,6 +153,20 @@ void SetRowSource(int tensor, const int8_t* table, const int32_t* index,
                   int count, int cols);
 const RowSource* RowSourceOf(int tensor);  // nullptr = a normal tensor
 
+// ---- a FULLY_CONNECTED result left in the NPU (Y store) ---------------------
+// A FULLY_CONNECTED whose only reader is the ADD right after it (a residual
+// connection) may leave its result in the NPU's Y store instead of writing
+// it to memory (npu_api.h, npu_fc_run with keep_y); the tensor is then
+// virtual. That ADD reads it there (fast_kernel.h, RunBinary). Anything else
+// that asks for the data (DataOf, PrefixOf, FullDataOf, MaterializeInputs)
+// first gets it written into the tensor by the NPU. One at a time; nothing
+// may use the NPU between the two nodes.
+bool YStoreCandidate(TfLiteContext* context, int fc_output);
+void SetYStore(int tensor, int rows, int cols);
+int YStoreTensor();                        // -1 = none
+void YStoreShape(int* rows, int* cols);
+void ConsumeYStore(int tensor);            // the ADD has overwritten the store
+
 // ---- reshape / transpose chains around BATCH_MATMUL -------------------------
 // Split:  FULLY_CONNECTED [N, H*D] -> RESHAPE [1,N,H,D] -> TRANSPOSE(0,2,1,3)
 //         [1,H,N,D] -> BATCH_MATMUL operand.   The FULLY_CONNECTED may write
