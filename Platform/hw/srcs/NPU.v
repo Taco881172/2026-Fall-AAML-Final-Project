@@ -187,43 +187,74 @@ module NPU (
 
     // ------------------------------------------------------------------
     // D-cache walker: one request per 32-byte line, while the CACHE
-    // instruction keeps the CPU waiting in EX
+    // instruction keeps the CPU waiting in EX.
+    //
+    // Backend_top registers a request (cycle t) and the D-cache handles it in
+    // the next cycle (t+1) if it is in IDLE then; its done output is a
+    // register, so done shows at t+2. An invalidate, and a write-back / flush
+    // of a line that is not dirty, finish at t+1 and leave the D-cache in
+    // IDLE, so the walker sends one line per cycle and checks at t+2 that the
+    // line sent at t is done. A dirty write-back takes the D-cache through
+    // WM / WMEND (done only at the end), and the two lines sent after it are
+    // ignored: when a line's done is missing, the walker waits for IDLE and
+    // starts again from that line. Doing a line twice is harmless (written
+    // back or dropped already: nothing to do). Any done that shows while it
+    // waits for IDLE, or before a line sent after the wait can be due, is
+    // not looked at.
     // ------------------------------------------------------------------
-    localparam C_IDLE = 3'd0, C_WAIT_IDLE = 3'd1, C_REQ = 3'd2,
-               C_WAIT_DONE = 3'd3, C_FIN = 3'd4;
+    localparam C_IDLE = 3'd0, C_WAIT_IDLE = 3'd1, C_ISSUE = 3'd2,
+               C_DRAIN = 3'd3, C_FIN = 3'd4;
     reg  [2:0]  c_state;
-    reg  [31:0] c_addr;       // current line
+    reg  [31:0] c_addr;       // line requested in C_ISSUE
+    reg  [31:0] c_head;       // first line of the range
     reg  [31:0] c_last;       // last line of the range
+    reg  [31:0] c_h1, c_h2;   // lines requested one and two cycles ago
+    reg         c_v1, c_v2;   // ... and whether they were
     reg         c_prepare;    // 1: range will be written by the NPU
-    reg         c_first;
     reg         cache_done;
     wire [31:0] c_end   = rs1_i + rs2_i - 32'd1;
-    wire        c_edge  = c_first || (c_addr == c_last);
-    wire        c_req   = (c_state == C_REQ);
+    wire        c_edge  = (c_addr == c_head) || (c_addr == c_last);
+    wire        c_req   = (c_state == C_ISSUE);
+    wire        c_lost  = c_v2 && !dcache_done_i;   // c_h2 did not finish in time
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             c_state    <= C_IDLE;
+            c_v1       <= 1'b0;
+            c_v2       <= 1'b0;
             cache_done <= 1'b0;
         end else begin
             cache_done <= 1'b0;
             case (c_state)
                 C_IDLE: if (NPU_start && is_cache) begin
                     c_addr    <= {rs1_i[31:5], 5'd0};
+                    c_head    <= {rs1_i[31:5], 5'd0};
                     c_last    <= {c_end[31:5], 5'd0};
                     c_prepare <= funct7_i[0];
-                    c_first   <= 1'b1;
+                    c_v1      <= 1'b0;
+                    c_v2      <= 1'b0;
                     c_state   <= (rs2_i == 32'd0) ? C_FIN : C_WAIT_IDLE;
                 end
-                C_WAIT_IDLE: if (dcache_idle_i) c_state <= C_REQ;
-                C_REQ: c_state <= C_WAIT_DONE;
-                C_WAIT_DONE: if (dcache_done_i) begin
-                    if (c_addr == c_last) begin
-                        c_state <= C_FIN;
-                    end else begin
-                        c_addr  <= c_addr + 32'd32;
-                        c_first <= 1'b0;
-                        c_state <= C_WAIT_IDLE;
+                C_WAIT_IDLE: begin
+                    c_v1 <= 1'b0;
+                    c_v2 <= 1'b0;
+                    if (dcache_idle_i) c_state <= C_ISSUE;
+                end
+                C_ISSUE, C_DRAIN: if (c_lost) begin
+                    c_addr  <= c_h2;              // again from the slow line
+                    c_v1    <= 1'b0;
+                    c_v2    <= 1'b0;
+                    c_state <= C_WAIT_IDLE;
+                end else begin
+                    c_h2 <= c_h1;
+                    c_v2 <= c_v1;
+                    c_h1 <= c_addr;
+                    c_v1 <= (c_state == C_ISSUE);
+                    if (c_state == C_ISSUE) begin
+                        if (c_addr == c_last) c_state <= C_DRAIN;
+                        else                  c_addr  <= c_addr + 32'd32;
+                    end else if (!c_v1) begin
+                        c_state <= C_FIN;         // the last line is done
                     end
                 end
                 C_FIN: begin

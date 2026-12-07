@@ -39,7 +39,26 @@ int b_wait = -1;           // >= 0: cycles until BVALID; -1: nothing to answer
 
 // D-cache request interface: the handshake (idle, then done a few cycles
 // after each request), and with the strict DDR model also its effect.
-int dc_wait = -1;          // >= 0: cycles until dcache_done_i
+// The D-cache side, as dcache_pro.v and Backend_top.v behave: the NPU's
+// request is registered once (Backend_top) and handled by the D-cache in the
+// next cycle, if it is in IDLE then (otherwise it is ignored). Invalidate,
+// and write-back / flush of a line that is not dirty, finish in that cycle;
+// a dirty write-back / flush goes through WM / WMEND for some cycles and
+// finishes at the end; requests arriving meanwhile are ignored. The done
+// output (dcache_data_vld_o) is a register: it shows one cycle after the
+// cycle that finished the request, i.e. two cycles after the NPU sent it.
+struct DcReq {
+  bool valid;
+  uint32_t addr;
+  bool wb;
+  bool inv;
+};
+DcReq dc_reg = {false, 0, false, false};   // Backend_top's register
+int dc_busy = 0;                            // > 0: writing a dirty line back
+DcReq dc_busy_req = {false, 0, false, false};
+uint64_t dc_ignored = 0;                    // requests that arrived while busy
+uint64_t dc_dirty = 0;                      // dirty write-backs
+bool dc_done_reg = false;                   // dcache_data_vld_o
 uint64_t dc_requests = 0;
 
 // Strict DDR model (npu_cosim.h): the DDR view of [ddr_lo, ddr_hi).
@@ -116,6 +135,26 @@ void CacheLineRequest(uint32_t addr, bool write_back, bool invalidate) {
   }
 }
 
+// Is the line dirty in the CPU's D-cache? With the strict DDR model: the CPU
+// view differs from DDR. Plus, for testing, a random share of the others
+// (NpuCosimConfig.dirty_percent): their write-back changes nothing, but it
+// takes the slow path and the requests behind it are ignored.
+uint32_t dirty_rng = 0x9E3779B9u;
+uint32_t DirtyRand() {
+  dirty_rng ^= dirty_rng << 13;
+  dirty_rng ^= dirty_rng >> 17;
+  dirty_rng ^= dirty_rng << 5;
+  return dirty_rng;
+}
+bool LineDirty(uint32_t addr) {
+  const uintptr_t line = (uintptr_t)addr & ~(uintptr_t)31;
+  if (ddr != nullptr && line >= ddr_lo && line + 32 <= ddr_hi &&
+      memcmp(ddr + (line - ddr_lo), (const void*)line, 32) != 0) {
+    return true;
+  }
+  return cfg.dirty_percent > 0 && (int)(DirtyRand() % 100u) < cfg.dirty_percent;
+}
+
 void Init() {
   if (top != nullptr) return;
   top = new VNPU;
@@ -172,8 +211,27 @@ void Tick() {
   top->M_AXI_WREADY = w_ready;
   top->M_AXI_BVALID = b_valid;
   top->M_AXI_BRESP = 0;
-  top->dcache_idle_i = dc_wait < 0 && !Stall();
-  top->dcache_done_i = dc_wait == 0;
+  bool dc_done = false;
+  const bool dc_in_idle = dc_busy == 0;
+  if (dc_busy > 0) {
+    if (--dc_busy == 0) {          // WMEND completes
+      CacheLineRequest(dc_busy_req.addr, dc_busy_req.wb, dc_busy_req.inv);
+      dc_done = true;
+    }
+    if (dc_reg.valid) ++dc_ignored;
+  } else if (dc_reg.valid) {
+    if (dc_reg.wb && LineDirty(dc_reg.addr)) {
+      ++dc_dirty;
+      dc_busy = 10 + (int)(DirtyRand() % 21u);
+      dc_busy_req = dc_reg;
+    } else {
+      CacheLineRequest(dc_reg.addr, dc_reg.wb, dc_reg.inv);
+      dc_done = true;
+    }
+  }
+  top->dcache_idle_i = dc_in_idle && !Stall();
+  top->dcache_done_i = dc_done_reg;
+  dc_done_reg = dc_done;
   top->eval();
   // NPU_VEC_DUMP=<file>: one line per clock cycle, the inputs before the
   // edge and the outputs after it (for replaying against a synthesized
@@ -198,13 +256,10 @@ void Tick() {
   }
   const bool dc_req = top->dcache_wb_o || top->dcache_invalidate_o ||
                       top->dcache_flush_o;
-  if (dc_req && dc_wait >= 0) Fail("D-cache request while one is in flight", 0);
-  if (dc_req) {
-    // wb: write back, keep.  flush: write back, then drop.  invalidate: drop.
-    CacheLineRequest(top->dcache_addr_o,
-                     top->dcache_wb_o || top->dcache_flush_o,
-                     top->dcache_invalidate_o || top->dcache_flush_o);
-  }
+  // wb: write back, keep.  flush: write back, then drop.  invalidate: drop.
+  const DcReq dc_next = {dc_req, top->dcache_addr_o,
+                         top->dcache_wb_o || top->dcache_flush_o,
+                         top->dcache_invalidate_o || top->dcache_flush_o};
 
   // Handshakes seen at the coming clock edge.
   const bool ar_fire = top->M_AXI_ARVALID && ar_ready;
@@ -283,12 +338,8 @@ void Tick() {
   }
   if (ar_fire) bursts.push_back(incoming);
 
-  if (dc_wait == 0) dc_wait = -1;
-  else if (dc_wait > 0) --dc_wait;
-  if (dc_req) {
-    ++dc_requests;
-    dc_wait = 2;
-  }
+  dc_reg = dc_next;
+  if (dc_req) ++dc_requests;
 
   if (b_wait > 0) --b_wait;
   if (b_fire) b_wait = -1;
@@ -319,6 +370,8 @@ uint64_t npu_cosim_beats(void) { return beats_done; }
 uint64_t npu_cosim_write_beats(void) { return write_beats_done; }
 
 uint64_t npu_cosim_cache_requests(void) { return dc_requests; }
+uint64_t npu_cosim_cache_ignored(void) { return dc_ignored; }
+uint64_t npu_cosim_cache_dirty(void) { return dc_dirty; }
 
 void npu_cosim_snapshot_ddr(void) {
   ddr_lo = (uintptr_t)&__executable_start;
@@ -330,6 +383,11 @@ void npu_cosim_snapshot_ddr(void) {
 }
 
 void npu_cosim_finish(void) {
+  if (dc_requests > 0) {
+    printf("[cosim] D-cache: %llu line requests, %llu dirty, %llu ignored\n",
+           (unsigned long long)dc_requests, (unsigned long long)dc_dirty,
+           (unsigned long long)dc_ignored);
+  }
   if (top != nullptr) {
     top->final();
     delete top;
@@ -368,6 +426,9 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
   if (!bursts.empty()) Fail("NPU finished with reads still outstanding", 0);
   if (w_active || b_wait >= 0) {
     Fail("NPU finished with a write still in flight", 0);
+  }
+  if (dc_busy > 0 || dc_reg.valid) {
+    Fail("NPU finished with a D-cache request still being handled", 0);
   }
   return result;
 }

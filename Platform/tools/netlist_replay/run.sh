@@ -35,7 +35,7 @@ mkdir -p "$WORK" && cd "$WORK" || exit 2
 echo ">> recording vectors from the co-simulation"
 for t in ln:6 fc:5 ew:12 mat:8 attn:4; do
   n=${t%%:*}; c=${t##*:}
-  NPU_SELFTEST_SMALL=1 NPU_VEC_DUMP=$WORK/vec_$n.txt "$COSIM" "$MODEL" --selftest-$n $c > cosim_$n.log 2>&1
+  NPU_SELFTEST_SMALL=1 NPU_VEC_DUMP=$WORK/vec_$n.txt "$COSIM" "$MODEL" --selftest-$n $c --dc-dirty 20 > cosim_$n.log 2>&1
   grep -q 'ALL PASS' cosim_$n.log || { echo "co-simulation self-test $n failed, see $WORK/cosim_$n.log"; exit 2; }
 done
 

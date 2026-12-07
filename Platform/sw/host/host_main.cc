@@ -146,8 +146,6 @@ void PrintCosimStats() {
          (unsigned long long)npu_cosim_beats(),
          (unsigned long long)npu_cosim_write_beats(),
          (unsigned long long)npu_cosim_cycles());
-  printf("[cosim] %llu D-cache line requests\n",
-         (unsigned long long)npu_cosim_cache_requests());
   npu_cosim_finish();
 #endif
 }
@@ -1331,7 +1329,7 @@ int main(int argc, char** argv) {
             "usage: %s <model.tflite> [--random N] [--seed S] [--dump DIR] "
             "[--emit-header PREFIX] [--no-trace] [--until-node N]\n"
             "       co-sim only: [--selftest N] [--axi-latency C] "
-            "[--axi-stall PERCENT]\n",
+            "[--axi-stall PERCENT] [--dc-dirty PERCENT]\n",
             argv[0]);
     return 2;
   }
@@ -1395,6 +1393,8 @@ int main(int argc, char** argv) {
 #endif
     } else if (a == "--axi-stall" && i + 1 < argc) {
       cosim_cfg.stall_percent = atoi(argv[++i]);
+    } else if (a == "--dc-dirty" && i + 1 < argc) {
+      cosim_cfg.dirty_percent = atoi(argv[++i]);
     } else if (a == "--axi-serial") {
       cosim_cfg.overlap = false;  // burst latencies one after the other
     } else if (a == "--no-read-ahead") {

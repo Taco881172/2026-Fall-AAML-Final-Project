@@ -18,6 +18,9 @@ struct NpuCosimConfig {
   // the first burst is finished.
   bool overlap = true;
   uint32_t seed = 1;
+  // Share (percent) of D-cache write-back / flush requests that take the
+  // dirty-line path although the line is clean (tests the walker's replay).
+  int dirty_percent = 0;
 };
 
 void npu_cosim_configure(const NpuCosimConfig& config);
@@ -48,5 +51,7 @@ void npu_cosim_finish(void);
 // drop and the NPU's write: host code reads and writes memory directly.)
 void npu_cosim_snapshot_ddr(void);
 uint64_t npu_cosim_cache_requests(void);  // D-cache line requests so far
+uint64_t npu_cosim_cache_ignored(void);   // ... that arrived while it was busy
+uint64_t npu_cosim_cache_dirty(void);     // ... that wrote a dirty line back
 
 #endif  // PLATFORM_SW_HOST_NPU_COSIM_H_
