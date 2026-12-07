@@ -722,9 +722,15 @@ module npu_fc #(
     wire             ew_mode_x = (op_mode != OP_FC);   // (ew_mode, declared below)
 
     // OP_YTOX: a Y store word read in cycle k (cp_v) is in yq* in k+1 (cp1_v)
+    // and, as it goes to the X store (OP_SMDEG: made into probabilities), in
+    // cp2_word in k+2 (cp2_v). The extra stage keeps the X store's write
+    // data from waiting on the store's read and the comparisons: cp2_v
+    // selects the data of every copy of xw_data (max_fanout: replicated).
     reg              cp_v, cp1_v;
-    reg  [6:0]       cp_t, cp1_t;
-    reg  [6:0]       cp_w, cp1_w;
+    (* max_fanout = 24 *) reg cp2_v;
+    reg  [6:0]       cp_t, cp1_t, cp2_t;
+    reg  [6:0]       cp_w, cp1_w, cp2_w;
+    reg  [31:0]      cp2_word;
     reg              cp_end;             // every word issued
     wire             q8x = q8_v && f_tox;  // FC result into the X store
     always @(posedge clk) begin
@@ -733,20 +739,19 @@ module npu_fc #(
         // result over it. SMOUT writes the requantisation output (the
         // softmax result) to the X store, byte by byte; FC with to_x does
         // the same with its result. OP_YTOX copies Y store words.
-        xw_en     <= sm_out ? q8_v : (q8x || x_store || cp1_v);
+        xw_en     <= sm_out ? q8_v : (q8x || x_store || cp2_v);
         xw_lane   <= sm_out ? (q8_v ? ({{(LANES-1){1'b0}}, 1'b1} << q8_t) : {LANES{1'b0}})
                    : q8x   ? ({{(LANES-1){1'b0}}, 1'b1} << q8_t)
-                   : cp1_v ? ({{(LANES-1){1'b0}}, 1'b1} << cp1_t)
+                   : cp2_v ? ({{(LANES-1){1'b0}}, 1'b1} << cp2_t)
                    : (x_store && !ew_mode_x) ? xt_onehot : {LANES{1'b0}};
         yl_we     <= x_store && ew_mode_x && !sm_out;
         xw_t      <= xr[6:0];
         xw_addr   <= sm_out ? {2'b00, q8_oc[8:2]}
                    : q8x   ? {f_xblk, q8_oc[8:2]}
-                   : cp1_v ? {f_xblk, cp1_w}
+                   : cp2_v ? {f_xblk, cp2_w}
                    : ew_mode_x ? xd[10:2] : xd[10:2] + x_base;
         xw_data   <= (sm_out || q8x) ? {4{q8_y}}
-                   : cp1_v ? (smdeg ? deg_word : {yq3, yq2, yq1, yq0})
-                   : hold[31:0];
+                   : cp2_v ? cp2_word : hold[31:0];
         xw_we     <= (sm_out || q8x) ? (4'b0001 << q8_oc[1:0]) : 4'b1111;
         if (state != S_XLOAD)        xskip_cnt <= x_skip;
         else if (x_take && x_skipb)  xskip_cnt <= xskip_cnt - 2'd1;
@@ -1518,6 +1523,10 @@ module npu_fc #(
         cp1_v <= cp_v;
         cp1_t <= cp_t;
         cp1_w <= cp_w;
+        cp2_v <= cp1_v;
+        cp2_t <= cp1_t;
+        cp2_w <= cp1_w;
+        cp2_word <= smdeg ? deg_word : {yq3, yq2, yq1, yq0};
         if (state != S_YTOX) begin
             cp_v   <= 1'b0;
             cp_t   <= 7'd0;
@@ -1850,8 +1859,8 @@ module npu_fc #(
                     end
                 end
                 S_VLOAD:  if (rd_idle) state <= S_DONE;
-                // the last word is written two cycles after it is issued
-                S_YTOX:   if (cp_end && !cp_v && !cp1_v && !xw_en) state <= S_DONE;
+                // the last word is written three cycles after it is issued
+                S_YTOX:   if (cp_end && !cp_v && !cp1_v && !cp2_v && !xw_en) state <= S_DONE;
                 S_DONE: begin
                     done  <= 1'b1;
                     state <= S_IDLE;

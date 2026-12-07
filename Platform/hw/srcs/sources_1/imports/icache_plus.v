@@ -21,18 +21,18 @@ module icache_plus(
 );
     reg fifo_en; wire fifo; reg wr0, wr1; reg [255:0] mem_data;
     wire [31:0] cpu_inst_0, cpu_inst_1;
-    wire [18:0] cache_tag; wire [7:0] cache_idx; wire [4:0] cache_ofs;
-    wire [18:0] tag_i; wire [7:0] idx_i; wire [4:0] ofs_i;
+    wire [17:0] cache_tag; wire [8:0] cache_idx; wire [4:0] cache_ofs;
+    wire [17:0] tag_i; wire [8:0] idx_i; wire [4:0] ofs_i;
     assign {tag_i, idx_i, ofs_i} = fetch_addr;
     
-    reg [8:0] sram_working_idx;
+    reg [9:0] sram_working_idx;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) sram_working_idx <= 9'h1FF;
-        else sram_working_idx <= cache_idx;
+        if (!rst_n) sram_working_idx <= 10'h3FF;
+        else sram_working_idx <= {1'b0, cache_idx};
     end
-    wire sram_ready = (idx_i == sram_working_idx);
+    wire sram_ready = ({1'b0, idx_i} == sram_working_idx);
 
-    reg [1:0] vld_out_inst; wire [18:0] tag_0, tag_1; wire vld_0, vld_1;
+    reg [1:0] vld_out_inst; wire [17:0] tag_0, tag_1; wire vld_0, vld_1;
     wire match1 = vld_1 & (tag_i == tag_1);
     wire match0 = vld_0 & (tag_i == tag_0);
     wire hit = (match1 | match0) & sram_ready;
@@ -46,8 +46,8 @@ module icache_plus(
     
     assign icache_rdy_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i || flush_i);
     
-    assign cache_tag = (cs == IDLE) ? tag_i : mem_addr[31:13]; 
-    assign cache_idx = (cs == IDLE) ? idx_i : mem_addr[12:5];
+    assign cache_tag = (cs == IDLE) ? tag_i : mem_addr[31:14]; 
+    assign cache_idx = (cs == IDLE) ? idx_i : mem_addr[13:5];
     assign cache_ofs = (cs == IDLE) ? ofs_i : mem_addr[4:0];
     
     reg wr_vld0, wr_vld1, vld_i;
@@ -106,7 +106,7 @@ module icache_plus(
         end
     end
     
-    fifo_block1bx256 f0(.clk(clk), .en(fifo_en), .index(cache_idx), .fifo(fifo));    
-    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
-    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
+    fifo_block1bx512 f0(.clk(clk), .en(fifo_en), .index(cache_idx), .fifo(fifo));    
+    icache_way_32Bx512 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
+    icache_way_32Bx512 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
 endmodule

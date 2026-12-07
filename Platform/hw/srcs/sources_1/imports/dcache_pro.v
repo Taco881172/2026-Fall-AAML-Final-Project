@@ -445,7 +445,27 @@ module dcache_pro(
 
     
     // instance construction //
-    lru_1b lru_arr(clk, do_lru, cache_idx_i, lru);
+    // The set index drives every array (about 360 loads): the timing path
+    // address -> tags -> hit -> stall spent most of its time in that one net.
+    // Each group of arrays gets its own copy of the index mux (dont_touch, so
+    // synthesis does not merge them back).
+    function [8:0] idx_of;
+        input [3:0] st;
+        input [8:0] i_live, i_hold, i_walk;
+        begin
+            if (st == IDLE)                                  idx_of = i_live;
+            else if (st == CL_SCAN || st == CL_WM || st == CL_WMEND) idx_of = i_walk;
+            else if (st == WM || st == WMEND || st == RM || st == RMEND || st == RECOMP)
+                                                             idx_of = i_hold;
+            else                                             idx_of = 9'd0;
+        end
+    endfunction
+    (* dont_touch = "true" *) wire [8:0] idx_t0 = idx_of(cs, idx_i, hold_idx_i, walk_idx);
+    (* dont_touch = "true" *) wire [8:0] idx_t1 = idx_of(cs, idx_i, hold_idx_i, walk_idx);
+    (* dont_touch = "true" *) wire [8:0] idx_d0 = idx_of(cs, idx_i, hold_idx_i, walk_idx);
+    (* dont_touch = "true" *) wire [8:0] idx_d1 = idx_of(cs, idx_i, hold_idx_i, walk_idx);
+    (* dont_touch = "true" *) wire [8:0] idx_l  = idx_of(cs, idx_i, hold_idx_i, walk_idx);
+    lru_1b lru_arr(clk, do_lru, idx_l, lru);
 	
     way_32Bx512 way0(
         .clk(clk),
@@ -457,7 +477,8 @@ module dcache_pro(
 		.dty_i(dty_i),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
-        .index(cache_idx_i),
+.index(idx_d0),
+        .tag_index(idx_t0),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
@@ -478,7 +499,8 @@ module dcache_pro(
 		.dty_i(dty_i),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
-        .index(cache_idx_i),
+.index(idx_d1),
+        .tag_index(idx_t1),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
