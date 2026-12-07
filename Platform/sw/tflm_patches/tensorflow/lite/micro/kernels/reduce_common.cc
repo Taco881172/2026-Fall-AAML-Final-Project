@@ -164,6 +164,9 @@ struct MeanTable {
   // first[b] = number of thresholds below the first sum of bucket b, so the
   // answer for any sum of bucket b lies in [first[b], first[b + 1]].
   uint8_t first[kMeanBuckets + 1];
+  // threshold[] has been written back to DDR since it was built (the NPU
+  // reads it there, npu_mean_run); the CPU never writes it again.
+  bool in_ddr;
 };
 
 inline uint32_t FloatBits(float f) {
@@ -324,6 +327,7 @@ void BuildMeanTable(int out_tensor, const OpDataReduce* op, int cols) {
   t->output_zp = op->output_zp;
   t->input_scale_bits = FloatBits(op->input_scale);
   t->output_scale_bits = FloatBits(op->output_scale);
+  t->in_ddr = false;
   t->tensor = out_tensor;
 }
 }  // namespace
@@ -529,6 +533,22 @@ TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
           const int32_t* npu_sums = own_sums;
           bool sums_from_npu = false;
 #if NPU_ENABLE
+          // The row sums are still in the NPU (the producer was the last
+          // job): the NPU finishes the MEAN there and writes the result.
+          if (table != nullptr &&
+              gplan::RowSumsInNpu(node->inputs->data[0], rows, cols) &&
+              npu_mean_supported(rows, table->threshold, out)) {
+            MeanTable* t = const_cast<MeanTable*>(table);
+            if (!t->in_ddr) {
+              npu_clean_range(t->threshold, sizeof(t->threshold));
+              t->in_ddr = true;
+            }
+            NpuPromiseScope promises;
+            npu_promise_in_ddr(t->threshold);
+            npu_mean_run(t->threshold, rows, out);
+            gplan::SetPeriod(node->outputs->data[0], 0);
+            break;
+          }
           {
             // The producer may have delivered the row sums with (or instead
             // of) the tensor: graph_plan.h, row sums.

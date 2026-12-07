@@ -307,7 +307,9 @@ TfLiteStatus SoftmaxPrepareWithTables(TfLiteContext* context,
                      input->dims->data[input->dims->size - 1]);
     }
 #if NPU_ENABLE
-    attn::WarmSoftmax(params);
+    attn::WarmSoftmax(params, input->dims != nullptr && input->dims->size >= 1
+                                  ? input->dims->data[input->dims->size - 1]
+                                  : 0);
 #endif
     // What SoftmaxEval will do, where the model alone tells (fast_node.h):
     // record the tables of an attention chain, or (an input expected to be

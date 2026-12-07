@@ -68,6 +68,12 @@
 //   4. FC mode (P.V) with the x operand already in the X store.
 // Two passes over the Y store instead of an "online" single pass keep the
 // fixed-point result bit-identical to the reference softmax.
+// When exp() is 0 for every element below the row maximum (the model's
+// softmax: its input scale is so large that diff_min is 0), steps 2 and 3
+// collapse: step 1 also counts the elements equal to the maximum (rowcnt),
+// and OP_SMDEG writes a whole word per cycle into the X store, P[count] where
+// a score equals the maximum and -128 elsewhere, with P[] and the row sums
+// from rmult (filled by the CPU, see npu_attn.h).
 //
 // LayerNorm tail in one pass (OP_LNTAIL). The five nodes that end a layer
 // normalisation,
@@ -92,6 +98,23 @@
 // store to byte xblk*512 of every lane, a word per cycle. The next layer
 // starts without loading x. (Neither path keeps the X store row sums that
 // a non-zero W_OFF needs.)
+//
+// Residual ADD in the FC epilogue (FLAGS.res_add, rev 6). OP_YLOAD first
+// loads the residual, rows x outc bytes, into the Y store; the FC then sends
+// each result y through tab1 and the matching residual byte through tab2 and
+// requantises their sum with u_rq4 (L4 registers, idle in FC mode). The sum z
+// overwrites the residual, the store is written back as usual and rsum[t]
+// collects every z row (for the MEAN that follows).
+//
+// OP_MEAN (rev 6): out[r] = (number of thresholds <= rsum[r]) - 128, the 255
+// thresholds in tab3, eight binary-search steps per row; the bytes go to the
+// unused row 127 of the Y store and are written back as ceil(rows / 4) words.
+// rsum is left as it was.
+//
+// FLAGS.wb_overlap (element-wise, rev 6): the write-back starts with the pass
+// and writes row r as soon as its last element is in the Y store, sharing
+// the store's read port with the pipeline (which reads a STORE operand word
+// once per four columns).
 //
 // By-products and output options:
 //   - FC mode: colsum[oc] = sum over the token rows of y[t][oc]. Read by the
@@ -405,7 +428,8 @@ module npu_fc #(
 
     localparam OP_FC = 4'd0, OP_ADD = 4'd1, OP_SUB = 4'd2, OP_SQDIFF = 4'd3,
                OP_MUL = 4'd4, OP_ROWSUM = 4'd5, OP_SMSUM = 4'd6,
-               OP_SMOUT = 4'd7, OP_LNTAIL = 4'd8, OP_YTOX = 4'd9;
+               OP_SMOUT = 4'd7, OP_LNTAIL = 4'd8, OP_YTOX = 4'd9,
+               OP_YLOAD = 4'd10, OP_SMDEG = 4'd11, OP_MEAN = 4'd12;
     // LayerNorm tail: three registers for each of its first four stages
     //   +0 multiplier   +1 {act_max, act_min, out_off[8:0], rshift[4:0]}
     //   +2 {offset of the second operand [8:0], of the first [8:0]}
@@ -429,14 +453,19 @@ module npu_fc #(
     reg signed [8:0] mul_off1, mul_off2;
     reg signed [8:0] w_off;          // added to every streamed weight byte
     reg [1:0]  x_skip;               // leading bytes of the x stream to drop
-    reg [6:0]  flags;                // {xblk[1:0], to_x, flat, keep y in the store,
-                                     //  track row max, postlut}
+    reg [8:0]  flags;                // {res_add, wb_overlap, xblk[1:0], to_x, flat,
+                                     //  keep y in the store, track row max, postlut}
     wire       f_postlut  = flags[0];
     wire       f_maxtrack = flags[1];
     wire       f_keep_y   = flags[2];
     wire       f_flat     = flags[3] && (op_mode == OP_FC);
     wire       f_tox      = flags[4] && (op_mode == OP_FC);
     wire [1:0] f_xblk     = flags[6:5];
+    // element-wise: write each output row back as soon as it is complete
+    wire       f_wbov     = flags[7];
+    // FC: residual ADD in the epilogue, z = rq4(tab1[y] + tab2[res]), with the
+    // residual already in the Y store (OP_YLOAD) and z written over it
+    wire       f_resadd   = flags[8] && (op_mode == OP_FC);
     reg  [8:0] x_base;
     wire       sm_mode    = (op_mode == OP_SMSUM) || (op_mode == OP_SMOUT);
     wire       sm_out     = (op_mode == OP_SMOUT);
@@ -482,7 +511,7 @@ module npu_fc #(
                 CFG_MUL_OFF2: mul_off2 <= cfg_data[8:0];
                 CFG_W_OFF:    w_off    <= cfg_data[8:0];
                 CFG_X_SKIP:   x_skip   <= cfg_data[1:0];
-                CFG_FLAGS:    flags    <= cfg_data[6:0];
+                CFG_FLAGS:    flags    <= cfg_data[8:0];
                 CFG_YSTRIDE: y_stride   <= cfg_data;
                 CFG_IN_OFF:  in_off     <= cfg_data[8:0];
                 CFG_MULT:    out_mult   <= cfg_data;
@@ -514,7 +543,7 @@ module npu_fc #(
     // ------------------------------------------------------------------
     localparam S_IDLE = 4'd0, S_BIAS = 4'd1, S_XLOAD = 4'd2, S_WSTREAM = 4'd3,
                S_WFIN = 4'd4, S_YWRITE = 4'd5, S_DONE = 4'd6, S_EW = 4'd7,
-               S_VLOAD = 4'd8, S_YTOX = 4'd9;
+               S_VLOAD = 4'd8, S_YTOX = 4'd9, S_MEAN = 4'd10;
     reg [3:0] state;
     reg       load_x_r;
     assign busy = (state != S_IDLE);
@@ -716,7 +745,8 @@ module npu_fc #(
                    : cp1_v ? {f_xblk, cp1_w}
                    : ew_mode_x ? xd[10:2] : xd[10:2] + x_base;
         xw_data   <= (sm_out || q8x) ? {4{q8_y}}
-                   : cp1_v ? {yq3, yq2, yq1, yq0} : hold[31:0];
+                   : cp1_v ? (smdeg ? deg_word : {yq3, yq2, yq1, yq0})
+                   : hold[31:0];
         xw_we     <= (sm_out || q8x) ? (4'b0001 << q8_oc[1:0]) : 4'b1111;
         if (state != S_XLOAD)        xskip_cnt <= x_skip;
         else if (x_take && x_skipb)  xskip_cnt <= xskip_cnt - 2'd1;
@@ -961,6 +991,7 @@ module npu_fc #(
     // attention
     reg [31:0] postlut [0:63];       // 256 bytes, 4 per word
     reg [7:0]  rowmax  [0:127];      // running maximum of each row (signed)
+    reg [6:0]  rowcnt  [0:127];      // how many elements of the row equal it
     reg [31:0] rmult   [0:127];      // per-row softmax multiplier (reciprocal)
     reg [4:0]  rshiftm [0:127];      // per-row softmax shift
     reg [7:0]  yq0, yq1, yq2, yq3;   // Y store read data (also read by the softmax passes)
@@ -1066,6 +1097,7 @@ module npu_fc #(
     reg [7:0]  e3_a, e3_b;
     // softmax passes: Y store byte, row maximum, "last element of the row"
     reg [7:0]  e2_yb, e2_max;
+    reg [31:0] e_ylat;
     reg        e0_rl, e1_rl, e2_rl, e3_rl, e4_rl;
     reg signed [31:0] e5_tb;
     reg signed [31:0] ta_q, tb_q;
@@ -1107,8 +1139,12 @@ module npu_fc #(
         e2_r <= e1_r;  e2_c <= e1_c;  e2_s <= e1_s;
         e2_rowb <= e1_rowb;  e2_colb <= e1_colb;
         e2_rl <= e1_rl;
-        e2_yb <= (e1_c[1:0] == 2'd0) ? yq0 : (e1_c[1:0] == 2'd1) ? yq1
-               : (e1_c[1:0] == 2'd2) ? yq2 : yq3;
+        // The Y store is read (at e0) only for the first column of a word;
+        // the word is kept here for the other three, leaving the read port to
+        // the write-back in between (FLAGS.wb_overlap).
+        if (e1_v && e1_c[1:0] == 2'd0) e_ylat <= {yq3, yq2, yq1, yq0};
+        e2_yb <= (e1_c[1:0] == 2'd0) ? yq0 : (e1_c[1:0] == 2'd1) ? e_ylat[15:8]
+               : (e1_c[1:0] == 2'd2) ? e_ylat[23:16] : e_ylat[31:24];
         e2_max <= rowmax[e1_r];
 
         e3_r <= lntail ? t31_r : e2_r;
@@ -1116,8 +1152,10 @@ module npu_fc #(
         e3_rl <= e2_rl;
         // softmax: both tables are indexed by (row maximum - value), 0..255
         // LayerNorm tail: the operands of its last stage, the ADD
-        e3_a <= sm_mode ? (e2_max - e2_yb) : lntail ? t31_a : sel_a_byte;
-        e3_b <= sm_mode ? (e2_max - e2_yb) : lntail ? t31_d : sel_b_byte;
+        e3_a <= sm_mode ? (e2_max - e2_yb) : lntail ? t31_a
+              : f_resadd ? q8_y : sel_a_byte;
+        e3_b <= sm_mode ? (e2_max - e2_yb) : lntail ? t31_d
+              : f_resadd ? ra_res : sel_b_byte;
 
         if (vw_we && vw_sel == 4'd2) tab1[vw_idx[7:0]] <= vw_data;
         if (vw_we && vw_sel == 4'd3) tab2[vw_idx[7:0]] <= vw_data;
@@ -1156,7 +1194,7 @@ module npu_fc #(
         if (vw_we && vw_sel == 4'd8) colw[vw_idx[8:0]] <= vw_data;
         if (vw_we && vw_sel == 4'd9) tab3[vw_idx[7:0]] <= vw_data;
         colw_q <= colw[e0_c];
-        tab3_q <= tab3[t21_m];
+        tab3_q <= tab3[lntail ? t21_m : mn_idx];
 
         t1_r    <= rowvec_t[8 * e0_r[1:0] +: 8];
         t1_mean <= rowvec2_t[8 * e0_r[1:0] +: 8];
@@ -1189,7 +1227,7 @@ module npu_fc #(
         .rshift(l3_misc[4:0]), .out_off(l3_misc[13:5]),
         .act_min(l3_misc[21:14]), .act_max(l3_misc[29:22]), .y(t21_m));
     npu_requant u_rq4 (
-        .clk(clk), .x(t23_diff), .mult(l4_mult),
+        .clk(clk), .x(f_resadd ? e5_add : t23_diff), .mult(l4_mult),
         .rshift(l4_misc[4:0]), .out_off(l4_misc[13:5]),
         .act_min(l4_misc[21:14]), .act_max(l4_misc[29:22]), .y(t31_d));
 
@@ -1212,6 +1250,89 @@ module npu_fc #(
         if (rw_en) rw_acc <= rw_next;
         if (xs_v && xs_last)          sx_mem[xs_t] <= xs_next;
         else if (rw_last && sm_out)   sx_mem[q8_t] <= {rw_next[17], rw_next};
+        else if (cp1_v && smdeg)      sx_mem[cp1_t] <= dg_ent[26:8];
+    end
+
+    // ------------------------------------------------------------------
+    // FC with FLAGS.res_add: the residual byte of (t, oc) is read from the Y
+    // store at q7 (in yq at q8), both operands go through tab1 / tab2 (e3,
+    // e4: ta_q, tb_q), their sum (e5_add) through u_rq4 with the L4
+    // registers; z = t31_d is ready 11 cycles after q8 and written over the
+    // residual. rsum[t] collects the sum of every z row (outputs leave the
+    // pipeline channel by channel, so this is a read-modify-write).
+    // ------------------------------------------------------------------
+    wire [7:0]  ra_res = (q8_oc[1:0] == 2'd0) ? yq0 : (q8_oc[1:0] == 2'd1) ? yq1
+                       : (q8_oc[1:0] == 2'd2) ? yq2 : yq3;
+    reg  [10:0] ra_sr;
+    wire        ra_we = ra_sr[10];
+    wire [6:0]  ra_t;
+    wire [8:0]  ra_oc;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) ra_sr <= 11'd0;
+        else        ra_sr <= {ra_sr[9:0], q8_v && f_resadd};
+    end
+    npu_delay #(.W(16), .N(11)) u_dra (.clk(clk), .d({q8_t, q8_oc}), .q({ra_t, ra_oc}));
+
+    // ------------------------------------------------------------------
+    // OP_MEAN: out[r] = (number of thresholds <= rsum[r]) - 128, r < rows,
+    // the 255 non-decreasing thresholds in tab3 (index 255 is never read).
+    // Eight steps of a binary search per row, two cycles each (tab3 is read
+    // synchronously). The bytes go to row 127 of the Y store and are then
+    // written back as ceil(rows / 4) words at Y_PTR.
+    // ------------------------------------------------------------------
+    localparam M_LOAD = 2'd0, M_ADDR = 2'd1, M_CMP = 2'd2, M_END = 2'd3;
+    reg  [1:0]  mn_st;
+    reg  [6:0]  mn_r;
+    reg  [7:0]  mn_pos;
+    reg  [2:0]  mn_bit;
+    reg signed [31:0] mn_sum;
+    reg         mn_we;
+    reg  [6:0]  mn_wr;
+    reg  [7:0]  mn_byte;
+    reg         mn_done;
+    wire [7:0]  mn_step = 8'd1 << mn_bit;
+    wire [7:0]  mn_idx  = mn_pos + mn_step - 8'd1;
+    wire        mn_le   = ($signed(tab3_q) <= mn_sum);
+    wire [7:0]  mn_next = mn_pos + (mn_le ? mn_step : 8'd0);
+    wire [31:0] rsum_rd = rsum[(state == S_MEAN) ? mn_r : ra_t];
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mn_st   <= M_LOAD;
+            mn_we   <= 1'b0;
+            mn_done <= 1'b0;
+        end else begin
+            mn_we   <= 1'b0;
+            mn_done <= 1'b0;
+            if (state != S_MEAN) begin
+                mn_st <= M_LOAD;
+                mn_r  <= 7'd0;
+            end else begin
+                case (mn_st)
+                    M_LOAD: begin
+                        mn_sum <= rsum_rd;
+                        mn_pos <= 8'd0;
+                        mn_bit <= 3'd7;
+                        mn_st  <= M_ADDR;
+                    end
+                    M_ADDR: mn_st <= M_CMP;     // tab3[mn_idx] is read now
+                    M_CMP: begin
+                        mn_pos <= mn_next;
+                        if (mn_bit != 3'd0) begin
+                            mn_bit <= mn_bit - 3'd1;
+                            mn_st  <= M_ADDR;
+                        end else begin
+                            mn_we   <= 1'b1;
+                            mn_wr   <= mn_r;
+                            mn_byte <= mn_next ^ 8'h80;
+                            mn_r    <= mn_r + 7'd1;
+                            mn_st   <= ({1'b0, mn_r} + 8'd1 == rows) ? M_END : M_LOAD;
+                        end
+                    end
+                    M_END: mn_done <= !mn_done && !mn_we;   // last byte stored
+                    default: mn_st <= M_LOAD;
+                endcase
+            end
+        end
     end
 
     // Row sums. ROWSUM adds the stream bytes of a row; SMSUM (softmax first
@@ -1228,6 +1349,8 @@ module npu_fc #(
         if (e_take && op_mode == OP_ROWSUM && e_row_last) rsum[er] <= rs_next;
         else if (e4_v && op_mode == OP_SMSUM && e4_rl)    rsum[e4_r] <= sm_next;
         else if (rw_wr)                                   rsum[q8_t] <= {{14{rw_next[17]}}, rw_next};
+        else if (ra_we)  rsum[ra_t] <= ((ra_oc == 9'd0) ? 32'd0 : rsum_rd) +
+                                       {{24{t31_d[7]}}, t31_d};
     end
 
     // By-product of FC mode: the sum of every output channel over the token
@@ -1361,8 +1484,12 @@ module npu_fc #(
         q8_t  <= q7_t;
         q8_oc <= q7_oc;
         if (q8_v && f_maxtrack && !ew_mode) begin
-            rowmax[q8_t] <= (q8_oc == 9'd0 || $signed(q8_y) > $signed(rowmax_q8))
-                                ? q8_y : rowmax_q8;
+            if (q8_oc == 9'd0 || $signed(q8_y) > $signed(rowmax_q8)) begin
+                rowmax[q8_t] <= q8_y;
+                rowcnt[q8_t] <= 7'd1;
+            end else if (q8_y == rowmax_q8) begin
+                rowcnt[q8_t] <= rowcnt[q8_t] + 7'd1;
+            end
         end
     end
 
@@ -1377,9 +1504,15 @@ module npu_fc #(
     reg  [16:0] flat_n;                          // bytes stored so far
     wire [13:0] y_waddr = f_flat ? flat_n[15:2] : {q8_t, q8_oc[8:2]};
     wire [1:0]  y_wlane = f_flat ? flat_n[1:0] : q8_oc[1:0];
-    wire        y_we    = q8_v && !sm_out && !f_tox;  // SMOUT, to_x: the X store instead
-    wire [13:0] y_rd    = (state == S_EW)   ? {e0_r, e0_c[8:2]}
-                        : (state == S_YTOX) ? {cp_t, cp_w} : y_raddr;
+    // SMOUT, to_x: the X store instead; res_add: z is written further on
+    wire        y_we    = q8_v && !sm_out && !f_tox && !f_resadd;
+    // One read port. The write-back's own reads (ya_v) come first; the
+    // element-wise pipeline never asks for it in the same cycle (y_issue).
+    wire [13:0] y_rd    = ya_v              ? y_raddr
+                        : (state == S_EW)   ? {e0_r, e0_c[8:2]}
+                        : (state == S_YTOX) ? {cp_t, cp_w}
+                        : f_resadd          ? {q7_t, q7_oc[8:2]}
+                        : y_raddr;
     // OP_YTOX address counter: token rows x outc/4 words
     always @(posedge clk) begin
         cp1_v <= cp_v;
@@ -1406,17 +1539,41 @@ module npu_fc #(
             end
         end
     end
-    wire [13:0] y_wa    = yl_we ? {xw_t, xw_addr[6:0]} : y_waddr;
+    // OP_SMDEG (softmax whose exp() is 0 for every element below the row
+    // maximum): p = P[count] where the element equals the row maximum, -128
+    // elsewhere. rmult[count] = {sum of the P row [18:0], P[count] [7:0]},
+    // computed by the CPU from the reference routines; count = rowcnt.
+    wire        smdeg = (op_mode == OP_SMDEG);
+    reg  [7:0]  dg_max;
+    reg  [31:0] dg_ent;
+    always @(posedge clk) begin
+        dg_max <= rowmax[cp_t];
+        dg_ent <= rmult[rowcnt[cp_t]];
+    end
+    wire [7:0]  dg_b0 = (yq0 == dg_max) ? dg_ent[7:0] : 8'h80;
+    wire [7:0]  dg_b1 = (yq1 == dg_max) ? dg_ent[7:0] : 8'h80;
+    wire [7:0]  dg_b2 = (yq2 == dg_max) ? dg_ent[7:0] : 8'h80;
+    wire [7:0]  dg_b3 = (yq3 == dg_max) ? dg_ent[7:0] : 8'h80;
+    wire [31:0] deg_word = {dg_b3, dg_b2, dg_b1, dg_b0};
+    // Write port: the STORE / YLOAD operand (a word), the requantised result
+    // (a byte; FC res_add: z, 11 cycles later), or a MEAN result (row 127 of
+    // the store, which no job uses: rows <= 125).
+    wire        y_wb    = y_we || ra_we || mn_we;
+    wire [13:0] y_wa    = yl_we ? {xw_t, xw_addr[6:0]}
+                        : ra_we ? {ra_t, ra_oc[8:2]}
+                        : mn_we ? {7'd127, 2'b00, mn_wr[6:2]} : y_waddr;
+    wire [1:0]  y_wl    = ra_we ? ra_oc[1:0] : mn_we ? mn_wr[1:0] : y_wlane;
+    wire [7:0]  y_wd    = ra_we ? t31_d : mn_we ? mn_byte : q8_y;
     reg  [13:0] y_raddr;
     always @(posedge clk) begin
         if (state == S_IDLE)       flat_n <= 17'd0;
         else if (y_we && f_flat)   flat_n <= flat_n + 17'd1;
     end
     always @(posedge clk) begin
-        if (yl_we || (y_we && y_wlane == 2'd0)) ymem0[y_wa] <= yl_we ? xw_data[7:0]   : q8_y;
-        if (yl_we || (y_we && y_wlane == 2'd1)) ymem1[y_wa] <= yl_we ? xw_data[15:8]  : q8_y;
-        if (yl_we || (y_we && y_wlane == 2'd2)) ymem2[y_wa] <= yl_we ? xw_data[23:16] : q8_y;
-        if (yl_we || (y_we && y_wlane == 2'd3)) ymem3[y_wa] <= yl_we ? xw_data[31:24] : q8_y;
+        if (yl_we || (y_wb && y_wl == 2'd0)) ymem0[y_wa] <= yl_we ? xw_data[7:0]   : y_wd;
+        if (yl_we || (y_wb && y_wl == 2'd1)) ymem1[y_wa] <= yl_we ? xw_data[15:8]  : y_wd;
+        if (yl_we || (y_wb && y_wl == 2'd2)) ymem2[y_wa] <= yl_we ? xw_data[23:16] : y_wd;
+        if (yl_we || (y_wb && y_wl == 2'd3)) ymem3[y_wa] <= yl_we ? xw_data[31:24] : y_wd;
         yq0 <= ymem0[y_rd];
         yq1 <= ymem1[y_rd];
         yq2 <= ymem2[y_rd];
@@ -1446,13 +1603,23 @@ module npu_fc #(
     reg  [2:0]  yf_cnt;
     reg         yw_go;
     reg         yw_done;
+    reg         yw_fin;           // yw_done seen since the last yw_go
+    // wb_overlap: the writer starts with the pass and takes row r once the
+    // requantisation has stored its last element (rows_done > r).
+    reg         ov_run;
+    reg  [7:0]  rows_done;
+    // the element-wise pipeline reads the Y store in the next cycle
+    wire        e_uses_y  = sm_mode || (!lntail && (sel_a == SEL_STORE || sel_b == SEL_STORE));
+    wire        e_rd_next = (state == S_EW) && e_take && e_uses_y && (ec[1:0] == 2'd0);
+    wire        mean_wr   = (op_mode == OP_MEAN);
+    wire [8:0]  mean_words = ({1'b0, rows} + 9'd3) >> 2;
 
     wire [10:0] y_to_4k   = 11'd1024 - {1'b0, y_addr[11:2]};
     wire [10:0] y_cap     = (y_to_4k > 11'd256) ? 11'd256 : y_to_4k;
     wire [8:0]  y_beats_n = (y_left < {4'd0, y_cap}) ? y_left[8:0] : y_cap[8:0];
     wire [2:0]  y_inflight = yf_cnt + {2'd0, ya_v} + {2'd0, yd_v};
     wire        y_issue   = (y_state == Y_SEND) && (y_iss != 9'd0) &&
-                            (y_inflight < 3'd4);
+                            (y_inflight < 3'd4) && !e_rd_next;
     wire        y_push    = yd_v;
     wire        y_pop     = (yf_cnt != 3'd0) && (!m_wvalid || m_wready);
     wire        y_last_ok = m_wvalid && m_wready && m_wlast;
@@ -1469,6 +1636,7 @@ module npu_fc #(
             m_wvalid  <= 1'b0;
             m_wlast   <= 1'b0;
             yw_done   <= 1'b0;
+            yw_fin    <= 1'b0;
             ya_v      <= 1'b0;
             yd_v      <= 1'b0;
             yf_cnt    <= 3'd0;
@@ -1476,12 +1644,15 @@ module npu_fc #(
             yf_wr     <= 2'd0;
         end else begin
             yw_done <= 1'b0;
+            if (yw_go)        yw_fin <= 1'b0;
+            else if (yw_done) yw_fin <= 1'b1;
 
             // read-ahead pipeline and FIFO (only active in Y_SEND)
             ya_v <= y_issue;
             yd_v <= ya_v;
             if (y_issue) begin
-                y_raddr <= f_flat ? y_k : {y_row[6:0], y_k[6:0]};
+                y_raddr <= f_flat ? y_k : mean_wr ? {7'd127, y_k[6:0]}
+                         : {y_row[6:0], y_k[6:0]};
                 y_k     <= y_k + 14'd1;
                 y_iss   <= y_iss - 9'd1;
             end
@@ -1504,9 +1675,11 @@ module npu_fc #(
                     y_row_addr <= y_ptr;
                     y_state    <= Y_ROW;
                 end
-                Y_ROW: begin
+                Y_ROW: if (!ov_run || rows_done > y_row) begin
                     y_addr  <= y_row_addr;
-                    y_left  <= f_flat ? flat_n[16:2] : {7'd0, outc[9:2]};
+                    y_left  <= f_flat  ? flat_n[16:2]
+                             : mean_wr ? {6'd0, mean_words}
+                             : {7'd0, outc[9:2]};
                     y_k     <= 14'd0;
                     y_state <= Y_CALC;
                 end
@@ -1531,7 +1704,7 @@ module npu_fc #(
                 Y_RESP: if (m_bvalid) begin
                     if (y_left != 15'd0) begin
                         y_state <= Y_CALC;            // the row continues
-                    end else if (f_flat || y_row + 8'd1 == rows) begin
+                    end else if (f_flat || mean_wr || y_row + 8'd1 == rows) begin
                         yw_done <= 1'b1;
                         y_state <= Y_IDLE;
                     end else begin
@@ -1549,6 +1722,17 @@ module npu_fc #(
     // sequencer
     // ------------------------------------------------------------------
     reg [4:0] drain;      // lets the requantisation pipeline empty
+    // write-back overlapped with an element-wise pass (FLAGS.wb_overlap)
+    wire ov_en = f_wbov && !f_keep_y &&
+                 (op_mode == OP_ADD || op_mode == OP_SUB || op_mode == OP_SQDIFF ||
+                  op_mode == OP_MUL || lntail);
+    // rows whose last element has been stored (element-wise passes)
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)       rows_done <= 8'd0;
+        else if (state == S_IDLE || e_start) rows_done <= 8'd0;
+        else if (q8_v && ew_mode && q8_oc == outc_m1[8:0])
+                          rows_done <= rows_done + 8'd1;
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1557,6 +1741,7 @@ module npu_fc #(
             rd_go   <= 1'b0;
             yw_go   <= 1'b0;
             e_start <= 1'b0;
+            ov_run  <= 1'b0;
         end else begin
             done    <= 1'b0;
             rd_go   <= 1'b0;
@@ -1570,8 +1755,10 @@ module npu_fc #(
                         rd_total <= {9'd0, vl_cnt};
                         rd_go    <= 1'b1;
                         state    <= S_VLOAD;
-                    end else if (op_mode == OP_YTOX) begin  // Y store -> X store
-                        state    <= S_YTOX;
+                    end else if (op_mode == OP_YTOX || op_mode == OP_SMDEG) begin
+                        state    <= S_YTOX;             // Y store -> X store
+                    end else if (op_mode == OP_MEAN) begin
+                        state    <= S_MEAN;
                     end else if (!ew_mode) begin
                         rd_base  <= b_ptr;
                         rd_total <= {10'd0, outc};      // one 32-bit bias per channel
@@ -1587,6 +1774,8 @@ module npu_fc #(
                         rd_total <= w_beats;
                         rd_go    <= ew_stream;
                         e_start  <= 1'b1;
+                        yw_go    <= ov_en;
+                        ov_run   <= ov_en;
                         state    <= S_EW;
                     end
                 end
@@ -1608,9 +1797,13 @@ module npu_fc #(
                 S_XLOAD: if (rd_idle && !bs_valid && !xw_en) begin
                     rd_base  <= w_ptr;
                     rd_total <= w_beats;
-                    if (ew_mode) begin
+                    if (op_mode == OP_YLOAD) begin      // only the Y store load
+                        state   <= S_DONE;
+                    end else if (ew_mode) begin
                         rd_go   <= ew_stream;
                         e_start <= 1'b1;
+                        yw_go   <= ov_en;
+                        ov_run  <= ov_en;
                         state   <= S_EW;
                     end else begin
                         rd_go <= 1'b1;
@@ -1631,10 +1824,12 @@ module npu_fc #(
                     // is pending and the pipelines have had time to drain
                     if (fin_pending || ser_active || s1_v || s2_v ||
                         p0_v || p1_v || p2_v || p3_v || p4_v || p5_v || p6_cap ||
-                        ew_busy) begin
+                        ew_busy || (|ra_sr)) begin
                         drain <= 5'd24;
                     end else if (drain != 5'd0) begin
                         drain <= drain - 5'd1;
+                    end else if (ov_run) begin
+                        state <= S_YWRITE;              // already writing
                     end else if (op_mode == OP_ROWSUM || sm_mode || f_keep_y || f_tox) begin
                         state <= S_DONE;                // nothing to write back
                     end else begin
@@ -1642,7 +1837,18 @@ module npu_fc #(
                         state <= S_YWRITE;
                     end
                 end
-                S_YWRITE: if (yw_done) state <= S_DONE;
+                S_YWRITE: if (yw_done || (yw_fin && !yw_go)) begin
+                    ov_run <= 1'b0;
+                    state  <= S_DONE;
+                end
+                S_MEAN: if (mn_done) begin
+                    if (f_keep_y) begin
+                        state <= S_DONE;
+                    end else begin
+                        yw_go <= 1'b1;
+                        state <= S_YWRITE;
+                    end
+                end
                 S_VLOAD:  if (rd_idle) state <= S_DONE;
                 // the last word is written two cycles after it is issued
                 S_YTOX:   if (cp_end && !cp_v && !cp1_v && !xw_en) state <= S_DONE;

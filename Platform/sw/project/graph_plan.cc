@@ -92,6 +92,10 @@ int xstore_tensor = -1;
 NpuFcJob xstore_job;                   // to compute it again (fallback)
 int ystore_rows = 0;
 int ystore_cols = 0;
+bool ystore_deferred = false;          // SetYStoreDeferred: not run yet
+NpuFcJob ystore_job;
+bool ystore_x_in_store = false;
+bool ystore_input_in_ddr = false;
 int32_t column_sums[gplan::kMaxColumnSums];
 int column_sums_tensor = -1;
 int column_sums_count = 0;
@@ -99,6 +103,8 @@ int32_t row_sums[gplan::kMaxRowSums];
 int row_sums_tensor = -1;
 int row_sums_rows = 0;
 int row_sums_cols = 0;
+bool row_sums_in_npu = false;           // not read out yet (SetRowSumsInNpu)
+uint32_t row_sums_job = 0;              // npu_job_counter() when they were made
 uint8_t mean_use[kMaxTensors];
 const int kMaxLnChains = 32;
 gplan::LnChain ln_chain[kMaxLnChains];
@@ -894,6 +900,32 @@ void SetYStore(int tensor, int rows, int cols) {
   ystore_tensor = tensor;
   ystore_rows = rows;
   ystore_cols = cols;
+  ystore_deferred = false;
+}
+void SetYStoreDeferred(int tensor, const NpuFcJob& job, bool x_in_store,
+                       bool input_in_ddr) {
+  SetYStore(tensor, job.rows, job.out_depth);
+  ystore_deferred = true;
+  ystore_job = job;
+  ystore_x_in_store = x_in_store;
+  ystore_input_in_ddr = input_in_ddr;
+}
+const NpuFcJob* YStoreDeferred(bool* x_in_store, bool* input_in_ddr) {
+  if (ystore_tensor < 0 || !ystore_deferred) return nullptr;
+  *x_in_store = ystore_x_in_store;
+  *input_in_ddr = ystore_input_in_ddr;
+  return &ystore_job;
+}
+void RunYStoreDeferred() {
+  if (ystore_tensor < 0 || !ystore_deferred) return;
+  ystore_deferred = false;
+#if NPU_ENABLE
+  NpuPromiseScope promises;
+  if (ystore_input_in_ddr && !ystore_x_in_store) {
+    npu_promise_in_ddr(ystore_job.input);
+  }
+  npu_fc_run(ystore_job, /*keep_y=*/true, ystore_x_in_store);
+#endif
 }
 int YStoreTensor() { return ystore_tensor; }
 void YStoreShape(int* rows, int* cols) {
@@ -947,6 +979,20 @@ void FlushYStore(int tensor, const TfLiteEvalTensor* eval) {
   if (tensor < 0 || tensor != ystore_tensor) return;
   ystore_tensor = -1;
 #if NPU_ENABLE
+  if (ystore_deferred) {
+    // the layer has not run: run it now, into the tensor
+    ystore_deferred = false;
+    NpuFcJob job = ystore_job;
+    job.output = eval->data.int8;
+    NpuPromiseScope promises;
+    if (ystore_input_in_ddr && !ystore_x_in_store) {
+      npu_promise_in_ddr(job.input);
+    }
+    npu_fc_run(job, /*keep_y=*/false, ystore_x_in_store);
+    virtual_now[tensor] = 0;
+    in_ddr[tensor] = 1;
+    return;
+  }
   npu_ystore_flush(eval->data.int8, ystore_rows, ystore_cols);
   virtual_now[tensor] = 0;
   in_ddr[tensor] = 1;
@@ -1158,12 +1204,46 @@ void SetRowSums(int tensor, int rows, int cols) {
   row_sums_tensor = tensor;
   row_sums_rows = rows;
   row_sums_cols = cols;
+  row_sums_in_npu = false;
+}
+void SetRowSumsInNpu(int tensor, int rows, int cols) {
+#if NPU_ENABLE
+  SetRowSums(tensor, rows, cols);
+  row_sums_in_npu = true;
+  row_sums_job = *npu_job_counter();
+#else
+  (void)tensor;
+  (void)rows;
+  (void)cols;
+#endif
+}
+bool RowSumsInNpu(int tensor, int rows, int cols) {
+#if NPU_ENABLE
+  return tensor >= 0 && row_sums_tensor == tensor && row_sums_cols == cols &&
+         row_sums_rows >= rows && row_sums_in_npu &&
+         row_sums_job == *npu_job_counter();
+#else
+  (void)tensor;
+  (void)rows;
+  (void)cols;
+  return false;
+#endif
 }
 const int32_t* RowSums(int tensor, int rows, int cols) {
   if (tensor < 0 || row_sums_tensor != tensor || row_sums_cols != cols ||
       row_sums_rows < rows) {
     return nullptr;
   }
+#if NPU_ENABLE
+  if (row_sums_in_npu) {
+    if (row_sums_job != *npu_job_counter()) {  // another job has run since
+      row_sums_tensor = -1;
+      return nullptr;
+    }
+    npu_read_rowsums(row_sums_rows, row_sums);
+    row_sums_in_npu = false;
+  }
+#endif
   return row_sums;
 }
 void ClearRowSums(int tensor) {

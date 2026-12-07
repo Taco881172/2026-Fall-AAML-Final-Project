@@ -146,6 +146,8 @@ void PrintCosimStats() {
          (unsigned long long)npu_cosim_beats(),
          (unsigned long long)npu_cosim_write_beats(),
          (unsigned long long)npu_cosim_cycles());
+  printf("[cosim] %llu D-cache line requests\n",
+         (unsigned long long)npu_cosim_cache_requests());
   npu_cosim_finish();
 #endif
 }
@@ -498,6 +500,68 @@ int NpuFcSelfTest(int count) {
       }
     }
 #endif  // NPU_REV >= 5
+#if NPU_REV >= 6
+    // The same layer with a residual ADD in its epilogue (npu_fc_run_resadd):
+    // z = requant(t_y[y] + t_res[res]) with random tables and parameters, the
+    // row sums of z, and the sums-only form (nothing written).
+    {
+      static int8_t pool_r[125 * 512 + 64] __attribute__((aligned(32)));
+      static int32_t t_y[256] __attribute__((aligned(32)));
+      static int32_t t_res[256] __attribute__((aligned(32)));
+      static int8_t want_z[125 * 512];
+      int8_t* res = pool_r + 4 * (Rng() % 16u);
+      if (what == nullptr && npu_fc_resadd_supported(j, res, y)) {
+        for (int i = 0; i < n; ++i) res[i] = (int8_t)Rng();
+        const int32_t range = 1 << (10 + Rng() % 12u);
+        for (int i = 0; i < 256; ++i) {
+          t_y[i] = (int32_t)(Rng() % (uint32_t)(2 * range)) - range;
+          t_res[i] = (int32_t)(Rng() % (uint32_t)(2 * range)) - range;
+        }
+        NpuStage add;
+        add.multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+        add.shift = -(int)(Rng() % 20u);
+        add.output_offset = (int32_t)(Rng() % 256u) - 128;
+        add.activation_min = -128;
+        add.activation_max = 127;
+        if ((Rng() & 3u) == 0) {
+          add.activation_min = -128 + (int32_t)(Rng() % 100u);
+          add.activation_max = 127 - (int32_t)(Rng() % 100u);
+        }
+        add.off_a = add.off_b = 0;
+        static int32_t want_rs[125];
+        for (int r = 0; r < j.rows; ++r) {
+          want_rs[r] = 0;
+          for (int c = 0; c < j.out_depth; ++c) {
+            const int i = r * j.out_depth + c;
+            int32_t v = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                            t_y[(uint8_t)want[i]] + t_res[(uint8_t)res[i]],
+                            add.multiplier, add.shift) +
+                        add.output_offset;
+            if (v < add.activation_min) v = add.activation_min;
+            if (v > add.activation_max) v = add.activation_max;
+            want_z[i] = (int8_t)v;
+            want_rs[r] += v;
+          }
+        }
+        static int32_t rs[125];
+        for (int only = 0; only < 2 && what == nullptr; ++only) {
+          memset(pool_y, 0x5A, sizeof(pool_y));
+          npu_fc_run_resadd(j, false, res, t_y, t_res, add, y, only != 0);
+          if (!only && memcmp(y, want_z, (size_t)n) != 0) what = "residual ADD";
+          for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+            if ((only || p < y || p >= y + n) && *p != 0x5A && what == nullptr) {
+              what = "residual ADD wrote outside the output";
+            }
+          }
+          npu_read_rowsums(j.rows, rs);
+          if (what == nullptr && memcmp(rs, want_rs, sizeof(int32_t) * j.rows) != 0) {
+            what = only ? "residual ADD row sums (sums only)"
+                        : "residual ADD row sums";
+          }
+        }
+      }
+    }
+#endif  // NPU_REV >= 6
     if (what != nullptr) {
       ++fail;
       printf("selftest-fc FAIL (%s): rows=%d accum=%d out=%d\n", what, j.rows,
@@ -679,7 +743,24 @@ int NpuAttnSelfTest(int count) {
                                      &left_shift);
     sp.input_left_shift = left_shift;
     sp.diff_min = -1 * tflite::CalculateInputRadius(5, left_shift);
+    // Half of the heads: the model's softmax, where exp() is 0 below the row
+    // maximum (rev 6 does those in one pass, OP_SMDEG).
+    const bool degenerate = NPU_REV >= 6 && (Rng() & 1u) != 0;
+    if (degenerate) {
+      sp.input_multiplier = 2147483647;
+      sp.input_left_shift = 31;
+      sp.diff_min = 0;
+    }
     NpuSoftmaxTables(sp, exp_acc, exp_0);
+    static uint32_t deg_table[128] __attribute__((aligned(32)));
+    if (degenerate) {
+      if (!NpuSoftmaxDegenerate(exp_acc, exp_0)) {
+        printf("selftest-attn: degenerate parameters gave other tables\n");
+        return 1;
+      }
+      NpuSoftmaxDegenerateTable(exp_acc, exp_0, j.keys, deg_table);
+      j.degenerate = deg_table;
+    }
 
     j.q = q;
     j.k = k;
@@ -752,9 +833,9 @@ int NpuAttnSelfTest(int count) {
       int first = 0;
       while (first < n && y[first] == want[first]) ++first;
       printf("selftest-attn FAIL (%s): rows=%d keys=%d depth=%d v_rows=%d "
-             "few=%d first bad index %d (row %d, col %d) want=%d got=%d\n",
+             "few=%d deg=%d first bad index %d (row %d, col %d) want=%d got=%d\n",
              bad == 2 ? "wrote outside the output" : "wrong value", j.rows,
-             j.keys, j.depth, j.v_rows, (int)few, first, first / j.v_rows,
+             j.keys, j.depth, j.v_rows, (int)few, (int)degenerate, first, first / j.v_rows,
              first % j.v_rows, first < n ? want[first] : 0,
              first < n ? y[first] : 0);
     }
@@ -1148,6 +1229,51 @@ int NpuEwSelfTest(int count) {
         if (s != sums[r]) what = pass ? "row sums (sums only)" : "row sums";
       }
     }
+#if NPU_REV >= 6
+    // OP_MEAN on the row sums still in the NPU: random non-decreasing
+    // thresholds around the actual sums (some equal, the top ones INT32_MAX),
+    // the count of thresholds <= sum as the result, minus 128.
+    if (what == nullptr) {
+      static int32_t th[256] __attribute__((aligned(32)));
+      static int8_t mean_out[NPU_EW_MAX_ROWS + 16] __attribute__((aligned(32)));
+      int32_t lo = sums[0], hi = sums[0];
+      for (int r = 1; r < rows; ++r) {
+        if (sums[r] < lo) lo = sums[r];
+        if (sums[r] > hi) hi = sums[r];
+      }
+      const int top = 1 + (int)(Rng() % 255u);   // thresholds below INT32_MAX
+      int32_t v = lo - 1 - (int32_t)(Rng() % 8u);
+      const int32_t span = hi - lo + 3;
+      for (int i = 0; i < 255; ++i) {
+        if (i >= top) { th[i] = INT32_MAX; continue; }
+        v += (int32_t)(Rng() % (uint32_t)(2 * span / top + 2));
+        th[i] = v;
+      }
+      th[255] = 0x7EADBEEF;   // never read
+      memset(mean_out, 0x5A, sizeof(mean_out));
+      if (npu_mean_supported(rows, th, mean_out)) {
+        npu_mean_run(th, rows, mean_out);
+        for (int r = 0; r < rows && what == nullptr; ++r) {
+          int count = 0;
+          while (count < 255 && th[count] <= sums[r]) ++count;
+          if ((int8_t)(count - 128) != mean_out[r]) {
+            what = "MEAN";
+            printf("  MEAN row %d sum=%d want=%d got=%d\n", r, sums[r],
+                   count - 128, mean_out[r]);
+          }
+        }
+        for (int r = (rows + 3) & ~3; r < (int)sizeof(mean_out) && what == nullptr; ++r) {
+          if (mean_out[r] != 0x5A) what = "MEAN wrote past its words";
+        }
+        // the sums must still be there
+        int32_t again[NPU_EW_MAX_ROWS];
+        npu_read_rowsums(rows, again);
+        if (what == nullptr && memcmp(again, sums, sizeof(int32_t) * rows) != 0) {
+          what = "MEAN changed the row sums";
+        }
+      }
+    }
+#endif  // NPU_REV >= 6
     if (what != nullptr) {
       ++fail;
       printf("selftest-ew FAIL (%s): %s rows=%d cols=%d kinds=%d,%d\n", what,

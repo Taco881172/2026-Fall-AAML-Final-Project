@@ -22,7 +22,7 @@
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
-enum { NPU_OP_SMSUM = 6, NPU_OP_SMOUT = 7 };
+enum { NPU_OP_SMSUM = 6, NPU_OP_SMOUT = 7, NPU_OP_SMDEG = 11 };
 enum { NPU_VEC_RMULT = 4, NPU_VEC_RSHIFT = 5, NPU_VEC_POSTLUT = 6 };
 
 // exp() of the int8 softmax, tabulated by d = (row maximum - value) = 0..255.
@@ -56,6 +56,49 @@ inline void NpuSoftmaxTables(const tflite::SoftmaxParams& params,
   }
 }
 
+// Degenerate softmax (rev 6). When exp() is 0 for every d >= 1 (both tables),
+// a row's sum is count * exp_acc[0], count = the number of elements equal to
+// the row maximum, and each output is either P(count) (at the maximum) or
+// the minimum: P(count) = clamp(RoundingDivideByPOT(exp_0[0] * reciprocal of
+// that sum) - 128), exactly the reference's expression for that element. The
+// NPU counts the ties while it tracks the maximum and writes a whole word of
+// probabilities per cycle (OP_SMDEG) from the table built here:
+//   table[n] = {sum of the row's probabilities [18:0], P(n) [7:0]}, n < 128
+// (the row sum, over `keys` elements, is the X store row sum the P.V pass
+// needs). keys <= 127 (count must fit the table).
+inline bool NpuSoftmaxDegenerate(const int32_t* exp_acc, const int32_t* exp_0) {
+  for (int d = 1; d < 256; ++d) {
+    if (exp_acc[d] != 0 || exp_0[d] != 0) return false;
+  }
+  return exp_acc[0] > 0;
+}
+inline void NpuSoftmaxDegenerateTable(const int32_t* exp_acc,
+                                      const int32_t* exp_0, int keys,
+                                      uint32_t* table) {
+  using FixedPoint0 = gemmlowp::FixedPoint<int32_t, 0>;
+  table[0] = 0;
+  for (int n = 1; n < 128; ++n) {
+    int32_t p = -128;
+    if (n <= keys) {
+      const int32_t sum_of_exps = n * exp_acc[0];
+      int num_bits_over_unit;
+      const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(
+          tflite::GetReciprocal(sum_of_exps, 12, &num_bits_over_unit));
+      const FixedPoint0 exp_in_0 = FixedPoint0::FromRaw(exp_0[0]);
+      const int32_t unsat_output = gemmlowp::RoundingDivideByPOT(
+          (shifted_scale * exp_in_0).raw(), num_bits_over_unit + 31 - 8);
+      p = unsat_output - 128;
+      if (p < -128) p = -128;
+      if (p > 127) p = 127;
+    }
+    const int32_t row_sum = n <= keys ? n * p - 128 * (keys - n) : 0;
+    table[n] = ((uint32_t)row_sum & 0x7FFFFu) << 8 | (uint32_t)(uint8_t)p;
+  }
+}
+inline bool NpuSoftmaxDegenerateOk(int keys) {
+  return NPU_REV >= 6 && keys >= 1 && keys <= 127;
+}
+
 struct NpuAttnJob {
   // scores[r][c] = requant(sum_d (k[c][d] + k_offset) * (q[r][d] + q_offset))
   const int8_t* q;       // rows x depth, any address
@@ -73,6 +116,9 @@ struct NpuAttnJob {
   const int8_t* post_lut;   // 256 entries, index (uint8_t)score
   const int32_t* exp_acc;   // NpuSoftmaxTables()
   const int32_t* exp_0;
+  // NpuSoftmaxDegenerateTable() for this `keys`, word aligned, or nullptr
+  // (the two-pass softmax)
+  const uint32_t* degenerate = nullptr;
   // out[r][j] = requant(sum_c (vt[j][c] + v_offset) * (p[r][c] + p_offset))
   const int8_t* vt;      // v_rows x keys, word aligned (V transposed)
   int v_rows;
@@ -156,9 +202,14 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
     npu_prepare_output(y, (size_t)(j.rows - 1) * y_stride + padded_out);
   }
 
+  const bool deg = j.degenerate != nullptr && NpuSoftmaxDegenerateOk(j.keys);
   if (!tables_loaded) {
-    npu_vec_load_words(NPU_VEC_TAB1, j.exp_acc, 256);
-    npu_vec_load_words(NPU_VEC_TAB2, j.exp_0, 256);
+    if (deg) {
+      npu_vec_load_words(NPU_VEC_RMULT, j.degenerate, 128);
+    } else {
+      npu_vec_load_words(NPU_VEC_TAB1, j.exp_acc, 256);
+      npu_vec_load_words(NPU_VEC_TAB2, j.exp_0, 256);
+    }
     npu_vec_load_bytes(NPU_VEC_POSTLUT, j.post_lut, 256);
   }
 
@@ -182,30 +233,37 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   cfu_op5(0, NPU_FC_OUT_OFF, j.score_offset);
   cfu_op5(0, NPU_FC_ACT_MIN, j.score_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.score_max);
-  cfu_op6(0, 1, 0);
+  npu_go(1);
 
-  // 2. softmax, first pass: row sums of exp()
-  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_SMSUM);
-  cfu_op5(0, NPU_FC_OUTC, j.keys);
-  cfu_op6(0, 0, 0);
+  if (deg) {
+    // 2-4. the whole softmax in one pass over the scores
+    cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_SMDEG);
+    cfu_op5(0, NPU_FC_OUTC, j.keys);
+    npu_go(0);
+  } else {
+    // 2. softmax, first pass: row sums of exp()
+    cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_SMSUM);
+    cfu_op5(0, NPU_FC_OUTC, j.keys);
+    npu_go(0);
 
-  // 3. one reciprocal per row, exactly as the reference does it
-  for (int r = 0; r < j.rows; ++r) {
-    const int32_t sum_of_exps = (int32_t)cfu_op7(1, r, 0);
-    int num_bits_over_unit;
-    int32_t shifted_scale;
-    NpuRowReciprocal(sum_of_exps, &shifted_scale, &num_bits_over_unit);
-    npu_vec_write(NPU_VEC_RMULT, (uint32_t)r, (uint32_t)shifted_scale);
-    npu_vec_write(NPU_VEC_RSHIFT, (uint32_t)r,
-                  (uint32_t)(num_bits_over_unit + 31 - 8));
+    // 3. one reciprocal per row, exactly as the reference does it
+    for (int r = 0; r < j.rows; ++r) {
+      const int32_t sum_of_exps = (int32_t)cfu_op7(1, r, 0);
+      int num_bits_over_unit;
+      int32_t shifted_scale;
+      NpuRowReciprocal(sum_of_exps, &shifted_scale, &num_bits_over_unit);
+      npu_vec_write(NPU_VEC_RMULT, (uint32_t)r, (uint32_t)shifted_scale);
+      npu_vec_write(NPU_VEC_RSHIFT, (uint32_t)r,
+                    (uint32_t)(num_bits_over_unit + 31 - 8));
+    }
+
+    // 4. softmax, second pass: probabilities into the X store
+    cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_SMOUT);
+    cfu_op5(0, NPU_FC_OUT_OFF, -128);
+    cfu_op5(0, NPU_FC_ACT_MIN, -128);
+    cfu_op5(0, NPU_FC_ACT_MAX, 127);
+    npu_go(0);
   }
-
-  // 4. softmax, second pass: probabilities into the X store
-  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_SMOUT);
-  cfu_op5(0, NPU_FC_OUT_OFF, -128);
-  cfu_op5(0, NPU_FC_ACT_MIN, -128);
-  cfu_op5(0, NPU_FC_ACT_MAX, 127);
-  cfu_op6(0, 0, 0);
 
   // 5. context = P . V, with P already in the X store
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
@@ -223,7 +281,7 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   cfu_op5(0, NPU_FC_OUT_OFF, j.out_offset);
   cfu_op5(0, NPU_FC_ACT_MIN, j.out_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.out_max);
-  cfu_op6(0, 0, 0);
+  npu_go(0);
 
   if (!direct) {
     for (int r = 0; r < j.rows; ++r) {

@@ -33,6 +33,9 @@
 //        is gone (npu_dot is a loop on the CPU)
 //   5  + FC results into the X store (FLAGS.to_x / xblk, X_BASE, OP_YTOX):
 //        a layer's output stays in the NPU as the next layer's x
+//   6  + element-wise write-back overlapped with the pass (FLAGS.wb_overlap),
+//        residual ADD in the FC epilogue (FLAGS.res_add, OP_YLOAD), MEAN from
+//        the row sums (OP_MEAN), degenerate softmax (OP_SMDEG, npu_attn.h)
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -43,7 +46,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 5
+#define NPU_REV 6
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -116,6 +119,8 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_FLAT 8u      // FC: write back channel by channel (transposed)
 #define NPU_FLAG_TO_X 16u     // FC: results into the X store, block FLAGS[6:5]
 #define NPU_FLAG_XBLK(b) ((uint32_t)(b) << 5)
+#define NPU_FLAG_WB_OVERLAP 128u  // element-wise: write rows back during the pass
+#define NPU_FLAG_RES_ADD 256u     // FC: residual ADD in the epilogue (rev 6)
 
 // OP_MODE values.
 enum {
@@ -125,7 +130,9 @@ enum {
   NPU_OP_SQDIFF = 3,
   NPU_OP_MUL = 4,
   NPU_OP_ROWSUM = 5,
-  NPU_OP_YTOX = 9,  // Y store -> X store (rev 5)
+  NPU_OP_YTOX = 9,    // Y store -> X store (rev 5)
+  NPU_OP_YLOAD = 10,  // rows x cols bytes from X_PTR into the Y store (rev 6)
+  NPU_OP_MEAN = 12,   // thresholds (tab3) over the row sums (rev 6)
 };
 // Where an element-wise operand comes from (SEL_A / SEL_B).
 enum {
@@ -200,6 +207,19 @@ static inline void npu_clean_range(const void* ptr, size_t bytes) {
   for (; a < end; a += NPU_CACHE_LINE) {
     cbo_clean((const void*)a);
   }
+}
+
+// Every START of a job goes through npu_go(). The count tells whether the
+// row sums a job left in the NPU are still there (graph_plan.h, row sums):
+// a later job may overwrite them. (A small-memory load or OP_MEAN does not.)
+// inline, not static inline: one counter for the whole program.
+inline uint32_t* npu_job_counter(void) {
+  static uint32_t jobs = 0;
+  return &jobs;
+}
+static inline void npu_go(uint32_t load_x) {
+  ++*npu_job_counter();
+  cfu_op6(0, load_x, 0);
 }
 
 static inline bool npu_offset_ok(int32_t offset) {
@@ -334,7 +354,7 @@ static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false,
     cfu_op5(0, NPU_FC_Y_PTR, j.output + c0);
     cfu_op5(0, NPU_FC_OUTC, outc);
     cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
-    cfu_op6(0, (c0 == 0 && !x_in_store) ? 1 : 0, 0);
+    npu_go((c0 == 0 && !x_in_store) ? 1 : 0);
   }
   if (keep_y) cfu_op5(0, NPU_FC_FLAGS, 0);
   *npu_last_fc_output() = keep_y ? nullptr : j.output;
@@ -385,14 +405,14 @@ static inline void npu_fc_run_to_x(const NpuFcJob& j) {
     cfu_op5(0, NPU_FC_Y_PTR, j.output + c0);   // (not written)
     cfu_op5(0, NPU_FC_OUTC, outc);
     cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
-    cfu_op6(0, b == 0 ? 1 : 0, 0);
+    npu_go(b == 0 ? 1 : 0);
     last_outc = outc;
   }
   // the last block, from the Y store to its place (x is not needed any more)
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YTOX);
   cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_XBLK(blocks - 1));
   cfu_op5(0, NPU_FC_OUTC, last_outc);
-  cfu_op6(0, 0, 0);
+  npu_go(0);
   cfu_op5(0, NPU_FC_FLAGS, 0);
   cfu_op5(0, NPU_FC_X_BASE, 0);
   *npu_last_fc_output() = nullptr;
@@ -441,7 +461,7 @@ static inline void npu_fc_run_colsums(const NpuFcJob& j, int32_t* sums) {
   cfu_op5(0, NPU_FC_B_PTR, bias);
   cfu_op5(0, NPU_FC_OUTC, j.out_depth);
   cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(j.out_depth * j.accum_depth) / 4u);
-  cfu_op6(0, 1, 0);
+  npu_go(1);
   cfu_op5(0, NPU_FC_FLAGS, 0);
   npu_read_colsums(j.out_depth, sums);
 }
@@ -489,7 +509,7 @@ static inline void npu_fc_run_split(const NpuFcJob& j, int heads, int depth,
     cfu_op5(0, NPU_FC_W_PTR, j.filter + (size_t)h * depth * j.accum_depth);
     cfu_op5(0, NPU_FC_B_PTR, bias + (j.bias != nullptr ? h * depth : 0));
     cfu_op5(0, NPU_FC_Y_PTR, dst + (size_t)h * j.rows * depth);
-    cfu_op6(0, h == 0 ? 1 : 0, 0);
+    npu_go(h == 0 ? 1 : 0);
   }
   cfu_op5(0, NPU_FC_FLAGS, 0);
 }
@@ -571,7 +591,7 @@ static inline void npu_mat_run(const NpuMatJob& j) {
   cfu_op5(0, NPU_FC_OUT_OFF, j.output_offset);
   cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
-  cfu_op6(0, 1, 0);
+  npu_go(1);
 
   if (!direct) {
     for (int r = 0; r < j.rows; ++r) {
@@ -686,6 +706,20 @@ static inline bool npu_ew_supported(const NpuEwJob& j) {
          j.activation_max <= 127 && j.activation_min <= j.activation_max;
 }
 
+// FLAGS.wb_overlap (rev 6): output row r is written back while later rows
+// are still being computed, so it must not land on input the stream has not
+// read yet. Rows are written in order and only after the stream has passed
+// them, so this holds when the output starts at or before the input (in place
+// included) or does not overlap it.
+#ifndef NPU_WB_OVERLAP
+#define NPU_WB_OVERLAP (NPU_REV >= 6)
+#endif
+static inline bool npu_wb_overlap_ok(const void* out, const void* in,
+                                     size_t bytes) {
+  const uintptr_t o = (uintptr_t)out, i = (uintptr_t)in;
+  return NPU_WB_OVERLAP && (o <= i || o >= i + bytes);
+}
+
 static inline void npu_ew_run(const NpuEwJob& j) {
   const size_t bytes = (size_t)j.rows * j.cols;
   const uint32_t beats = (uint32_t)bytes / 4u;
@@ -693,8 +727,8 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   int sel[2];
   bool load_store = false;
 
+  bool overlap = !j.sums_only && NPU_WB_OVERLAP;
   cfu_op5(0, NPU_FC_OP_MODE, j.op);
-  cfu_op5(0, NPU_FC_FLAGS, j.sums_only ? NPU_FLAG_KEEP_Y : 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_ROWS, j.rows);
   cfu_op5(0, NPU_FC_OUTC, j.cols);
@@ -727,6 +761,7 @@ static inline void npu_ew_run(const NpuEwJob& j) {
         sel[i] = NPU_SRC_STREAM;
         cfu_op5(0, NPU_FC_W_PTR, in[i]);
         cfu_op5(0, NPU_FC_W_BEATS, beats);
+        overlap = overlap && npu_wb_overlap_ok(j.out, in[i], bytes);
       }
     } else if (kind[i] == 2) {
       sel[i] = NPU_SRC_ROW;
@@ -738,6 +773,8 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   }
   cfu_op5(0, NPU_FC_SEL_A, sel[0]);
   cfu_op5(0, NPU_FC_SEL_B, sel[1]);
+  cfu_op5(0, NPU_FC_FLAGS, j.sums_only ? NPU_FLAG_KEEP_Y
+                           : overlap   ? NPU_FLAG_WB_OVERLAP : 0);
 
   if (j.op != NPU_OP_MUL) {
     npu_vec_load_words(NPU_VEC_TAB1, j.table1, 256);
@@ -745,8 +782,8 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   }
 
   if (!j.sums_only) npu_prepare_output(j.out, bytes);
-  cfu_op6(0, load_store ? 1 : 0, 0);
-  if (j.sums_only) cfu_op5(0, NPU_FC_FLAGS, 0);
+  npu_go(load_store ? 1 : 0);
+  if (j.sums_only || overlap) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
 // The job npu_ew_run() has just done, again on other data: only the addresses
@@ -755,6 +792,8 @@ static inline void npu_ew_run(const NpuEwJob& j) {
 // cache for all of it; not for a sums_only job.
 static inline void npu_ew_rerun(const NpuEwJob& j) {
   const bool full1 = j.kind1 == 1, full2 = j.kind2 == 1;
+  // (FLAGS is 0 after npu_ew_run: no overlap for the reruns, which are
+  // single rows)
   if (full1 && full2) {
     cfu_op5(0, NPU_FC_X_PTR, j.in1);
     cfu_op5(0, NPU_FC_W_PTR, j.in2);
@@ -762,7 +801,7 @@ static inline void npu_ew_rerun(const NpuEwJob& j) {
     cfu_op5(0, NPU_FC_W_PTR, full1 ? j.in1 : j.in2);
   }
   cfu_op5(0, NPU_FC_Y_PTR, j.out);
-  cfu_op6(0, full1 && full2 ? 1 : 0, 0);
+  npu_go(full1 && full2 ? 1 : 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -837,7 +876,9 @@ static inline void npu_ystore_flush(int8_t* dst, int rows, int cols) {
   cfu_op5(0, NPU_FC_SEL_A, NPU_SRC_STORE);
   cfu_op5(0, NPU_FC_SEL_B, NPU_SRC_COL);
   npu_prepare_output(dst, (size_t)rows * cols);
-  cfu_op6(0, 0, 0);
+  if (NPU_WB_OVERLAP) cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_WB_OVERLAP);
+  npu_go(0);
+  if (NPU_WB_OVERLAP) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
 // One row; src is word aligned and already in DDR (the CPU has not written
@@ -845,7 +886,7 @@ static inline void npu_ystore_flush(int8_t* dst, int rows, int cols) {
 static inline void npu_copy_row(const int8_t* src, int8_t* dst) {
   cfu_op5(0, NPU_FC_W_PTR, src);
   cfu_op5(0, NPU_FC_Y_PTR, dst);
-  cfu_op6(0, 0, 0);
+  npu_go(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -918,8 +959,9 @@ static inline void npu_stage_cfg(uint32_t base, const NpuStage& s) {
 static inline void npu_lntail_run(const NpuLnTailJob& j) {
   const size_t bytes = (size_t)j.rows * j.cols;
   npu_clean_range(j.x, bytes);
+  const bool overlap = npu_wb_overlap_ok(j.out, j.x, bytes);
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_LNTAIL);
-  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_FLAGS, overlap ? NPU_FLAG_WB_OVERLAP : 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_ROWS, j.rows);
   cfu_op5(0, NPU_FC_OUTC, j.cols);
@@ -944,7 +986,8 @@ static inline void npu_lntail_run(const NpuLnTailJob& j) {
   npu_vec_load_words(NPU_VEC_TAB1, j.add_table_a, 256);
   npu_vec_load_words(NPU_VEC_TAB2, j.add_table_d, 256);
   npu_prepare_output(j.out, bytes);
-  cfu_op6(0, 0, 0);
+  npu_go(0);
+  if (overlap) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
 static inline bool npu_rowsum_supported(const int8_t* in, int rows, int cols) {
@@ -961,10 +1004,108 @@ static inline void npu_rowsum(const int8_t* in, int rows, int cols,
   cfu_op5(0, NPU_FC_OUTC, cols);
   cfu_op5(0, NPU_FC_W_PTR, in);
   cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(rows * cols) / 4u);
-  cfu_op6(0, 0, 0);
+  npu_go(0);
   for (int r = 0; r < rows; ++r) {
     sums[r] = (int32_t)cfu_op7(1, r, 0);
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// FULLY_CONNECTED followed by its residual ADD, in one pass (rev 6)
+// ---------------------------------------------------------------------------
+//   y = FC(x)                       (the job, exactly as npu_fc_run does it)
+//   z = requant_add(t_y[y] + t_res[res])
+// The residual (rows x out_depth, word aligned) is loaded into the Y store
+// first (OP_YLOAD); the FC epilogue adds it (FLAGS.res_add): t_y / t_res are
+// the ADD's scale tables of the operand that is the FC output / the residual,
+// `add` the ADD's own requantisation (only multiplier, shift, offset and
+// activation range are used). z goes to `out`, unless sums_only; the NPU
+// sums every z row on the side either way (npu_read_rowsums).
+static inline bool npu_fc_resadd_supported(const NpuFcJob& j, const void* res,
+                                           const void* out) {
+  return NPU_REV >= 6 && j.out_depth <= NPU_FC_MAX_OUTC &&
+         j.out_depth <= NPU_EW_MAX_COLS && j.rows <= NPU_EW_MAX_ROWS &&
+         (((uintptr_t)res | (uintptr_t)out) & 3u) == 0;
+}
+static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
+                                     const int8_t* res, const int32_t* t_y,
+                                     const int32_t* t_res, const NpuStage& add,
+                                     int8_t* out, bool sums_only) {
+  const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
+  const size_t out_bytes = (size_t)j.rows * j.out_depth;
+  // x before anything is dropped from the cache (out may lie over it)
+  if (!x_in_store) npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
+  if (j.bias == nullptr) {
+    npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+  }
+  npu_clean_range(res, out_bytes);
+  if (!sums_only) npu_prepare_output(out, out_bytes);
+
+  // 1. the residual into the Y store
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YLOAD);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
+  cfu_op5(0, NPU_FC_ROWS, j.rows);
+  cfu_op5(0, NPU_FC_ACCUM, j.out_depth);
+  cfu_op5(0, NPU_FC_X_PTR, res);
+  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)out_bytes / 4u);
+  npu_go(1);
+
+  // 2. the ADD's tables and requantisation
+  npu_vec_load_words(NPU_VEC_TAB1, t_y, 256);
+  npu_vec_load_words(NPU_VEC_TAB2, t_res, 256);
+  npu_stage_cfg(NPU_FC_L4, add);
+
+  // 3. the FC, with the ADD in its epilogue
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+  cfu_op5(0, NPU_FC_FLAGS,
+          NPU_FLAG_RES_ADD | (sums_only ? NPU_FLAG_KEEP_Y : 0));
+  cfu_op5(0, NPU_FC_W_OFF, 0);
+  cfu_op5(0, NPU_FC_X_PTR, j.input);
+  cfu_op5(0, NPU_FC_ACCUM, j.accum_depth);
+  cfu_op5(0, NPU_FC_YSTRIDE, j.out_depth);
+  cfu_op5(0, NPU_FC_IN_OFF, j.input_offset);
+  cfu_op5(0, NPU_FC_MULT, j.output_multiplier);
+  cfu_op5(0, NPU_FC_RSHIFT, -j.output_shift);
+  cfu_op5(0, NPU_FC_OUT_OFF, j.output_offset);
+  cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
+  cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
+  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
+  cfu_op5(0, NPU_FC_W_PTR, j.filter);
+  cfu_op5(0, NPU_FC_B_PTR, bias);
+  cfu_op5(0, NPU_FC_Y_PTR, out);
+  cfu_op5(0, NPU_FC_OUTC, j.out_depth);
+  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(j.out_depth * j.accum_depth) / 4u);
+  npu_go(x_in_store ? 0 : 1);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  *npu_last_fc_output() = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// MEAN over the last axis from the row sums still in the NPU (rev 6)
+// ---------------------------------------------------------------------------
+// out[r] = (number of thresholds <= sum[r]) - 128 for r < rows, where sum[r]
+// are the row sums the last job left (npu_read_rowsums would return them):
+// what reduce_common.cc's MeanTable computes. thresholds: 255 non-decreasing
+// int32, word aligned, in DDR. The NPU writes ceil(rows / 4) whole words at
+// out (word aligned): up to three bytes past rows, inside the tensor's
+// arena buffer (its size is rounded up to 16 bytes). Leaves the row sums
+// where they are (not counted as a job).
+static inline bool npu_mean_supported(int rows, const void* thresholds,
+                                      const void* out) {
+  return NPU_REV >= 6 && rows >= 1 && rows <= NPU_EW_MAX_ROWS &&
+         (((uintptr_t)thresholds | (uintptr_t)out) & 3u) == 0;
+}
+static inline void npu_mean_run(const int32_t* thresholds, int rows,
+                                int8_t* out) {
+  npu_vec_load_words(NPU_VEC_TAB3, thresholds, 255);
+  npu_prepare_output(out, (size_t)((rows + 3) & ~3));
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_MEAN);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_ROWS, rows);
+  cfu_op5(0, NPU_FC_Y_PTR, out);
+  cfu_op6(0, 0, 0);   // not npu_go(): the row sums stay valid
 }
 
 #endif  // PLATFORM_SW_PROJECT_NPU_API_H_

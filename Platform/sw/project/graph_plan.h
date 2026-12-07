@@ -182,6 +182,19 @@ void SetYStore(int tensor, int rows, int cols);
 int YStoreTensor();                        // -1 = none
 void YStoreShape(int* rows, int* cols);
 void ConsumeYStore(int tensor);            // the ADD has overwritten the store
+// rev 6: the FULLY_CONNECTED does not even run; it leaves its job here and the
+// ADD runs both in one pass (npu_api.h, npu_fc_run_resadd). x_in_store: x is
+// in the X store (graph_plan X store, already consumed); input_in_ddr: the
+// job's input needs no write-back walk. Anything else that asks for the data
+// gets the layer computed into the tensor (as for SetYStore). The tensor
+// counts as YStoreTensor() with the shape of the job.
+void SetYStoreDeferred(int tensor, const ::NpuFcJob& job, bool x_in_store,
+                       bool input_in_ddr);
+// The deferred job of YStoreTensor(), or nullptr (the store holds the result).
+const ::NpuFcJob* YStoreDeferred(bool* x_in_store, bool* input_in_ddr);
+// Run the deferred job now, leaving its result in the Y store (then the store
+// holds the result as after SetYStore).
+void RunYStoreDeferred();
 
 // ---- a FULLY_CONNECTED result left in the NPU as the next one's x ------------
 // A FULLY_CONNECTED whose output is only the input of the FULLY_CONNECTED
@@ -278,6 +291,12 @@ bool TransposedReady(int rhs_tensor);
 int MeanUse(TfLiteContext* context, int tensor);
 int32_t* RowSumBuffer();
 void SetRowSums(int tensor, int rows, int cols);  // sums are in the buffer
+// The sums are still in the NPU (the job that made them was the last one):
+// they are read from there when asked for, as long as no other NPU job has
+// run in between (npu_api.h, npu_go). A MEAN can also use them where they are
+// (RowSumsInNpu, npu_mean_run).
+void SetRowSumsInNpu(int tensor, int rows, int cols);
+bool RowSumsInNpu(int tensor, int rows, int cols);
 const int32_t* RowSums(int tensor, int rows, int cols);  // nullptr = none
 void ClearRowSums(int tensor);
 const int kMaxRowSums = 256;
@@ -327,6 +346,8 @@ inline int LnRoleOf(TfLiteContext*, int, LnChain*) { return 0; }
 inline int MeanUse(TfLiteContext*, int) { return 0; }
 inline int32_t* RowSumBuffer() { return nullptr; }
 inline void SetRowSums(int, int, int) {}
+inline void SetRowSumsInNpu(int, int, int) {}
+inline bool RowSumsInNpu(int, int, int) { return false; }
 inline void ClearRowSums(int) {}
 const int kMaxRowSums = 0;
 

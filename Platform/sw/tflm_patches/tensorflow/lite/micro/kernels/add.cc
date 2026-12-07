@@ -318,8 +318,7 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
         if (gplan::MeanUse(context, out_index) != 0 &&
             rows <= gplan::kMaxRowSums) {
           // the NPU summed every output row on the side
-          npu_read_rowsums(rows, gplan::RowSumBuffer());
-          gplan::SetRowSums(out_index, rows, g.cols);
+          gplan::SetRowSumsInNpu(out_index, rows, g.cols);
         }
       }
       return kTfLiteOk;

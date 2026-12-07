@@ -24,6 +24,11 @@ struct SoftmaxTables {
   int32_t diff_min;
   int32_t exp_acc[256];
   int32_t exp_0[256];
+  // exp() is 0 below the row maximum (npu_attn.h, degenerate softmax); the
+  // NPU's table for `deg_keys` keys (0 = not built yet)
+  bool degenerate;
+  mutable int deg_keys;
+  alignas(4) mutable uint32_t deg_table[128];
 };
 
 struct State {
@@ -78,7 +83,22 @@ const SoftmaxTables* TablesFor(const tflite::SoftmaxParams& params) {
   t.input_left_shift = params.input_left_shift;
   t.diff_min = params.diff_min;
   NpuSoftmaxTables(params, t.exp_acc, t.exp_0);
+  t.degenerate = NpuSoftmaxDegenerate(t.exp_acc, t.exp_0);
+  t.deg_keys = 0;
   return &t;
+}
+
+// The degenerate-softmax table for `keys` keys, or nullptr (not degenerate,
+// or keys the NPU cannot count).
+const uint32_t* DegenerateTable(const SoftmaxTables* t, int keys) {
+  if (t == nullptr || !t->degenerate || !NpuSoftmaxDegenerateOk(keys)) {
+    return nullptr;
+  }
+  if (t->deg_keys != keys) {
+    NpuSoftmaxDegenerateTable(t->exp_acc, t->exp_0, keys, t->deg_table);
+    t->deg_keys = keys;
+  }
+  return t->deg_table;
 }
 int forced_fallback = 0;
 bool last_exec_merged = false;
@@ -256,7 +276,9 @@ void SetSoftmax(const tflite::SoftmaxParams& params, int tensor) {
   st.tensor = tensor;
 }
 
-void WarmSoftmax(const tflite::SoftmaxParams& params) { TablesFor(params); }
+void WarmSoftmax(const tflite::SoftmaxParams& params, int keys) {
+  DegenerateTable(TablesFor(params), keys);
+}
 
 void BeginExec(int8_t* merged, int merged_stride, size_t merged_bytes) {
   st.executing = true;
@@ -297,6 +319,7 @@ bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,
   j.post_lut = st.table;
   j.exp_acc = st.tables->exp_acc;
   j.exp_0 = st.tables->exp_0;
+  j.degenerate = DegenerateTable(st.tables, j.keys);
   j.vt = vt;
   j.v_rows = v_rows;
   j.p_offset = p_offset;

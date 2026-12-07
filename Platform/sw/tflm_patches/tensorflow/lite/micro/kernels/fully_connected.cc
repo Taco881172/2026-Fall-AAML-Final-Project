@@ -225,6 +225,14 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                                     out_depth <= NPU_FC_MAX_OUTC &&
                                     out_depth <= NPU_EW_MAX_COLS &&
                                     gplan::YStoreCandidate(context, out_index);
+                if (keep_y && NPU_REV >= 6) {
+                  // the ADD after this runs both (graph_plan.h, deferred)
+                  gplan::ConsumeXStore(in_index);
+                  gplan::SetVirtual(out_index);
+                  gplan::SetYStoreDeferred(out_index, job, /*x_in_store=*/true,
+                                           /*input_in_ddr=*/false);
+                  break;
+                }
                 npu_fc_run(job, keep_y, /*x_in_store=*/true);
                 gplan::ConsumeXStore(in_index);
                 if (keep_y) {
@@ -386,8 +394,15 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.activation_min = op_params.quantized_activation_min;
               job.activation_max = op_params.quantized_activation_max;
               if (npu_fc_supported(job)) {
-                npu_fc_run(job, /*keep_y=*/true);
                 gplan::SetVirtual(out_index);
+                if (NPU_REV >= 6) {
+                  // the ADD after this runs both (graph_plan.h, deferred)
+                  gplan::SetYStoreDeferred(out_index, job,
+                                           /*x_in_store=*/false,
+                                           gplan::InDdr(in_index));
+                  break;
+                }
+                npu_fc_run(job, /*keep_y=*/true);
                 gplan::SetYStore(out_index, batches, out_depth);
                 break;
               }

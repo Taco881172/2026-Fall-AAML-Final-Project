@@ -5,6 +5,9 @@
 // Only used when GRAPH_OPT_ENABLE is 1.
 
 #include <string.h>
+#ifdef HOST_COSIM
+#include <stdlib.h>
+#endif
 
 #include "fast_node.h"
 #include "fast_ops.h"
@@ -232,10 +235,63 @@ inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
   job.sums_only = sums && mean_use == 2;
   npu_ew_run(job);
   if (sums) {
-    npu_read_rowsums(rows, gplan::RowSumBuffer());
-    gplan::SetRowSums(out_index, rows, g.cols);
+    // left in the NPU: a MEAN right after uses them there (graph_plan.h)
+    gplan::SetRowSumsInNpu(out_index, rows, g.cols);
     if (job.sums_only) gplan::SetVirtual(out_index);
   }
+  return true;
+}
+
+// Host co-simulation test hook (env NPU_FORCE_RESADD_FALLBACK): 1 = the
+// fused FC + residual ADD gives up (the layer runs into the Y store first),
+// 2 = the Y store path is not taken at all (the layer runs into its tensor).
+inline int ForcedResAddFallback() {
+#ifdef HOST_COSIM
+  static int v = -1;
+  if (v < 0) {
+    const char* e = getenv("NPU_FORCE_RESADD_FALLBACK");
+    v = e != nullptr ? atoi(e) : 0;
+  }
+  return v;
+#else
+  return 0;
+#endif
+}
+
+// The FULLY_CONNECTED that produces one operand was deferred (graph_plan.h,
+// SetYStoreDeferred) and the other operand is the residual, a full tensor:
+// the NPU runs the layer with this ADD in its epilogue (npu_fc_run_resadd).
+// False = nothing was done.
+inline bool TryNpuFcResAdd(const fastops::MulOp&, const NpuFcJob&, bool, bool,
+                           bool, const int8_t*, int8_t*, int, int, int, int) {
+  return false;
+}
+inline bool TryNpuFcResAdd(const fastops::AddLike& f, const NpuFcJob& fc,
+                           bool x_in_store, bool input_in_ddr, bool fc_first,
+                           const int8_t* res, int8_t* out, int rows, int cols,
+                           int out_index, int mean_use) {
+  if (ForcedResAddFallback() != 0) return false;
+  if (f.combine != fastops::kAdd || fc.rows != rows ||
+      fc.out_depth != cols || !npu_fc_resadd_supported(fc, res, out)) {
+    return false;
+  }
+  NpuStage add;
+  add.multiplier = f.p.output_multiplier;
+  add.shift = f.p.output_shift;
+  add.output_offset = f.p.output_offset;
+  add.activation_min = f.p.quantized_activation_min;
+  add.activation_max = f.p.quantized_activation_max;
+  add.off_a = 0;
+  add.off_b = 0;
+  if (!npu_stage_ok(add)) return false;
+  const bool sums = mean_use != 0 && rows <= gplan::kMaxRowSums;
+  const bool sums_only = sums && mean_use == 2;
+  NpuPromiseScope promises;
+  if (input_in_ddr && !x_in_store) npu_promise_in_ddr(fc.input);
+  npu_fc_run_resadd(fc, x_in_store, res, fc_first ? f.t.t1 : f.t.t2,
+                    fc_first ? f.t.t2 : f.t.t1, add, out, sums_only);
+  if (sums) gplan::SetRowSumsInNpu(out_index, rows, cols);
+  if (sums_only) gplan::SetVirtual(out_index);
   return true;
 }
 
@@ -359,7 +415,7 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
     const bool s1 = ys >= 0 && t1 == ys, s2 = ys >= 0 && t2 == ys;
     int ys_rows = 0, ys_cols = 0;
     gplan::YStoreShape(&ys_rows, &ys_cols);
-    if (s1 != s2 && !uniform1 && !uniform2 &&
+    if (s1 != s2 && !uniform1 && !uniform2 && ForcedResAddFallback() != 2 &&
         (s1 ? g.kind1 : g.kind2) == fastops::kFull && ys_cols == g.cols &&
         ys_rows == g.rows && rows <= g.rows) {
       const int t_other = s1 ? t2 : t1;
@@ -368,6 +424,25 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
       const int8_t* other =
           other_kind == fastops::kCol ? gplan::PrefixOf(t_other, e_other, cols)
                                       : gplan::FullDataOf(t_other, e_other);
+      // The layer has not run yet (deferred): with the residual in memory,
+      // run it with this ADD in its epilogue. Otherwise it runs now, into
+      // the Y store, and the ADD reads it there as before.
+      bool x_in_store = false, input_in_ddr = false;
+      const NpuFcJob* fc = gplan::YStoreTensor() == ys
+                               ? gplan::YStoreDeferred(&x_in_store, &input_in_ddr)
+                               : nullptr;
+      if (fc != nullptr && other_kind == fastops::kFull && rows == g.rows) {
+        NpuPromiseScope promises;
+        if (gplan::InDdr(t_other)) npu_promise_in_ddr(other);
+        if (TryNpuFcResAdd(f, *fc, x_in_store, input_in_ddr, s1, other,
+                           out->data.int8, rows, g.cols, out_index,
+                           gplan::MeanUse(context, out_index))) {
+          gplan::ConsumeYStore(ys);
+          if (!gplan::IsVirtual(out_index)) gplan::SetInDdr(out_index);
+          return true;
+        }
+      }
+      if (fc != nullptr) gplan::RunYStoreDeferred();
       NpuPromiseScope promises;
       if (other_kind == fastops::kFull && gplan::InDdr(t_other)) {
         npu_promise_in_ddr(other);

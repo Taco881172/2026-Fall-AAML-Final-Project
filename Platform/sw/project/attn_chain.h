@@ -99,9 +99,10 @@ void StoreStep(int tensor, const int32_t* key, const int8_t* table_in,
 
 // ---- SOFTMAX -----------------------------------------------------------------
 void SetSoftmax(const tflite::SoftmaxParams& params, int tensor);
-// Build the exp() tables of this softmax now (called at Prepare, so that
-// Invoke only looks them up).
-void WarmSoftmax(const tflite::SoftmaxParams& params);
+// Build the exp() tables of this softmax now, and the degenerate-softmax
+// table for rows of `keys` elements (called at Prepare, so that Invoke only
+// looks them up).
+void WarmSoftmax(const tflite::SoftmaxParams& params, int keys);
 
 // ---- last BATCH_MATMUL -------------------------------------------------------
 // merged != nullptr: write the heads interleaved into `merged`
