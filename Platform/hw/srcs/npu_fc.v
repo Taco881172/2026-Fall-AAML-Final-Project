@@ -97,7 +97,9 @@
 // (FLAGS.keep_y), and OP_YTOX then copies rows x outc bytes from the Y
 // store to byte xblk*512 of every lane, a word per cycle. The next layer
 // starts without loading x. (Neither path keeps the X store row sums that
-// a non-zero W_OFF needs.)
+// a non-zero W_OFF needs.) OP_LNTAIL with to_x (rev 7) writes y the same way,
+// byte xblk*512 + column of row r's lane, and also writes it back as usual:
+// the layers that read the LayerNorm output skip loading their x.
 //
 // Residual ADD in the FC epilogue (FLAGS.res_add, rev 6). OP_YLOAD first
 // loads the residual, rows x outc bytes, into the Y store; the FC then sends
@@ -460,6 +462,9 @@ module npu_fc #(
     wire       f_keep_y   = flags[2];
     wire       f_flat     = flags[3] && (op_mode == OP_FC);
     wire       f_tox      = flags[4] && (op_mode == OP_FC);
+    // LayerNorm tail with to_x (rev 7): y also into the X store, as the x of
+    // the FULLY_CONNECTED layers that read it, and still written back
+    wire       f_lnx      = flags[4] && (op_mode == OP_LNTAIL);
     wire [1:0] f_xblk     = flags[6:5];
     // element-wise: write each output row back as soon as it is complete
     wire       f_wbov     = flags[7];
@@ -732,7 +737,7 @@ module npu_fc #(
     reg  [6:0]       cp_w, cp1_w, cp2_w;
     reg  [31:0]      cp2_word;
     reg              cp_end;             // every word issued
-    wire             q8x = q8_v && f_tox;  // FC result into the X store
+    wire             q8x = q8_v && (f_tox || f_lnx);  // result into the X store
     always @(posedge clk) begin
         // FC: the x stream goes to the X store. Element-wise: the STORE
         // operand goes to the Y store, where the pass reads it and writes its

@@ -199,6 +199,39 @@ int LnRole(TfLiteContext* context, int tensor) {
 
 }  // namespace
 
+// o[k] = lut[(uint8_t)in[k]] for k < count, four bytes per load and store
+// when both pointers are word aligned. min_in: stop (false) at the first
+// in[k] < min_in, with o[] partly written (the caller then runs the node
+// normally, which writes all of it again).
+inline bool LutBytes(const int8_t* in, int8_t* o, const int8_t* lut, int count,
+                     int min_in) {
+  typedef uint32_t __attribute__((may_alias)) Word;
+  int k = 0;
+  if (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(o)) &
+       3u) == 0) {
+    const Word* wi = reinterpret_cast<const Word*>(in);
+    Word* wo = reinterpret_cast<Word*>(o);
+    for (; k + 4 <= count; k += 4) {
+      const uint32_t w = *wi++;
+      const uint32_t b0 = w & 0xFFu, b1 = (w >> 8) & 0xFFu,
+                     b2 = (w >> 16) & 0xFFu, b3 = w >> 24;
+      if (static_cast<int8_t>(b0) < min_in || static_cast<int8_t>(b1) < min_in ||
+          static_cast<int8_t>(b2) < min_in || static_cast<int8_t>(b3) < min_in) {
+        return false;
+      }
+      *wo++ = static_cast<uint8_t>(lut[b0]) |
+              (static_cast<uint32_t>(static_cast<uint8_t>(lut[b1])) << 8) |
+              (static_cast<uint32_t>(static_cast<uint8_t>(lut[b2])) << 16) |
+              (static_cast<uint32_t>(static_cast<uint8_t>(lut[b3])) << 24);
+    }
+  }
+  for (; k < count; ++k) {
+    if (in[k] < min_in) return false;
+    o[k] = lut[static_cast<uint8_t>(in[k])];
+  }
+  return true;
+}
+
 bool Run(const TfLiteNode* node) {
   const int out = node->outputs->data[0];
   if (!InRange(out)) return false;
@@ -248,10 +281,7 @@ bool Run(const TfLiteNode* node) {
       attn::MarkVirtual(out, false);
 #endif
       gplan::FreshOutput(out, false);
-      const int8_t* in = r.e_var->data.int8;
-      const int8_t* lut = r.lut;
-      int8_t* o = r.e_out->data.int8;
-      for (int k = 0; k < r.count; ++k) o[k] = lut[static_cast<uint8_t>(in[k])];
+      LutBytes(r.e_var->data.int8, r.e_out->data.int8, r.lut, r.count, -128);
       FAST_NODE_COUNT(hits, kScalarLut);
       return true;
     }
@@ -291,12 +321,9 @@ bool Run(const TfLiteNode* node) {
     }
     case kRsqrt: {
       const RsqrtRec& r = rsqrt_pool[slot];
-      const int8_t* in = r.e_in->data.int8;
-      const int8_t* lut = r.lut;
-      int8_t* o = r.e_out->data.int8;
-      for (int k = 0; k < r.count; ++k) {
-        if (in[k] < r.min_in) return false;
-        o[k] = lut[static_cast<uint8_t>(in[k])];
+      if (!LutBytes(r.e_in->data.int8, r.e_out->data.int8, r.lut, r.count,
+                    r.min_in)) {
+        return false;
       }
       FAST_NODE_COUNT(hits, kRsqrt);
       return true;
@@ -325,6 +352,10 @@ void PlanFinished(TfLiteContext* context) {
                       : (role >= 1 && role <= 3);
         r.role = role;
         r.chain = chain;
+        // the per-column operand the tail will need (n4's beta)
+        if (ok && r.is_sub && r.e1 != nullptr) {
+          lnchain::WarmBeta(chain, r.params, r.e1->data.int8);
+        }
         break;
       }
 #endif

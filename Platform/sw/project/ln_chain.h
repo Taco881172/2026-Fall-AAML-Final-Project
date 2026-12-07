@@ -48,15 +48,18 @@ struct LnState {
   int key;      // the S tensor of the group being recorded, -1 = none
   int have;     // bit k: stage k + 1 recorded
   tflite::ArithmeticParams p[5];
-  int8_t r[kMaxRows];
-  int8_t mean[kMaxRows];
+  // R and Mean where n1 and n3 found them: nothing writes there before n5
+  // (n2..n4 are deferred and write nothing; if one of them is not, the group
+  // is given up and n5 runs on its own)
+  const int8_t* r;
+  const int8_t* mean;
   const int8_t* gamma;
   const int8_t* beta;
   const int8_t* x;
 };
 
 inline LnState& State() {
-  static LnState s = {-1, 0, {}, {0}, {0}, nullptr, nullptr, nullptr};
+  static LnState s = {-1, 0, {}, nullptr, nullptr, nullptr, nullptr, nullptr};
   return s;
 }
 
@@ -80,7 +83,7 @@ inline void DeferData(int role, const gplan::LnChain& c,
                       const int8_t* d1, const int8_t* d2) {
   LnState& st = State();
   if (role == 1) {
-    memcpy(st.r, c.r_first ? d1 : d2, static_cast<size_t>(c.rows));
+    st.r = c.r_first ? d1 : d2;
     st.gamma = c.r_first ? d2 : d1;
     st.p[0] = params;
     st.key = c.s;
@@ -90,7 +93,7 @@ inline void DeferData(int role, const gplan::LnChain& c,
   if (role == 2) {
     st.x = c.x_first ? d1 : d2;
   } else if (role == 3) {
-    memcpy(st.mean, c.mean_first ? d1 : d2, static_cast<size_t>(c.rows));
+    st.mean = c.mean_first ? d1 : d2;
   } else {
     st.beta = d1;
   }
@@ -237,10 +240,82 @@ inline void Verify(const gplan::LnChain& c, int rows, const LnState& st,
 }
 #endif  // LN_CHAIN_VERIFY
 
+// The SUB's first scale table at beta[c], for every column: what the NPU
+// takes as the per-column operand of stage 4. It only depends on beta
+// (constant model data) and the SUB's table, so it is worked out once per
+// group and kept; the entry is used again only for the same table object
+// built from the same parameters (fastkernel::ScaleTablesFor keeps one per
+// node and rebuilds it when they change), the same beta and width.
+// *in_ddr: the kept values have been written back to DDR since they were
+// computed (the NPU reads them there).
+struct BetaEntry {
+  const fastops::ScaleTables* table;
+  int32_t key[7];
+  const int8_t* beta;
+  int cols;
+  bool in_ddr;
+  int32_t values[NPU_EW_MAX_COLS] __attribute__((aligned(32)));
+};
+inline int32_t* BetaScaled(const fastops::ScaleTables& t_sub,
+                           const tflite::ArithmeticParams& p,
+                           const int8_t* beta, int cols, bool** in_ddr) {
+  static BetaEntry pool[24];
+  static int used = 0;
+  const int32_t key[7] = {p.input1_offset,     p.input2_offset,
+                          p.left_shift,        p.input1_multiplier,
+                          p.input1_shift,      p.input2_multiplier,
+                          p.input2_shift};
+  for (int i = 0; i < used; ++i) {
+    BetaEntry& e = pool[i];
+    if (e.table == &t_sub && e.beta == beta && e.cols == cols &&
+        memcmp(e.key, key, sizeof(key)) == 0) {
+      *in_ddr = &e.in_ddr;
+      return e.values;
+    }
+  }
+  // not kept yet (or a new interpreter): take a free entry, else the first
+  BetaEntry& e = pool[used < 24 ? used++ : 0];
+  e.table = &t_sub;
+  memcpy(e.key, key, sizeof(key));
+  e.beta = beta;
+  e.cols = cols;
+  e.in_ddr = false;
+  for (int col = 0; col < cols; ++col) {
+    e.values[col] = t_sub.t1[static_cast<uint8_t>(beta[col])];
+  }
+  *in_ddr = &e.in_ddr;
+  return e.values;
+}
+
+// Prepare time (fast_node.cc, the recording of n4): computes the kept values
+// for this group and writes them back now, so the first Invoke finds them
+// ready. `params` are n4's (the SUB), `beta` its first operand.
+inline void WarmBeta(const gplan::LnChain& c,
+                     const tflite::ArithmeticParams& params,
+                     const int8_t* beta) {
+  if (beta == nullptr || c.cols < 1 || c.cols > NPU_EW_MAX_COLS) return;
+  fastops::ScaleTables scratch;
+  const fastops::ScaleTables& t_sub =
+      fastkernel::ScaleTablesFor(c.d, params, &scratch);
+  if (&t_sub == &scratch) return;   // not kept: nothing to warm
+  bool* in_ddr = nullptr;
+  int32_t* values = BetaScaled(t_sub, params, beta, c.cols, &in_ddr);
+  if (!*in_ddr) {
+    npu_clean_range(values, sizeof(int32_t) * c.cols);
+    *in_ddr = true;
+  }
+}
+
 // n5: computes the first `rows` rows of Y. `add_params` are n5's own.
 // Returns true when the NPU did it (its row sums of Y are then available).
+// *to_x: in, Y may also go into the X store (npu_lntail_run, to_x); out,
+// it went there.
 inline bool Run(const gplan::LnChain& c, int rows,
-                const tflite::ArithmeticParams& add_params, int8_t* out) {
+                const tflite::ArithmeticParams& add_params, int8_t* out,
+                bool* to_x) {
+  const bool want_x = *to_x;
+  *to_x = false;
+  (void)want_x;
   LnState& st = State();
   st.p[4] = add_params;
   st.key = -1;  // consumed
@@ -280,18 +355,35 @@ inline bool Run(const gplan::LnChain& c, int rows,
     job.stage[k].off_b = k < 3 ? off_b[k] : 0;
   }
   job.out = out;
-  static int32_t beta_scaled[NPU_EW_MAX_COLS];
   if (c.cols <= NPU_EW_MAX_COLS && npu_lntail_supported(job) &&
       ForcedCpu() == 0) {
-    for (int col = 0; col < c.cols; ++col) {
-      beta_scaled[col] = t_sub.t1[static_cast<uint8_t>(st.beta[col])];
+    // (the scratch tables live on the stack: those values are not kept)
+    static int32_t beta_scratch[NPU_EW_MAX_COLS];
+    bool scratch_in_ddr = false;
+    bool* beta_in_ddr = &scratch_in_ddr;
+    int32_t* beta_scaled = beta_scratch;
+    if (&t_sub != &scratch_sub) {
+      beta_scaled = BetaScaled(t_sub, st.p[3], st.beta, c.cols, &beta_in_ddr);
+    } else {
+      for (int col = 0; col < c.cols; ++col) {
+        beta_scaled[col] = t_sub.t1[static_cast<uint8_t>(st.beta[col])];
+      }
+    }
+    // written back once; the CPU does not write the kept values again
+    if (*beta_in_ddr) {
+      npu_promise_in_ddr(beta_scaled);
+    } else if (&t_sub != &scratch_sub) {
+      npu_clean_range(beta_scaled, sizeof(int32_t) * c.cols);
+      *beta_in_ddr = true;
+      npu_promise_in_ddr(beta_scaled);
     }
     job.beta_scaled = beta_scaled;
 #if LN_CHAIN_VERIFY
     Verify(c, rows, st, job, t_sub, t_add, out);
     return false;
 #else
-    npu_lntail_run(job);
+    *to_x = want_x && npu_lntail_to_x_supported(job);
+    npu_lntail_run(job, *to_x);
     return true;
 #endif
   }

@@ -90,6 +90,11 @@ int row_source_tensor = -1;
 int ystore_tensor = -1;
 int xstore_tensor = -1;
 NpuFcJob xstore_job;                   // to compute it again (fallback)
+int xcopy_tensor = -1;                 // SetXCopy
+int xcopy_rows = 0;
+int xcopy_cols = 0;
+int xcopy_base = 0;
+uint32_t xcopy_job = 0;                // npu_job_counter() it is good for
 int ystore_rows = 0;
 int ystore_cols = 0;
 bool ystore_deferred = false;          // SetYStoreDeferred: not run yet
@@ -165,6 +170,7 @@ void Reset() {
   row_source_tensor = -1;
   ystore_tensor = -1;
   xstore_tensor = -1;
+  xcopy_tensor = -1;
   fastnode::Reset();
 }
 
@@ -854,6 +860,7 @@ void ResetForm(int tensor) {
   if (row_source_tensor == tensor) row_source_tensor = -1;
   if (ystore_tensor == tensor) ystore_tensor = -1;
   if (xstore_tensor == tensor) xstore_tensor = -1;
+  if (xcopy_tensor == tensor) xcopy_tensor = -1;
 }
 
 void FreshOutput(int tensor, bool is_virtual) {
@@ -951,6 +958,35 @@ void XStoreShape(int* rows, int* cols) {
 }
 void ConsumeXStore(int tensor) {
   if (xstore_tensor == tensor) xstore_tensor = -1;
+}
+
+void SetXCopy(int tensor, int rows, int cols, int base) {
+  if (!InRange(tensor)) return;
+  xcopy_tensor = tensor;
+  xcopy_rows = rows;
+  xcopy_cols = cols;
+  xcopy_base = base;
+#if NPU_ENABLE
+  xcopy_job = *npu_job_counter();
+#endif
+}
+bool XCopy(int tensor, int rows, int cols, int* base) {
+#if NPU_ENABLE
+  if (tensor < 0 || tensor != xcopy_tensor || rows != xcopy_rows ||
+      cols != xcopy_cols || *npu_job_counter() != xcopy_job) {
+    return false;
+  }
+  *base = xcopy_base;
+  return true;
+#else
+  (void)tensor; (void)rows; (void)cols; (void)base;
+  return false;
+#endif
+}
+void KeepXCopy() {
+#if NPU_ENABLE
+  if (xcopy_tensor >= 0) xcopy_job = *npu_job_counter();
+#endif
 }
 
 const RowSource* RowSourceOf(int tensor) {

@@ -24,8 +24,14 @@ module tb_soc (
     output         l_wvalid,  input l_wready,  output [31:0] l_wdata,
     input          l_bvalid,  output l_bready,
     output         l_arvalid, input l_arready, output [31:0] l_araddr,
-    input          l_rvalid,  output l_rready, input [31:0] l_rdata
+    input          l_rvalid,  output l_rready, input [31:0] l_rdata,
+    // profiling (main.cpp, SOC_PROF): the instruction in EX, else in ID,
+    // else the one the front end is handing over
+    output [31:0]  prof_pc
 );
+    assign prof_pc = u_cpu.u_Backend.EX_pc_valid_out ? u_cpu.u_Backend.EX_pc_out
+                   : u_cpu.u_Backend.ID_pc_valid_out ? u_cpu.u_Backend.ID_pc_out
+                   : u_cpu.u_Backend.inst_pc_i;
     wire        ib_rdy, ib_succ, ib_cmpl, ib_req;
     wire [255:0] ib_data;
     wire [31:0] ib_addr;

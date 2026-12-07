@@ -313,8 +313,15 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
       gplan::SetPeriod(out_index, 0);
       NpuPromiseScope promises;
       if (gplan::InDdr(chain.x)) npu_promise_in_ddr(lnchain::RecordedX());
-      if (lnchain::Run(chain, rows, op_params, output->data.int8)) {
+      // Y also into the X store, for the FULLY_CONNECTED layers that read
+      // it, unless the store holds something still to be used.
+      bool x_unused = false;
+      const bool x_free = gplan::XStoreTensor() < 0 &&
+                          gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr;
+      bool to_x = x_free;
+      if (lnchain::Run(chain, rows, op_params, output->data.int8, &to_x)) {
         if (rows == g.rows) gplan::SetInDdr(out_index);
+        if (to_x) gplan::SetXCopy(out_index, rows, g.cols, NPU_LN_X_BASE);
         if (gplan::MeanUse(context, out_index) != 0 &&
             rows <= gplan::kMaxRowSums) {
           // the NPU summed every output row on the side

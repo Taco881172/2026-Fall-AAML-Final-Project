@@ -946,8 +946,56 @@ int NpuLnTailSelfTest(int count) {
       printf("selftest-ln: generated an unsupported job\n");
       return 1;
     }
+    // rev 7: half the jobs also leave y in the X store (block 3); an FC then
+    // reads it there. Before that, a quarter of them load another x into
+    // block 0 with a plain FC, to see that the tail leaves it alone.
+    const bool to_x = NPU_REV >= 7 && (Rng() & 1u) != 0;
+    const int fc_out = 4 * (1 + (int)(Rng() % 8u));
+    const int fc_kind = (int)(Rng() % 3u);   // run / split / column sums
+    const bool pre_x = to_x && (Rng() & 1u) != 0 && cols <= 512;
+    static int8_t fw[32 * 512] __attribute__((aligned(32)));
+    static int8_t px[125 * 512] __attribute__((aligned(32)));
+    static int8_t pre_want[125 * 32];
+    static int8_t fy[125 * 32 + 64] __attribute__((aligned(32)));
+    static int32_t fb[32], fsums[32];
+    NpuFcJob fj;
+    fj.filter = fw;
+    fj.bias = fb;
+    fj.rows = rows;
+    fj.accum_depth = cols;
+    fj.out_depth = fc_out;
+    fj.input_offset = (int32_t)(Rng() % 257u) - 128;
+    fj.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+    fj.output_shift = -(int)(8 + Rng() % 8u);
+    fj.output_offset = (int32_t)(Rng() % 256u) - 128;
+    fj.activation_min = -128;
+    fj.activation_max = 127;
+    for (int i = 0; i < fc_out * cols; ++i) fw[i] = (int8_t)Rng();
+    for (int i = 0; i < fc_out; ++i) fb[i] = (int32_t)(Rng() % 200001u) - 100000;
+    auto fc_ref = [&](const int8_t* xin, int8_t* out) {
+      for (int rr = 0; rr < rows; ++rr) {
+        for (int c = 0; c < fc_out; ++c) {
+          int32_t acc = fb[c];
+          for (int d = 0; d < cols; ++d) {
+            acc += fw[c * cols + d] * (xin[rr * cols + d] + fj.input_offset);
+          }
+          acc = tflite::MultiplyByQuantizedMultiplier(acc, fj.output_multiplier,
+                                                      fj.output_shift);
+          acc += fj.output_offset;
+          acc = acc < -128 ? -128 : acc > 127 ? 127 : acc;
+          out[rr * fc_out + c] = (int8_t)acc;
+        }
+      }
+    };
+    if (pre_x) {
+      for (int i = 0; i < rows * cols; ++i) px[i] = (int8_t)Rng();
+      fj.input = px;
+      fj.output = fy;
+      npu_fc_run(fj);                 // loads px into words 0.. of the store
+      fc_ref(px, pre_want);
+    }
     memset(pool_y, 0x5A, sizeof(pool_y));
-    npu_lntail_run(j);
+    npu_lntail_run(j, to_x);
     const int n = rows * cols;
     const char* what = memcmp(y, want, (size_t)n) != 0 ? "wrong value" : nullptr;
     for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y); ++q) {
@@ -960,6 +1008,43 @@ int NpuLnTailSelfTest(int count) {
       int32_t s = 0;
       for (int c = 0; c < cols; ++c) s += want[i * cols + c];
       if (s != sums[i]) what = "row sums";
+    }
+    if (to_x && what == nullptr) {
+      static int8_t fwant[125 * 32];
+      fc_ref(want, fwant);
+      fj.input = nullptr;
+      fj.output = fy;
+      memset(fy, 0x5A, sizeof(fy));
+      if (fc_kind == 0) {
+        npu_fc_run(fj, false, true, NPU_LN_X_BASE);
+        if (memcmp(fy, fwant, (size_t)rows * fc_out) != 0) what = "FC from X store";
+      } else if (fc_kind == 1 && npu_fc_split_supported(fj, fc_out / 4, 4, fy)) {
+        // heads of depth 4: fy[h][r][d] = out[r][4h + d]
+        npu_fc_run_split(fj, fc_out / 4, 4, fy, false, NPU_LN_X_BASE);
+        for (int h = 0; h < fc_out / 4 && what == nullptr; ++h) {
+          for (int rr = 0; rr < rows; ++rr) {
+            for (int d = 0; d < 4; ++d) {
+              if (fy[(h * rows + rr) * 4 + d] != fwant[rr * fc_out + 4 * h + d]) {
+                what = "split FC from X store";
+              }
+            }
+          }
+        }
+      } else {
+        npu_fc_run_colsums(fj, fsums, NPU_LN_X_BASE);
+        for (int c = 0; c < fc_out && what == nullptr; ++c) {
+          int32_t s = 0;
+          for (int rr = 0; rr < rows; ++rr) s += fwant[rr * fc_out + c];
+          if (s != fsums[c]) what = "column sums from X store";
+        }
+      }
+      if (pre_x && what == nullptr) {
+        memset(fy, 0x5A, sizeof(fy));
+        npu_fc_run(fj, false, true, 0);   // the x loaded before the tail
+        if (memcmp(fy, pre_want, (size_t)rows * fc_out) != 0) {
+          what = "tail overwrote X store block 0";
+        }
+      }
     }
     if (what != nullptr) {
       ++fail;

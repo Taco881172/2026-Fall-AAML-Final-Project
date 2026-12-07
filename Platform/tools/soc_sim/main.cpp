@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <string>
 #include "Vtb_soc.h"
 #include "verilated.h"
@@ -149,10 +150,48 @@ int main(int argc, char** argv) {
   // SOC_SAMPLES=N: stop once N samples are done (trace included)
   const char* ns = getenv("SOC_SAMPLES");
   const int stop_samples = ns != nullptr ? atoi(ns) : 0;
+  // SOC_PROF=<file>: cycles per (sample, node, pc) inside the nodes, using the
+  // entry addresses of OpTracer::BeginInvoke / BeginEvent / EndEvent given in
+  // SOC_PROF_SYMS="invoke begin end" (hex). Only sample SOC_PROF_SAMPLE (1).
+  const char* prof_file = getenv("SOC_PROF");
+  uint32_t a_inv = 0, a_beg = 0, a_end = 0;
+  const int prof_sample = getenv("SOC_PROF_SAMPLE") ? atoi(getenv("SOC_PROF_SAMPLE")) : 1;
+  if (prof_file != nullptr) {
+    const char* syms = getenv("SOC_PROF_SYMS");
+    if (syms == nullptr || sscanf(syms, "%x %x %x", &a_inv, &a_beg, &a_end) != 3) {
+      fprintf(stderr, "SOC_PROF needs SOC_PROF_SYMS\n"); return 2;
+    }
+  }
+  const bool prof_all = getenv("SOC_PROF_ALL") != nullptr;  // debugging: every cycle
+  std::map<uint64_t, uint32_t> prof;   // (node << 32 | pc) -> cycles
+  int p_sample = -1, p_node = -1;
+  bool p_in = false;
+  size_t p_seen = 0, p_case_at = std::string::npos;
+  uint32_t p_last = 0;
   int stage = 0;   // 0: wait SYNC, 1: wait first prompt, 2: wait prompt after the test
   size_t prompts_seen = 0;
   while (cyc < max_cycles) {
     Tick();
+    if (prof_file != nullptr) {
+      // the sample: from the runner's "Running Test Case N" line (UART)
+      if (!out.empty() && out.back() == '\n' && out.size() != p_seen) {
+        p_seen = out.size();
+        const size_t k = out.rfind("Running Test Case ");
+        if (k != std::string::npos && k != p_case_at) {
+          p_case_at = k;
+          p_sample = atoi(out.c_str() + k + 18);
+          p_node = -1;
+          p_in = false;
+        }
+      }
+      const uint32_t pc = t->prof_pc;
+      if (pc != p_last) {
+        if (pc == a_beg) { ++p_node; p_in = true; }
+        else if (pc == a_end) { p_in = false; }
+        p_last = pc;
+      }
+      if ((p_in && p_sample == prof_sample) || prof_all) ++prof[((uint64_t)p_node << 32) | pc];
+    }
     if (stage == 0 && out.find("SYNC") != std::string::npos) { rx.push_back('D'); stage = 1; out.clear(); }
     else if (stage >= 1) {
       size_t p = 0, cnt = 0;
@@ -172,6 +211,13 @@ int main(int argc, char** argv) {
     }
   }
   fflush(stdout);
+  if (prof_file != nullptr) {
+    FILE* pf = fopen(prof_file, "w");
+    for (const auto& e : prof) {
+      fprintf(pf, "%u %08x %u\n", (unsigned)(e.first >> 32), (unsigned)e.first, e.second);
+    }
+    fclose(pf);
+  }
   fprintf(stderr, "\n[soc] stopped after %llu cycles (%s)\n", (unsigned long long)cyc,
           cyc >= max_cycles ? "cycle limit" : "menu prompt after the test");
   delete t;

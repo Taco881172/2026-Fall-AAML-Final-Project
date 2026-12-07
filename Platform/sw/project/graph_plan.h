@@ -210,6 +210,18 @@ int XStoreTensor();                        // -1 = none
 void XStoreShape(int* rows, int* cols);    // rows x cols bytes of x
 void ConsumeXStore(int tensor);            // the next layer has used it
 
+// ---- a tensor that is also in the X store (rev 7) -----------------------------
+// The LayerNorm tail writes its output to memory as usual and the same bytes
+// into the X store (npu_api.h, npu_lntail_run with to_x), rows x cols from
+// word `base`. A FULLY_CONNECTED that reads the tensor as its x uses them
+// there instead of loading x. The copy is good as long as no NPU job has run
+// since it was made (npu_job_counter) other than such FULLY_CONNECTED layers,
+// which only read the X store and say so with KeepXCopy() after their jobs.
+// The tensor stays a normal tensor in every other respect.
+void SetXCopy(int tensor, int rows, int cols, int base);
+bool XCopy(int tensor, int rows, int cols, int* base);
+void KeepXCopy();
+
 // ---- reshape / transpose chains around BATCH_MATMUL -------------------------
 // Split:  FULLY_CONNECTED [N, H*D] -> RESHAPE [1,N,H,D] -> TRANSPOSE(0,2,1,3)
 //         [1,H,N,D] -> BATCH_MATMUL operand.   The FULLY_CONNECTED may write

@@ -251,6 +251,16 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
             NpuPromiseScope promises;
             if (gplan::InDdr(in_index)) npu_promise_in_ddr(in_data);
             *npu_last_fc_output() = nullptr;
+            // x is already in the X store (the LayerNorm tail put it there):
+            // the word it starts at, else -1
+            int x_base = -1;
+            if (NPU_REV >= 7 && rows == batches &&
+                op_params.weights_offset == 0) {
+              int base = 0;
+              if (gplan::XCopy(in_index, batches, accum_depth, &base)) {
+                x_base = base;
+              }
+            }
 #endif
 
             if (has_split && rows == batches &&
@@ -281,7 +291,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                 if (NPU_REV >= 2 && op_params.weights_offset == 0 &&
                     npu_fc_supported(sum_job) &&
                     npu_fc_colsums_supported(sum_job)) {
-                  npu_fc_run_colsums(sum_job, gplan::ColumnSumBuffer());
+                  npu_fc_run_colsums(sum_job, gplan::ColumnSumBuffer(),
+                                     x_base);
+                  if (x_base >= 0) gplan::KeepXCopy();
                   gplan::SetColumnSums(split.end_tensor, out_depth);
                   gplan::SetProvided(split.end_tensor);
                   gplan::SetVirtual(out_index);
@@ -333,7 +345,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                   npu_fc_supported(job) &&
                   npu_fc_split_supported(job, split.heads, split.depth, dst)) {
                 npu_fc_run_split(job, split.heads, split.depth, dst,
-                                 transposed != nullptr);
+                                 transposed != nullptr, x_base);
+                if (x_base >= 0) gplan::KeepXCopy();
                 if (transposed != nullptr) {
                   gplan::SetTransposedReady(split.end_tensor);
                 } else {
@@ -366,7 +379,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.activation_min = op_params.quantized_activation_min;
               job.activation_max = op_params.quantized_activation_max;
               if (npu_fc_supported(job) && npu_fc_to_x_supported(job)) {
-                npu_fc_run_to_x(job);
+                npu_fc_run_to_x(job, x_base >= 0 &&
+                                         x_base == npu_fc_to_x_base(job));
                 gplan::SetVirtual(out_index);
                 gplan::SetXStore(out_index, job);
                 break;
