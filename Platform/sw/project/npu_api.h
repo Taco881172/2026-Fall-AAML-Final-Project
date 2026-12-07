@@ -31,6 +31,8 @@
 //   4  + small memories filled by the NPU from DDR (npu_vec_load_words),
 //        read-ahead on the bus (npu_set_read_ahead); the dot-product engine
 //        is gone (npu_dot is a loop on the CPU)
+//   5  + FC results into the X store (FLAGS.to_x / xblk, X_BASE, OP_YTOX):
+//        a layer's output stays in the NPU as the next layer's x
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -41,7 +43,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 4
+#define NPU_REV 5
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -102,6 +104,7 @@ enum {
 #define NPU_READ_AHEAD (NPU_REV >= 4)
 #endif
 #define NPU_FC_RD_MODE 36
+#define NPU_FC_X_BASE 37   // word offset of x in the X store (rev 5; 0 = normal)
 static inline void npu_set_read_ahead(bool on) {
   cfu_op5(0, NPU_FC_RD_MODE, on ? 1u : 0u);
 }
@@ -111,6 +114,8 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_MAXTRACK 2u  // FC: keep the maximum of every row (attention)
 #define NPU_FLAG_KEEP_Y 4u    // leave the result in the Y store, no write-back
 #define NPU_FLAG_FLAT 8u      // FC: write back channel by channel (transposed)
+#define NPU_FLAG_TO_X 16u     // FC: results into the X store, block FLAGS[6:5]
+#define NPU_FLAG_XBLK(b) ((uint32_t)(b) << 5)
 
 // OP_MODE values.
 enum {
@@ -120,6 +125,7 @@ enum {
   NPU_OP_SQDIFF = 3,
   NPU_OP_MUL = 4,
   NPU_OP_ROWSUM = 5,
+  NPU_OP_YTOX = 9,  // Y store -> X store (rev 5)
 };
 // Where an element-wise operand comes from (SEL_A / SEL_B).
 enum {
@@ -292,9 +298,12 @@ static inline bool npu_fc_supported(const NpuFcJob& j) {
 // keep_y: the result stays in the NPU's Y store and is not written at all
 // (out_depth <= NPU_FC_MAX_OUTC: one block); an element-wise job reads it
 // there (NpuEwJob.store_operand) or npu_ystore_flush() writes it out.
-static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false) {
+// x_in_store: x is already in the X store, put there by npu_fc_run_to_x()
+// (rows x accum_depth, from word 0); j.input is not read.
+static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false,
+                              bool x_in_store = false) {
   const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
-  npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
+  if (!x_in_store) npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
   if (j.bias == nullptr) {
     npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
   }
@@ -325,10 +334,68 @@ static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false) {
     cfu_op5(0, NPU_FC_Y_PTR, j.output + c0);
     cfu_op5(0, NPU_FC_OUTC, outc);
     cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
-    cfu_op6(0, c0 == 0 ? 1 : 0, 0);
+    cfu_op6(0, (c0 == 0 && !x_in_store) ? 1 : 0, 0);
   }
   if (keep_y) cfu_op5(0, NPU_FC_FLAGS, 0);
   *npu_last_fc_output() = keep_y ? nullptr : j.output;
+}
+
+// The output of this layer is the x of the next one and goes nowhere else:
+// leave it in the X store (npu_fc.v, to_x), rows x out_depth from word 0,
+// for npu_fc_run(..., x_in_store = true). Nothing is written to memory.
+// This layer's own x is loaded where the last block of the output will go;
+// the earlier blocks go straight into the store, the last one waits in the
+// Y store until x is no longer needed and is then copied (OP_YTOX).
+static inline bool npu_fc_to_x_supported(const NpuFcJob& j) {
+  return NPU_REV >= 5 && j.accum_depth <= NPU_FC_MAX_OUTC &&
+         j.out_depth <= NPU_FC_MAX_ACCUM;
+}
+static inline void npu_fc_run_to_x(const NpuFcJob& j) {
+  const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
+  const int blocks = (j.out_depth + NPU_FC_MAX_OUTC - 1) / NPU_FC_MAX_OUTC;
+  npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
+  if (j.bias == nullptr) {
+    npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+  }
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+  cfu_op5(0, NPU_FC_W_OFF, 0);
+  cfu_op5(0, NPU_FC_X_SKIP, 0);
+  cfu_op5(0, NPU_FC_X_PTR, j.input);
+  cfu_op5(0, NPU_FC_ROWS, j.rows);
+  cfu_op5(0, NPU_FC_ACCUM, j.accum_depth);
+  cfu_op5(0, NPU_FC_YSTRIDE, j.out_depth);
+  cfu_op5(0, NPU_FC_IN_OFF, j.input_offset);
+  cfu_op5(0, NPU_FC_MULT, j.output_multiplier);
+  cfu_op5(0, NPU_FC_RSHIFT, -j.output_shift);
+  cfu_op5(0, NPU_FC_OUT_OFF, j.output_offset);
+  cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
+  cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
+  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
+  cfu_op5(0, NPU_FC_X_BASE, (uint32_t)(blocks - 1) * (NPU_FC_MAX_OUTC / 4));
+  int last_outc = 0;
+  for (int b = 0; b < blocks; ++b) {
+    const int c0 = b * NPU_FC_MAX_OUTC;
+    const int outc = j.out_depth - c0 < NPU_FC_MAX_OUTC ? j.out_depth - c0
+                                                        : NPU_FC_MAX_OUTC;
+    cfu_op5(0, NPU_FC_FLAGS, b + 1 < blocks
+                                 ? NPU_FLAG_TO_X | NPU_FLAG_XBLK(b)
+                                 : NPU_FLAG_KEEP_Y);
+    cfu_op5(0, NPU_FC_W_PTR, j.filter + (size_t)c0 * j.accum_depth);
+    cfu_op5(0, NPU_FC_B_PTR, bias + (j.bias != nullptr ? c0 : 0));
+    cfu_op5(0, NPU_FC_Y_PTR, j.output + c0);   // (not written)
+    cfu_op5(0, NPU_FC_OUTC, outc);
+    cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
+    cfu_op6(0, b == 0 ? 1 : 0, 0);
+    last_outc = outc;
+  }
+  // the last block, from the Y store to its place (x is not needed any more)
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YTOX);
+  cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_XBLK(blocks - 1));
+  cfu_op5(0, NPU_FC_OUTC, last_outc);
+  cfu_op6(0, 0, 0);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_X_BASE, 0);
+  *npu_last_fc_output() = nullptr;
 }
 
 // Sums the NPU computes on the side (npu_fc.v): the sum of every output row

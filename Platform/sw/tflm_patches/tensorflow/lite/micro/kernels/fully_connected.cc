@@ -196,6 +196,47 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               break;
             }
             gplan::SetPeriod(out_index, 0);
+#if NPU_ENABLE
+            // x is still in the NPU: the layer before left it there
+            // (graph_plan.h, X store).
+            if (gplan::XStoreTensor() == in_index && in_index >= 0 &&
+                rows == batches && !has_split &&
+                op_params.weights_offset == 0) {
+              int x_rows = 0, x_cols = 0;
+              gplan::XStoreShape(&x_rows, &x_cols);
+              NpuFcJob job;
+              job.input = nullptr;
+              job.filter = filter_data;
+              job.bias = bias_data;
+              job.output = out_data;
+              job.rows = batches;
+              job.accum_depth = accum_depth;
+              job.out_depth = out_depth;
+              job.input_offset = op_params.input_offset;
+              job.output_multiplier = op_params.output_multiplier;
+              job.output_shift = op_params.output_shift;
+              job.output_offset = op_params.output_offset;
+              job.activation_min = op_params.quantized_activation_min;
+              job.activation_max = op_params.quantized_activation_max;
+              if (x_rows == batches && x_cols == accum_depth &&
+                  npu_fc_supported(job)) {
+                // also read only by the ADD after it? (Y store, below)
+                const bool keep_y = batches <= NPU_EW_MAX_ROWS &&
+                                    out_depth <= NPU_FC_MAX_OUTC &&
+                                    out_depth <= NPU_EW_MAX_COLS &&
+                                    gplan::YStoreCandidate(context, out_index);
+                npu_fc_run(job, keep_y, /*x_in_store=*/true);
+                gplan::ConsumeXStore(in_index);
+                if (keep_y) {
+                  gplan::SetVirtual(out_index);
+                  gplan::SetYStore(out_index, batches, out_depth);
+                } else {
+                  gplan::SetInDdr(out_index);
+                }
+                break;
+              }
+            }
+#endif  // NPU_ENABLE
             in_data = gplan::FullDataOf(in_index, input);
 #if NPU_ENABLE
             // An input the NPU wrote itself needs no write-back walk.
@@ -297,6 +338,32 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 #endif  // NPU_ENABLE
             }
 #if NPU_ENABLE
+            // Only the x of the FULLY_CONNECTED right after this node: leave
+            // it in the NPU's X store, where that layer reads it (graph_plan.h).
+            if (rows == batches && op_params.weights_offset == 0 &&
+                gplan::XStoreTensor() < 0 &&
+                gplan::XStoreCandidate(context, out_index)) {
+              NpuFcJob job;
+              job.input = in_data;
+              job.filter = filter_data;
+              job.bias = bias_data;
+              job.output = out_data;
+              job.rows = batches;
+              job.accum_depth = accum_depth;
+              job.out_depth = out_depth;
+              job.input_offset = op_params.input_offset;
+              job.output_multiplier = op_params.output_multiplier;
+              job.output_shift = op_params.output_shift;
+              job.output_offset = op_params.output_offset;
+              job.activation_min = op_params.quantized_activation_min;
+              job.activation_max = op_params.quantized_activation_max;
+              if (npu_fc_supported(job) && npu_fc_to_x_supported(job)) {
+                npu_fc_run_to_x(job);
+                gplan::SetVirtual(out_index);
+                gplan::SetXStore(out_index, job);
+                break;
+              }
+            }
             // Read only by the ADD right after this node (a residual
             // connection): leave the result in the NPU, where that ADD reads
             // it (graph_plan.h, Y store).

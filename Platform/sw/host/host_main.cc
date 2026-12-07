@@ -293,6 +293,16 @@ int NpuFcSelfTest(int count) {
       j.accum_depth = 64;
       j.out_depth = 640;
     }
+    if (t == 2 && !SmallJobs()) {  // four blocks (X store chain below)
+      j.rows = 13;
+      j.accum_depth = 16;
+      j.out_depth = 2048;
+    }
+    if (t == 3 && !SmallJobs()) {  // three blocks, the last one partial
+      j.rows = 60;   // (rows x out_depth must fit want[] and pool_y)
+      j.accum_depth = 12;
+      j.out_depth = 1100;
+    }
     int8_t* x = pool_x + 4 * (Rng() % 1024u);
     int8_t* w = pool_w + 4 * (Rng() % 1024u);
     int32_t* b = pool_b + (Rng() % 1024u);
@@ -417,6 +427,77 @@ int NpuFcSelfTest(int count) {
       }
       break;  // one factorisation per job is enough
     }
+#if NPU_REV >= 5
+    // The output as the x of a second layer, kept in the X store
+    // (npu_fc_run_to_x, then npu_fc_run with x_in_store); that layer's
+    // result written out, or kept in the Y store and written by
+    // npu_ystore_flush().
+    if (what == nullptr && npu_fc_to_x_supported(j)) {
+      static int8_t pool_w2[16 * 2048 + 64];
+      static int32_t pool_b2[16];
+      static int8_t want2[125 * 16];
+      NpuFcJob j2 = j;
+      j2.input = nullptr;
+      j2.accum_depth = j.out_depth;
+      j2.out_depth = 4 * (1 + (int)(Rng() % 4u));
+      j2.filter = pool_w2 + 4 * (Rng() % 16u);
+      int8_t* w2 = const_cast<int8_t*>(j2.filter);
+      for (int i = 0; i < j2.out_depth * j2.accum_depth; ++i) w2[i] = (int8_t)Rng();
+      for (int i = 0; i < j2.out_depth; ++i) {
+        pool_b2[i] = (int32_t)(Rng() % 2000001u) - 1000000;
+      }
+      j2.bias = (Rng() & 3u) == 0 ? nullptr : pool_b2;
+      j2.input_offset = (int32_t)(Rng() % 257u) - 128;
+      j2.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      j2.output_shift = -(int)(Rng() % 14u);
+      j2.output_offset = (int32_t)(Rng() % 256u) - 128;
+      j2.activation_min = -128;
+      j2.activation_max = 127;
+      j2.output = y;
+      for (int r = 0; r < j.rows; ++r) {
+        for (int c = 0; c < j2.out_depth; ++c) {
+          int32_t acc = 0;
+          for (int d = 0; d < j2.accum_depth; ++d) {
+            acc += w2[c * j2.accum_depth + d] *
+                   (want[r * j.out_depth + d] + j2.input_offset);
+          }
+          if (j2.bias != nullptr) acc += j2.bias[c];
+          acc = tflite::MultiplyByQuantizedMultiplier(
+              acc, j2.output_multiplier, j2.output_shift);
+          acc += j2.output_offset;
+          if (acc < -128) acc = -128;
+          if (acc > 127) acc = 127;
+          want2[r * j2.out_depth + c] = (int8_t)acc;
+        }
+      }
+      const int n2 = j.rows * j2.out_depth;
+      for (int keep = 0; keep < 2 && what == nullptr; ++keep) {
+        memset(pool_y, 0x5A, sizeof(pool_y));
+        npu_fc_run_to_x(j);
+        for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+          if (*p != 0x5A && what == nullptr) what = "to_x run wrote memory";
+        }
+        if (keep) {
+          npu_fc_run(j2, /*keep_y=*/true, /*x_in_store=*/true);
+          for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+            if (*p != 0x5A && what == nullptr) what = "keep_y run wrote memory";
+          }
+          npu_ystore_flush(y, j.rows, j2.out_depth);
+        } else {
+          npu_fc_run(j2, false, /*x_in_store=*/true);
+        }
+        if (what == nullptr && memcmp(y, want2, (size_t)n2) != 0) {
+          what = keep ? "x from the X store, Y store flushed"
+                      : "x from the X store";
+        }
+        for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+          if ((p < y || p >= y + n2) && *p != 0x5A && what == nullptr) {
+            what = "X store chain wrote outside the output";
+          }
+        }
+      }
+    }
+#endif  // NPU_REV >= 5
     if (what != nullptr) {
       ++fail;
       printf("selftest-fc FAIL (%s): rows=%d accum=%d out=%d\n", what, j.rows,

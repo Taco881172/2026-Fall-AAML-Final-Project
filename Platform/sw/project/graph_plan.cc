@@ -64,6 +64,7 @@ uint8_t in_ddr[kMaxTensors];
 uint8_t consumers_aware[kMaxTensors];
 uint8_t consumers_all_add[kMaxTensors];
 uint8_t ystore_ok[kMaxTensors];        // FC output read only by the next ADD
+uint8_t xstore_ok[kMaxTensors];        // FC output only the next FC's x
 int16_t skip_end_plus1[kMaxTensors];   // RESHAPE/TRANSPOSE output -> chain end
 int16_t merge_end_plus1[kMaxTensors];  // BATCH_MATMUL output -> chain end
 struct Split {
@@ -85,6 +86,8 @@ gplan::RowSource row_source;
 int32_t row_source_index[gplan::kMaxRowSourceRows];
 int row_source_tensor = -1;
 int ystore_tensor = -1;
+int xstore_tensor = -1;
+NpuFcJob xstore_job;                   // to compute it again (fallback)
 int ystore_rows = 0;
 int ystore_cols = 0;
 int32_t column_sums[gplan::kMaxColumnSums];
@@ -139,6 +142,7 @@ void Reset() {
   memset(consumers_aware, 0, sizeof(consumers_aware));
   memset(consumers_all_add, 0, sizeof(consumers_all_add));
   memset(ystore_ok, 0, sizeof(ystore_ok));
+  memset(xstore_ok, 0, sizeof(xstore_ok));
   memset(skip_end_plus1, 0, sizeof(skip_end_plus1));
   memset(merge_end_plus1, 0, sizeof(merge_end_plus1));
   memset(split_role, 0, sizeof(split_role));
@@ -152,6 +156,7 @@ void Reset() {
   row_sums_tensor = -1;
   row_source_tensor = -1;
   ystore_tensor = -1;
+  xstore_tensor = -1;
 }
 
 // A Prepare-time call after a finished plan means a new interpreter is being
@@ -619,6 +624,32 @@ void Finalize(TfLiteContext* context) {
     }
   }
 
+  // ---- FULLY_CONNECTED -> FULLY_CONNECTED kept in the NPU ------------------
+  // The output t of FULLY_CONNECTED node n is the input (x) of node n + 1, a
+  // FULLY_CONNECTED, and nothing else reads it; every row of both outputs is
+  // needed and node n + 1 is not the head of a reshape/transpose chain.
+  for (uint32_t n = 0; n + 1 < ops->size(); ++n) {
+    const tflite::Operator* fc1 = ops->Get(n);
+    const tflite::Operator* fc2 = ops->Get(n + 1);
+    if (code_of(fc1) != tflite::BuiltinOperator_FULLY_CONNECTED ||
+        code_of(fc2) != tflite::BuiltinOperator_FULLY_CONNECTED ||
+        fc1->outputs() == nullptr || fc1->outputs()->size() != 1 ||
+        fc2->inputs() == nullptr || fc2->inputs()->size() < 2 ||
+        fc2->outputs() == nullptr || fc2->outputs()->size() != 1) {
+      continue;
+    }
+    const int t = fc1->outputs()->Get(0);
+    const int y = fc2->outputs()->Get(0);
+    if (!InRange(t) || !InRange(y) || dead[t] || dead[y] ||
+        consumers[t] != 1 || fc2->inputs()->Get(0) != t ||
+        needed[t] != kAll || needed[y] != kAll || !is_int8(t) ||
+        !is_int8(y) || split_role[y].end_plus1 != 0 ||
+        split_role[t].end_plus1 != 0) {
+      continue;
+    }
+    xstore_ok[t] = 1;
+  }
+
   usable = true;
 }
 
@@ -809,6 +840,7 @@ void ResetForm(int tensor) {
   if (row_sums_tensor == tensor) row_sums_tensor = -1;
   if (row_source_tensor == tensor) row_source_tensor = -1;
   if (ystore_tensor == tensor) ystore_tensor = -1;
+  if (xstore_tensor == tensor) xstore_tensor = -1;
 }
 
 bool ConsumersAllAdd(TfLiteContext* context, int tensor) {
@@ -845,6 +877,23 @@ void ConsumeYStore(int tensor) {
   if (ystore_tensor == tensor) ystore_tensor = -1;
 }
 
+bool XStoreCandidate(TfLiteContext* context, int fc_output) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(fc_output) && xstore_ok[fc_output] != 0;
+}
+void SetXStore(int tensor, const NpuFcJob& job) {
+  xstore_tensor = tensor;
+  xstore_job = job;
+}
+int XStoreTensor() { return xstore_tensor; }
+void XStoreShape(int* rows, int* cols) {
+  *rows = xstore_job.rows;
+  *cols = xstore_job.out_depth;
+}
+void ConsumeXStore(int tensor) {
+  if (xstore_tensor == tensor) xstore_tensor = -1;
+}
+
 const RowSource* RowSourceOf(int tensor) {
   return tensor >= 0 && tensor == row_source_tensor ? &row_source : nullptr;
 }
@@ -872,6 +921,22 @@ void FlushYStore(int tensor, const TfLiteEvalTensor* eval) {
   ystore_tensor = -1;
 #if NPU_ENABLE
   npu_ystore_flush(eval->data.int8, ystore_rows, ystore_cols);
+  virtual_now[tensor] = 0;
+  in_ddr[tensor] = 1;
+#else
+  (void)eval;
+#endif
+}
+// The NPU kept `tensor` as the next layer's x, where it cannot be read
+// back: compute it again, into the tensor's own memory. (Its input has not
+// changed: nothing has run since, and this layer wrote nothing.)
+void FlushXStore(int tensor, const TfLiteEvalTensor* eval) {
+  if (tensor < 0 || tensor != xstore_tensor) return;
+  xstore_tensor = -1;
+#if NPU_ENABLE
+  NpuFcJob job = xstore_job;
+  job.output = eval->data.int8;
+  npu_fc_run(job);
   virtual_now[tensor] = 0;
   in_ddr[tensor] = 1;
 #else
@@ -920,6 +985,7 @@ const void* Alias(int tensor) {
 const int8_t* DataOf(int tensor, const TfLiteEvalTensor* eval) {
   CopyRowSource(tensor, eval);
   FlushYStore(tensor, eval);
+  FlushXStore(tensor, eval);
   if (InRange(tensor) && alias_ptr[tensor] != nullptr) {
     return static_cast<const int8_t*>(alias_ptr[tensor]);
   }
@@ -961,6 +1027,10 @@ void MaterializeInputs(TfLiteContext* context, const TfLiteNode* node) {
     if (t >= 0 && t == ystore_tensor) {
       TfLiteEvalTensor* own = context->GetEvalTensor(context, t);
       if (own != nullptr && own->data.data != nullptr) FlushYStore(t, own);
+    }
+    if (t >= 0 && t == xstore_tensor) {
+      TfLiteEvalTensor* own = context->GetEvalTensor(context, t);
+      if (own != nullptr && own->data.data != nullptr) FlushXStore(t, own);
     }
     if (!InRange(t) || (alias_ptr[t] == nullptr && valid_bytes[t] == 0)) {
       continue;

@@ -43,6 +43,8 @@
 #define GRAPH_OPT_ENABLE 1
 #endif
 
+struct NpuFcJob;  // npu_api.h
+
 namespace gplan {
 
 #if GRAPH_OPT_ENABLE
@@ -166,6 +168,20 @@ void SetYStore(int tensor, int rows, int cols);
 int YStoreTensor();                        // -1 = none
 void YStoreShape(int* rows, int* cols);
 void ConsumeYStore(int tensor);            // the ADD has overwritten the store
+
+// ---- a FULLY_CONNECTED result left in the NPU as the next one's x ------------
+// A FULLY_CONNECTED whose output is only the input of the FULLY_CONNECTED
+// right after it may leave that output in the NPU's X store, where the next
+// layer finds its x (npu_api.h, npu_fc_run_to_x / x_in_store); the tensor
+// is then virtual. The store cannot be read back: anything else that asks
+// for the data (DataOf, ..., MaterializeInputs) gets the first layer
+// computed again, normally, from the job kept here. One at a time; nothing
+// may use the NPU between the two nodes.
+bool XStoreCandidate(TfLiteContext* context, int fc_output);
+void SetXStore(int tensor, const ::NpuFcJob& job);
+int XStoreTensor();                        // -1 = none
+void XStoreShape(int* rows, int* cols);    // rows x cols bytes of x
+void ConsumeXStore(int tensor);            // the next layer has used it
 
 // ---- reshape / transpose chains around BATCH_MATMUL -------------------------
 // Split:  FULLY_CONNECTED [N, H*D] -> RESHAPE [1,N,H,D] -> TRANSPOSE(0,2,1,3)
