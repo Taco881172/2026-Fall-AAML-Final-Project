@@ -36,7 +36,13 @@ struct State {
   const int8_t* operand[2];    // memory of the two operands, all heads
   size_t operand_bytes[2];
   bool kept[2];
-  int8_t table[256];
+  // The current table: table_store, or a table that stays where it is
+  // (fast_node.cc keeps them). table_id names its contents: 1 = identity,
+  // 0 = not known, others from NewTableId(); one id is never given to two
+  // different contents.
+  const int8_t* table;
+  uint32_t table_id;
+  int8_t table_store[256];
   tflite::SoftmaxParams softmax;
   const SoftmaxTables* tables;
   // capture / exec bookkeeping
@@ -49,8 +55,9 @@ struct State {
   int merged_stride;
 };
 
-State st;
+State st = {};
 uint8_t virtual_now[kMaxTensors];
+uint32_t last_table_id = 1;
 alignas(64) int8_t keep_buffer[2][kKeepBytes + 64];
 SoftmaxTables table_sets[kTableSets];
 int table_next = 0;
@@ -166,7 +173,9 @@ bool EndCapture(int tensor, const int8_t* operand0, size_t bytes0,
   st.operand_bytes[1] = bytes1;
   st.kept[0] = st.kept[1] = false;
   // Start with the identity table: the pending value is the scores.
-  for (int i = 0; i < 256; ++i) st.table[i] = static_cast<int8_t>(i);
+  for (int i = 0; i < 256; ++i) st.table_store[i] = static_cast<int8_t>(i);
+  st.table = st.table_store;
+  st.table_id = 1;
   st.pending = true;
   st.probs = false;
   st.tensor = tensor;
@@ -193,8 +202,51 @@ void Keep(int which) {
 const int8_t* Table() { return st.table; }
 
 void SetTable(const int8_t* table, int tensor) {
-  memcpy(st.table, table, 256);
+  if (table != st.table_store) memcpy(st.table_store, table, 256);
+  st.table = st.table_store;
+  st.table_id = 0;
   st.tensor = tensor;
+}
+
+uint32_t TableId() { return st.pending ? st.table_id : 0; }
+uint32_t NewTableId() { return ++last_table_id; }
+void AdoptTable(const int8_t* table, uint32_t id) {
+  st.table = table;
+  st.table_id = id;
+}
+
+bool ChainAt(int tensor, uint32_t table_id) {
+  return st.pending && st.tensor == tensor && table_id != 0 &&
+         st.table_id == table_id;
+}
+
+void Step(int tensor, const int8_t* table, uint32_t id) {
+  st.table = table;
+  st.table_id = id;
+  st.tensor = tensor;
+  if (tensor >= 0 && tensor < kMaxTensors) virtual_now[tensor] = 1;
+}
+
+const void* SoftmaxTablesNow() { return st.tables; }
+const void* SoftmaxTablesFor(const tflite::SoftmaxParams& params) {
+  return TablesFor(params);
+}
+
+bool FastSoftmax(int in, int out, const tflite::SoftmaxParams& params,
+                 const void* tables) {
+  if (!st.pending || st.tensor != in || tables == nullptr) return false;
+  const SoftmaxTables* t = static_cast<const SoftmaxTables*>(tables);
+  if (!t->valid || t->input_multiplier != params.input_multiplier ||
+      t->input_left_shift != params.input_left_shift ||
+      t->diff_min != params.diff_min) {
+    return false;  // the slot has been given to other parameters
+  }
+  st.softmax = params;
+  st.tables = t;
+  st.probs = true;
+  st.tensor = out;
+  if (out >= 0 && out < kMaxTensors) virtual_now[out] = 1;
+  return true;
 }
 
 void SetSoftmax(const tflite::SoftmaxParams& params, int tensor) {

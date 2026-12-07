@@ -19,6 +19,7 @@ limitations under the License.
 #include <string.h>
 
 #include "attn_chain.h"
+#include "fast_node.h"
 #include "graph_plan.h"
 
 #include "tensorflow/lite/c/builtin_op_data.h"
@@ -118,6 +119,10 @@ const UniformRow* FindUniformRow(int tensor, int depth) {
 #endif  // GRAPH_OPT_ENABLE
 
 TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  // the same as last time, from a recording (fast_node.h)
+  if (fastnode::Run(node)) return kTfLiteOk;
+#endif
   const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
   TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
 
@@ -140,6 +145,7 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
         attn::SetSoftmax(op_data, out_index);
         attn::MarkVirtual(out_index, true);
         gplan::SetPeriod(out_index, 0);
+        fastnode::RecordAttnSoftmax(out_index, node->inputs->data[0], op_data);
         return kTfLiteOk;
       }
       attn::MaterializeTable(
@@ -167,7 +173,8 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
       // equal values, and so every output element is the same value. Run the
       // real routine on one such row.
       if (p == 1 && depth > 1 && depth <= 1024) {
-        const int8_t value = gplan::PrefixOf(in_index, input, 1)[0];
+        const int8_t* in_data = gplan::PrefixOf(in_index, input, 1);
+        const int8_t value = in_data[0];
         UniformRow fresh;
         const UniformRow* row =
             FindUniformRow(out_index, static_cast<int>(depth));
@@ -195,6 +202,11 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
           } else {
             memset(out, row->value, total);
             gplan::SetPeriod(out_index, 1);
+          }
+          if (in_data == input->data.int8) {
+            fastnode::RecordUniform(out_index, node, 1, &in_index, &input,
+                                    output, row->value, aware,
+                                    static_cast<uint32_t>(total));
           }
           return kTfLiteOk;
         }
@@ -297,6 +309,35 @@ TfLiteStatus SoftmaxPrepareWithTables(TfLiteContext* context,
 #if NPU_ENABLE
     attn::WarmSoftmax(params);
 #endif
+    // What SoftmaxEval will do, where the model alone tells (fast_node.h):
+    // record the tables of an attention chain, or (an input expected to be
+    // one value repeated) write the row of equal outputs.
+    const int in_index = node->inputs->data[0];
+    const int8_t* source;
+    uint32_t source_id;
+    int8_t expected = 0;
+#if NPU_ENABLE
+    const bool chain = fastnode::PlannedTable(in_index, &source, &source_id);
+#else
+    const bool chain = false;
+    (void)source, (void)source_id;
+#endif
+    if (chain) {
+      fastnode::PlanAttnSoftmax(context, node, params);
+    } else if (input->dims != nullptr && input->dims->size >= 1 &&
+               fastnode::ExpectedUniform(in_index, &expected)) {
+      const int depth = input->dims->data[input->dims->size - 1];
+      const UniformRow* row = FindUniformRow(node->outputs->data[0], depth);
+      if (depth > 1 && depth <= 1024 && row != nullptr && row->all_equal) {
+        // (the row does not depend on the value: not checked)
+        const int deps[1] = {0};
+        const uint32_t periods[1] = {1};
+        const int8_t values[1] = {expected};
+        const bool check[1] = {false};
+        fastnode::PlanUniform(context, node, fastnode::kUniformSoftmax, 1, deps,
+                              periods, values, check, row->value);
+      }
+    }
   }
   if (input != nullptr) micro_context->DeallocateTempTfLiteTensor(input);
   if (output != nullptr) micro_context->DeallocateTempTfLiteTensor(output);

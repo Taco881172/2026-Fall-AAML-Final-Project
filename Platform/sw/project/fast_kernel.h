@@ -6,6 +6,7 @@
 
 #include <string.h>
 
+#include "fast_node.h"
 #include "fast_ops.h"
 #include "graph_plan.h"
 #include "npu_api.h"
@@ -121,6 +122,9 @@ inline void WarmScaleTables(int out_index, const tflite::ArithmeticParams& p) {
 // rebuilt when any of that differs.
 inline int OpKind(const fastops::AddLike& f) { return static_cast<int>(f.combine); }
 inline int OpKind(const fastops::MulOp&) { return 100; }
+// The ADD kernel (fast_node.h repeats its single-value path).
+inline bool IsAdd(const fastops::AddLike& f) { return f.combine == fastops::kAdd; }
+inline bool IsAdd(const fastops::MulOp&) { return false; }
 
 struct ScalarLutEntry {
   int tensor;
@@ -421,6 +425,19 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
     int8_t* o = out->data.int8;
     const int n = rows * g.cols;
     for (int i = 0; i < n; ++i) o[i] = lut[static_cast<uint8_t>(in[i])];
+#if GRAPH_OPT_ENABLE
+    // ADD: the same again next time, unless something below changes
+    // (a LUT of the pool, both inputs plain tensors read in place).
+    const int t_var = second ? t1 : t2, t_scalar = second ? t2 : t1;
+    const int8_t* d_scalar = second ? d2 : d1;
+    if (IsAdd(f) && lut != scratch_lut && gplan::PlainTensor(t_var) &&
+        gplan::PlainTensor(t_scalar) &&
+        in == (second ? in1 : in2)->data.int8 &&
+        d_scalar == (second ? in2 : in1)->data.int8) {
+      fastnode::RecordScalarLut(out_index, t_var, second ? in1 : in2,
+                                t_scalar, second ? in2 : in1, out, n, lut);
+    }
+#endif
     return true;
   }
   fastops::Run(g, rows, d1, uniform1, d2, uniform2, out->data.int8, f);

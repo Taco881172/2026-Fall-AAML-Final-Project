@@ -50,6 +50,10 @@ namespace gplan {
 #if GRAPH_OPT_ENABLE
 
 // ---- Prepare time ---------------------------------------------------------
+// Something is being recorded at Prepare (fast_node.h): if the plan was
+// finished, a new interpreter is being set up, so start over (as every
+// declaration below does).
+void NotePrepare();
 // The node producing `output_tensor` always writes `value` everywhere and
 // never reads `ignored_input_tensor`.
 void MarkUniformOutput(int output_tensor, int ignored_input_tensor,
@@ -122,7 +126,17 @@ bool IsVirtual(int tensor);
 // that writes into the tensor.
 void SetInDdr(int tensor);
 bool InDdr(int tensor);
+// ResetForm(), then no period, then (is_virtual) SetVirtual(): what a
+// producer that leaves a plain or a virtual tensor does, in one call
+// (fast_node.h).
+void FreshOutput(int tensor, bool is_virtual);
 // Consumer side.
+// A normal tensor in its own memory with nothing known or standing in for
+// it (no period, no form, no row source, not in the NPU): DataOf() and the
+// like would return its own memory and change nothing.
+bool PlainTensor(int tensor);
+// The same, except that a period or a written prefix (compact) is allowed.
+bool Unformed(int tensor);
 uint32_t ValidBytes(int tensor);   // 0 = all of it, else the leading bytes
 const void* Alias(int tensor);     // nullptr = the tensor's own memory
 // Where the bytes of input `tensor` are (alias or own memory).
@@ -272,6 +286,7 @@ const int kMaxRowSums = 256;
 
 inline void MarkUniformOutput(int, int, int8_t) {}
 inline bool UniformOutput(int, int8_t*) { return false; }
+inline void NotePrepare() {}
 inline bool IsDead(TfLiteContext*, const TfLiteNode*) { return false; }
 inline bool IsDeadTensor(int) { return false; }
 inline void DeclareReadsPrefix(int, int, uint32_t) {}
@@ -301,6 +316,9 @@ inline const int8_t* FullDataOf(int, const TfLiteEvalTensor* eval) {
   return eval->data.int8;
 }
 inline void ResetForm(int) {}
+inline void FreshOutput(int, bool) {}
+inline bool PlainTensor(int) { return true; }
+inline bool Unformed(int) { return true; }
 inline void SetVirtual(int) {}
 inline void SetInDdr(int) {}
 inline bool InDdr(int) { return false; }

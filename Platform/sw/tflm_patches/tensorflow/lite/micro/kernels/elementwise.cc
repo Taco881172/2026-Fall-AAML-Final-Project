@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <cmath>
 
+#include "fast_node.h"
 #include "graph_plan.h"
 
 #include "tensorflow/lite/c/common.h"
@@ -416,11 +417,17 @@ TfLiteStatus RsqrtPrepareWithTable(TfLiteContext* context, TfLiteNode* node) {
   t->multiplier = op->multiplier;
   t->shift = op->shift;
   t->tensor = out_tensor;
+  // RsqrtEval only looks the table up (fast_node.h)
+  fastnode::PlanRsqrt(context, node, t->lut, op->input_offset);
   return kTfLiteOk;
 }
 #endif  // GRAPH_OPT_ENABLE
 
 TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  // the same as last time, from a recording (fast_node.h)
+  if (fastnode::Run(node)) return kTfLiteOk;
+#endif
   const auto* op_data = static_cast<const OpDataAbsRsqrt*>(node->user_data);
   TfLiteType type = op_data->input_type;
   switch (type) {
@@ -446,7 +453,12 @@ TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
         for (; i < n && in[i] >= op_data->input_offset; ++i) {
           out[i] = table->lut[static_cast<uint8_t>(in[i])];
         }
-        if (i == n) return kTfLiteOk;
+        if (i == n) {
+          fastnode::RecordRsqrt(node->outputs->data[0], input, output,
+                                static_cast<int>(n), table->lut,
+                                op_data->input_offset);
+          return kTfLiteOk;
+        }
         // an input the kernel rejects: let the kernel report it
       }
     }

@@ -66,37 +66,47 @@ inline int& ForcedCpu() {
   return forced;
 }
 
+// n1..n4, in two steps (fast_node.cc repeats them from a recording).
+// CanDefer: may the node with this role be deferred now? (Role 1 starts a
+// group; a later role only follows the earlier roles of the same group.)
+inline bool CanDefer(int role, const gplan::LnChain& c) {
+  if (role == 1) return c.rows <= kMaxRows && c.rows * c.cols <= kMaxBytes;
+  const LnState& st = State();
+  return st.key == c.s && st.have == (1 << (role - 1)) - 1;
+}
+// DeferData: record it. d1 / d2 are the data of the node's two inputs.
+inline void DeferData(int role, const gplan::LnChain& c,
+                      const tflite::ArithmeticParams& params,
+                      const int8_t* d1, const int8_t* d2) {
+  LnState& st = State();
+  if (role == 1) {
+    memcpy(st.r, c.r_first ? d1 : d2, static_cast<size_t>(c.rows));
+    st.gamma = c.r_first ? d2 : d1;
+    st.p[0] = params;
+    st.key = c.s;
+    st.have = 1;
+    return;
+  }
+  if (role == 2) {
+    st.x = c.x_first ? d1 : d2;
+  } else if (role == 3) {
+    memcpy(st.mean, c.mean_first ? d1 : d2, static_cast<size_t>(c.rows));
+  } else {
+    st.beta = d1;
+  }
+  st.p[role - 1] = params;
+  st.have |= 1 << (role - 1);
+}
+
 // n1..n4. `role` is 1..4. Returns true when the node is deferred (its output
 // is then not computed); false means: run the node normally.
 inline bool Defer(int role, const gplan::LnChain& c,
                   const tflite::ArithmeticParams& params,
                   const TfLiteEvalTensor* input1,
                   const TfLiteEvalTensor* input2) {
-  LnState& st = State();
-  if (role == 1) {
-    st.key = -1;
-    if (c.rows > kMaxRows || c.rows * c.cols > kMaxBytes) return false;
-    const TfLiteEvalTensor* r = c.r_first ? input1 : input2;
-    const TfLiteEvalTensor* g = c.r_first ? input2 : input1;
-    memcpy(st.r, r->data.int8, static_cast<size_t>(c.rows));
-    st.gamma = g->data.int8;
-    st.p[0] = params;
-    st.key = c.s;
-    st.have = 1;
-    return true;
-  }
-  // later stages only follow a recorded first stage of the same group
-  if (st.key != c.s || st.have != (1 << (role - 1)) - 1) return false;
-  if (role == 2) {
-    st.x = (c.x_first ? input1 : input2)->data.int8;
-  } else if (role == 3) {
-    memcpy(st.mean, (c.mean_first ? input1 : input2)->data.int8,
-           static_cast<size_t>(c.rows));
-  } else {
-    st.beta = input1->data.int8;
-  }
-  st.p[role - 1] = params;
-  st.have |= 1 << (role - 1);
+  if (role == 1) State().key = -1;
+  if (!CanDefer(role, c)) return false;
+  DeferData(role, c, params, input1->data.int8, input2->data.int8);
   return true;
 }
 

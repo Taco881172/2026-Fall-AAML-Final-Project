@@ -19,6 +19,7 @@ limitations under the License.
 #include <string.h>
 
 #include "attn_chain.h"
+#include "fast_node.h"
 #include "graph_plan.h"
 #include "npu_api.h"
 
@@ -406,6 +407,13 @@ TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
                                op_data->rhs_transposed_tensor->data.data,
                                static_cast<size_t>(NumElements(rhs_data)));
   }
+#if NPU_ENABLE
+  // The output may start an attention chain (fast_node.h): the nodes after
+  // it can work out their tables now.
+  if (status == kTfLiteOk && output->type == kTfLiteInt8) {
+    fastnode::PlanChainStart(node->outputs->data[0]);
+  }
+#endif
 #endif  // GRAPH_OPT_ENABLE
   return status;
 }

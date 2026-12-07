@@ -17,6 +17,7 @@ limitations under the License.
 
 #include "attn_chain.h"
 #include "fast_kernel.h"
+#include "fast_node.h"
 #include "ln_chain.h"
 #include "graph_plan.h"
 
@@ -64,24 +65,35 @@ void EvalAdd(TfLiteContext* context, TfLiteNode* node, TfLiteAddParams* params,
 // only broadcast along leading dimensions (a per-column vector or a scalar):
 // the result repeats every lcm(p, m) bytes, so compute that block with the
 // same function the normal path uses and replicate it.
-bool TryPeriodicAdd(TfLiteContext* context, const TfLiteNode* node,
-                    const tflite::ArithmeticParams& op_params,
-                    const TfLiteEvalTensor* input1,
-                    const TfLiteEvalTensor* input2, TfLiteEvalTensor* output) {
+//
+// PlanPeriodicAdd decides how, from the shapes and the periods p1 / p2 the
+// two inputs have (0 = none known): which input repeats (x), the block, and
+// the shapes the block is computed with. False: the shortcut does not apply.
+// (Prepare asks it too, with the periods the inputs are expected to have.)
+struct PeriodicAddPlan {
+  int x;
+  size_t block;
+  bool b_uniform;
+  int block_rank;
+  int32_t block_dims[4];
+};
+
+bool PlanPeriodicAdd(const TfLiteEvalTensor* input1,
+                     const TfLiteEvalTensor* input2,
+                     const TfLiteEvalTensor* output, uint32_t p1, uint32_t p2,
+                     PeriodicAddPlan* plan) {
   const size_t total = gplan::NumElements(output->dims);
   for (int x = 0; x < 2; ++x) {  // x: which input is the repeating one
     const TfLiteEvalTensor* a = x == 0 ? input1 : input2;
     const TfLiteEvalTensor* b = x == 0 ? input2 : input1;
-    const int a_index = node->inputs->data[x];
-    const int b_index = node->inputs->data[1 - x];
-    const uint32_t p = gplan::Period(a_index);
+    const uint32_t p = x == 0 ? p1 : p2;
     if (p == 0 || gplan::NumElements(a->dims) != total) continue;
 
     // b's shape, minus leading 1s, must be the trailing dims of the output.
     // A b that holds one repeated value counts as a scalar.
     const TfLiteIntArray* bd = b->dims;
     const TfLiteIntArray* od = output->dims;
-    const bool b_uniform = gplan::Period(b_index) == 1;
+    const bool b_uniform = (x == 0 ? p2 : p1) == 1;
     int skip = 0;
     while (skip < bd->size && (bd->data[skip] == 1 || b_uniform)) ++skip;
     const int b_rank = bd->size - skip;
@@ -103,36 +115,77 @@ bool TryPeriodicAdd(TfLiteContext* context, const TfLiteNode* node,
     const size_t block = (p / g) * m;  // lcm(p, m)
     if (block >= total || total % block != 0) continue;
 
-    int32_t dims[4];
-    dims[0] = static_cast<int32_t>(block / m);
-    for (int i = 0; i < b_rank; ++i) dims[1 + i] = bd->data[skip + i];
-    const RuntimeShape block_shape(b_rank + 1, dims);
-    const int32_t one[1] = {1};
-    const RuntimeShape b_shape =
-        b_uniform ? RuntimeShape(1, one) : tflite::micro::GetTensorShape(b);
-    // Only the first block of a, and b (one value when it is uniform), are
-    // read; the inputs may be compact (graph_plan.h, forms).
-    const int8_t* a_data = gplan::PrefixOf(a_index, a, block);
-    const int8_t* b_data = b_uniform ? gplan::PrefixOf(b_index, b, 1)
-                                     : gplan::FullDataOf(b_index, b);
-    int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
-    if (x == 0) {
-      reference_integer_ops::BroadcastAdd4DSlow(
-          op_params, block_shape, a_data, b_shape, b_data, block_shape, out);
-    } else {
-      reference_integer_ops::BroadcastAdd4DSlow(
-          op_params, b_shape, b_data, block_shape, a_data, block_shape, out);
-    }
-    const int out_index = node->outputs->data[kAddOutputTensor];
-    if (gplan::ConsumersAware(context, out_index)) {
-      gplan::SetCompact(out_index, static_cast<uint32_t>(block));
-    } else {
-      gplan::Replicate(out, block, total);
-      gplan::SetPeriod(out_index, static_cast<uint32_t>(block));
-    }
+    plan->x = x;
+    plan->block = block;
+    plan->b_uniform = b_uniform;
+    plan->block_rank = b_rank + 1;
+    plan->block_dims[0] = static_cast<int32_t>(block / m);
+    for (int i = 0; i < b_rank; ++i) plan->block_dims[1 + i] = bd->data[skip + i];
     return true;
   }
   return false;
+}
+
+// The first block of the result, from the first block of a and from b (one
+// value when it is uniform). `b` is the non-repeating input.
+void PeriodicAddBlock(const tflite::ArithmeticParams& op_params,
+                      const PeriodicAddPlan& plan, const TfLiteEvalTensor* b,
+                      const int8_t* a_data, const int8_t* b_data,
+                      int8_t* out) {
+  const RuntimeShape block_shape(plan.block_rank, plan.block_dims);
+  const int32_t one[1] = {1};
+  const RuntimeShape b_shape =
+      plan.b_uniform ? RuntimeShape(1, one) : tflite::micro::GetTensorShape(b);
+  if (plan.x == 0) {
+    reference_integer_ops::BroadcastAdd4DSlow(
+        op_params, block_shape, a_data, b_shape, b_data, block_shape, out);
+  } else {
+    reference_integer_ops::BroadcastAdd4DSlow(
+        op_params, b_shape, b_data, block_shape, a_data, block_shape, out);
+  }
+}
+
+bool TryPeriodicAdd(TfLiteContext* context, const TfLiteNode* node,
+                    const tflite::ArithmeticParams& op_params,
+                    const TfLiteEvalTensor* input1,
+                    const TfLiteEvalTensor* input2, TfLiteEvalTensor* output) {
+  const size_t total = gplan::NumElements(output->dims);
+  PeriodicAddPlan plan;
+  if (!PlanPeriodicAdd(input1, input2, output,
+                       gplan::Period(node->inputs->data[0]),
+                       gplan::Period(node->inputs->data[1]), &plan)) {
+    return false;
+  }
+  const int x = plan.x;
+  const TfLiteEvalTensor* a = x == 0 ? input1 : input2;
+  const TfLiteEvalTensor* b = x == 0 ? input2 : input1;
+  const int a_index = node->inputs->data[x];
+  const int b_index = node->inputs->data[1 - x];
+  const size_t block = plan.block;
+  // Only the first block of a, and b (one value when it is uniform), are
+  // read; the inputs may be compact (graph_plan.h, forms).
+  const int8_t* a_data = gplan::PrefixOf(a_index, a, block);
+  const int8_t* b_data = plan.b_uniform ? gplan::PrefixOf(b_index, b, 1)
+                                        : gplan::FullDataOf(b_index, b);
+  int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
+  PeriodicAddBlock(op_params, plan, b, a_data, b_data, out);
+  const int out_index = node->outputs->data[kAddOutputTensor];
+  const bool aware = gplan::ConsumersAware(context, out_index);
+  if (aware) {
+    gplan::SetCompact(out_index, static_cast<uint32_t>(block));
+  } else {
+    gplan::Replicate(out, block, total);
+    gplan::SetPeriod(out_index, static_cast<uint32_t>(block));
+  }
+  if (block == 1 && a_data == a->data.int8 && b_data == b->data.int8) {
+    // one value from one value of each input: the same next time when
+    // those are (fast_node.h)
+    const int deps[2] = {a_index, b_index};
+    const TfLiteEvalTensor* e_deps[2] = {a, b};
+    fastnode::RecordUniform(out_index, node, 2, deps, e_deps, output, out[0],
+                            aware, static_cast<uint32_t>(total));
+  }
+  return true;
 }
 #endif  // GRAPH_OPT_ENABLE
 
@@ -188,6 +241,8 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
         const int8_t value = other->data.int8[0];
         int8_t table_in[256], table_out[256];
         memcpy(table_in, attn::Table(), 256);
+        const uint32_t source_id = attn::TableId();
+        const bool single = gplan::NumElements(other->dims) == 1;
         // Same table, same value, same parameters as last time: same result
         // (attn_chain.h, CachedStep).
         const int32_t step_key[attn::kStepKeyInts] = {
@@ -210,6 +265,9 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
           attn::SetTable(kept, out_index);
           attn::MarkVirtual(out_index, true);
           gplan::SetPeriod(out_index, 0);
+          fastnode::RecordAttnStep(out_index, node->inputs->data[x],
+                                   other_index, single, other, value, false,
+                                   source_id);
           return kTfLiteOk;
         }
         if (x == 0) {
@@ -223,6 +281,9 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
         attn::SetTable(table_out, out_index);
         attn::MarkVirtual(out_index, true);
         gplan::SetPeriod(out_index, 0);
+        fastnode::RecordAttnStep(out_index, node->inputs->data[x],
+                                 other_index, single, other, value, false,
+                                 source_id);
         return kTfLiteOk;
       }
       // cannot continue the chain: compute this input for real
@@ -353,6 +414,10 @@ void* AddInit(TfLiteContext* context, const char* buffer, size_t length) {
 }
 
 TfLiteStatus AddEval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  // the same as last time, from a recording (fast_node.h)
+  if (fastnode::Run(node)) return kTfLiteOk;
+#endif
   auto* params = reinterpret_cast<TfLiteAddParams*>(node->builtin_data);
 
   TFLITE_DCHECK(node->user_data != nullptr);
@@ -379,6 +444,107 @@ TfLiteStatus AddEval(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
+#if GRAPH_OPT_ENABLE
+namespace {
+// What AddEval will do, worked out now where the model alone tells
+// (fast_node.h): a link of an attention chain, a uniform output, or the
+// table lookup of a constant-scalar ADD. const1 / const2: that input is a
+// constant with one element; lut: that ADD's table (fast_kernel.h,
+// ScalarLutFor) or nullptr.
+void PlanFastAdd(TfLiteContext* context, TfLiteNode* node, bool const1,
+                 bool const2, const int8_t* lut) {
+  const OpDataAdd* data = static_cast<const OpDataAdd*>(node->user_data);
+  const TfLiteEvalTensor* e[2] = {
+      context->GetEvalTensor(context, node->inputs->data[0]),
+      context->GetEvalTensor(context, node->inputs->data[1])};
+  const TfLiteEvalTensor* e_out =
+      context->GetEvalTensor(context, node->outputs->data[0]);
+  if (data == nullptr || e[0] == nullptr || e[1] == nullptr ||
+      e_out == nullptr) {
+    return;
+  }
+  // the parameters as EvalAddQuantized builds them
+  tflite::ArithmeticParams op_params;
+  FillAddParams(data, &op_params);
+  const bool need_broadcast = reference_ops::ProcessBroadcastShapes(
+      tflite::micro::GetTensorShape(e[0]), tflite::micro::GetTensorShape(e[1]),
+      &op_params);
+  // What is known of each input now: a constant single value (no period),
+  // or one value repeated (period 1).
+  const bool is_const[2] = {const1, const2};
+  bool known[2];
+  uint32_t period[2];
+  int8_t value[2];
+  for (int i = 0; i < 2; ++i) {
+    known[i] = true;
+    period[i] = 0;
+    value[i] = 0;
+    if (is_const[i]) {
+      value[i] = e[i]->data.int8[0];
+    } else if (fastnode::ExpectedUniform(node->inputs->data[i], &value[i])) {
+      period[i] = 1;
+    } else {
+      known[i] = false;
+    }
+  }
+#if NPU_ENABLE
+  for (int x = 0; x < 2; ++x) {
+    const int8_t* source;
+    uint32_t source_id;
+    if (!fastnode::PlannedTable(node->inputs->data[x], &source, &source_id)) {
+      continue;
+    }
+    if (!known[1 - x]) return;
+    // the same call as the chain path of EvalAddQuantized
+    const int32_t d256[1] = {256};
+    const int32_t d1[1] = {1};
+    const RuntimeShape s256(1, d256);
+    const RuntimeShape s1(1, d1);
+    const int8_t v = value[1 - x];
+    int8_t table_in[256], table_out[256];
+    memcpy(table_in, source, 256);
+    if (x == 0) {
+      reference_integer_ops::BroadcastAdd4DSlow(op_params, s256, table_in, s1,
+                                                &v, s256, table_out);
+    } else {
+      reference_integer_ops::BroadcastAdd4DSlow(op_params, s1, &v, s256,
+                                                table_in, s256, table_out);
+    }
+    fastnode::PlanAttnStep(context, node, x,
+                           gplan::NumElements(e[1 - x]->dims) == 1, v,
+                           table_out, false);
+    return;
+  }
+#endif
+  if (known[0] && known[1] && need_broadcast) {
+    PeriodicAddPlan plan;
+    if (PlanPeriodicAdd(e[0], e[1], e_out, period[0], period[1], &plan) &&
+        plan.block == 1) {
+      const int a = plan.x, b = 1 - plan.x;
+      int8_t result = 0;
+      PeriodicAddBlock(op_params, plan, e[b], &value[a], &value[b], &result);
+      const int deps[2] = {0, 1};
+      const bool check[2] = {true, true};
+      fastnode::PlanUniform(context, node, fastnode::kUniformAdd, 2, deps,
+                            period, value, check, result);
+      return;
+    }
+  }
+  if (lut != nullptr) {
+    fastops::Geometry g;
+    if (fastkernel::BinarySupported(e[0], e[1], e_out, &g)) {
+      if (const2 && g.kind1 == fastops::kFull && g.kind2 == fastops::kScalar) {
+        fastnode::PlanScalarLut(context, node, 0, lut, g.rows, g.cols);
+      } else if (const1 && g.kind1 == fastops::kScalar &&
+                 g.kind2 == fastops::kFull) {
+        fastnode::PlanScalarLut(context, node, 1, lut, g.rows, g.cols);
+      }
+    }
+  }
+}
+}  // namespace
+#endif  // GRAPH_OPT_ENABLE
+
 TfLiteStatus AddPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(AddPrepare(context, node));
 #if GRAPH_OPT_ENABLE
@@ -400,16 +566,31 @@ TfLiteStatus AddPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
         out->type == kTfLiteInt8) {
       const bool scalar1 = IsConstantTensor(in1) && NumElements(in1) == 1;
       const bool scalar2 = IsConstantTensor(in2) && NumElements(in2) == 1;
+      const int8_t* lut = nullptr;
       if (scalar1 != scalar2) {
         fastops::ScaleTables scratch_tables;
         const fastops::ScaleTables& tables =
             fastkernel::ScaleTablesFor(out_index, op_params, &scratch_tables);
         const fastops::AddLike f = {op_params, tables, fastops::kAdd};
+#if FAST_OPS_SELFCHECK
+        // Host only: Eval may never take its normal path now (fast_node.h),
+        // so check this node's element function here.
+        fastkernel::SelfCheck(
+            "ADD", out_index, f,
+            [&](const int8_t* a, const int8_t* b, int8_t* o, int n) {
+              const int32_t d[1] = {n};
+              const RuntimeShape shape(1, d);
+              reference_integer_ops::Add(op_params, shape, a, shape, b, shape,
+                                         o);
+            });
+#endif
         int8_t scratch_lut[256];
-        fastkernel::ScalarLutFor(
+        lut = fastkernel::ScalarLutFor(
             out_index, f, scalar2 ? in2->data.int8[0] : in1->data.int8[0],
             scalar2, scratch_lut);
+        if (lut == scratch_lut) lut = nullptr;  // not kept: no recording
       }
+      PlanFastAdd(context, node, scalar1, scalar2, lut);
     }
     if (in1 != nullptr) mc->DeallocateTempTfLiteTensor(in1);
     if (in2 != nullptr) mc->DeallocateTempTfLiteTensor(in2);

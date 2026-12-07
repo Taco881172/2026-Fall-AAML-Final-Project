@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/sub.h"
 
 #include "fast_kernel.h"
+#include "fast_node.h"
 #include "ln_chain.h"
 #include "graph_plan.h"
 
@@ -108,6 +109,7 @@ TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
         lnchain::Defer(4, chain, op_params, input1, input2)) {
       gplan::SetPeriod(out_index, 0);
       gplan::SetVirtual(out_index);
+      fastnode::RecordLn(out_index, 4, chain, op_params, input1, input2);
       return kTfLiteOk;
     }
   }
@@ -188,6 +190,10 @@ TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
 }
 
 TfLiteStatus SubEval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  // the same as last time, from a recording (fast_node.h)
+  if (fastnode::Run(node)) return kTfLiteOk;
+#endif
   auto* params = reinterpret_cast<TfLiteSubParams*>(node->builtin_data);
 #if GRAPH_OPT_ENABLE
   if (gplan::IsDead(context, node)) return kTfLiteOk;  // nobody reads it
@@ -227,6 +233,21 @@ TfLiteStatus SubPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
     FillSubParams(static_cast<const OpDataSub*>(node->user_data), &op_params);
     fastkernel::WarmScaleTables(node->outputs->data[kSubOutputTensor],
                                 op_params);
+    // May be n4 of a LayerNorm tail (fast_node.h): its parameters as
+    // EvalSubQuantized builds them; the role is known once the plan is.
+    const TfLiteEvalTensor* e1 =
+        context->GetEvalTensor(context, node->inputs->data[kSubInputTensor1]);
+    const TfLiteEvalTensor* e2 =
+        context->GetEvalTensor(context, node->inputs->data[kSubInputTensor2]);
+    const TfLiteEvalTensor* eo =
+        context->GetEvalTensor(context, node->outputs->data[kSubOutputTensor]);
+    if (e1 != nullptr && e2 != nullptr && eo != nullptr &&
+        eo->type == kTfLiteInt8) {
+      reference_ops::ProcessBroadcastShapes(tflite::micro::GetTensorShape(e1),
+                                            tflite::micro::GetTensorShape(e2),
+                                            &op_params);
+      fastnode::PlanLn(context, node, true, op_params);
+    }
   }
 #endif
   return kTfLiteOk;

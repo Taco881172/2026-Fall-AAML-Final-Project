@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "attn_chain.h"
 #include "fast_kernel.h"
+#include "fast_node.h"
 #include "ln_chain.h"
 #include "graph_plan.h"
 
@@ -120,16 +121,87 @@ void FillMulParams(const OpDataMul* data, tflite::ArithmeticParams* op_params) {
 }  // namespace
 #endif  // GRAPH_OPT_ENABLE
 
+#if GRAPH_OPT_ENABLE
+namespace {
+// What MulEval will do, worked out now where the model alone tells
+// (fast_node.h): a uniform output, a link of an attention chain, or a
+// LayerNorm tail node (its role is known once the plan is finished).
+void PlanFastMul(TfLiteContext* context, TfLiteNode* node) {
+  const OpDataMul* data = static_cast<const OpDataMul*>(node->user_data);
+  if (data == nullptr || node->inputs->size != 2) return;
+  const int out = node->outputs->data[kMulOutputTensor];
+  const TfLiteEvalTensor* e_in[2] = {
+      context->GetEvalTensor(context, node->inputs->data[0]),
+      context->GetEvalTensor(context, node->inputs->data[1])};
+  const TfLiteEvalTensor* e_out = context->GetEvalTensor(context, out);
+  if (e_in[0] == nullptr || e_in[1] == nullptr || e_out == nullptr ||
+      e_out->type != kTfLiteInt8 || e_in[0]->type != kTfLiteInt8 ||
+      e_in[1]->type != kTfLiteInt8) {
+    return;
+  }
+  int8_t value = 0;
+  if (gplan::UniformOutput(out, &value)) {
+    fastnode::PlanUniform(context, node, fastnode::kUniformMul, 0, nullptr,
+                          nullptr, nullptr, nullptr, value);
+    return;
+  }
+#if NPU_ENABLE
+  for (int x = 0; x < 2; ++x) {
+    const int8_t* source;
+    uint32_t source_id;
+    if (!fastnode::PlannedTable(node->inputs->data[x], &source, &source_id)) {
+      continue;
+    }
+    // the other input must be one value, known now: a constant
+    MicroContext* mc = GetMicroContext(context);
+    TfLiteTensor* t_other = mc->AllocateTempInputTensor(node, 1 - x);
+    const bool known = t_other != nullptr &&
+                       t_other->allocation_type == kTfLiteMmapRo &&
+                       gplan::NumElements(t_other->dims) == 1;
+    if (t_other != nullptr) mc->DeallocateTempTfLiteTensor(t_other);
+    if (!known) return;
+    // the same call as MulEval's chain path, on the planned table
+    const TfLiteEvalTensor* other = e_in[1 - x];
+    struct {
+      int size;
+      int data[1];
+    } dims256 = {1, {256}};
+    int8_t table_in[256], table_out[256];
+    memcpy(table_in, source, 256);
+    TfLiteEvalTensor t_in = {}, t_out = {};
+    t_in.data.int8 = table_in;
+    t_out.data.int8 = table_out;
+    t_in.dims = t_out.dims = reinterpret_cast<TfLiteIntArray*>(&dims256);
+    t_in.type = t_out.type = kTfLiteInt8;
+    EvalMulQuantizedReference(context, node, data, x == 0 ? &t_in : other,
+                              x == 0 ? other : &t_in, &t_out);
+    fastnode::PlanAttnStep(context, node, x, true, other->data.int8[0],
+                           table_out, true);
+    return;
+  }
+#endif
+  tflite::ArithmeticParams op_params;
+  FillMulParams(data, &op_params);
+  fastnode::PlanLn(context, node, false, op_params);
+}
+}  // namespace
+#endif  // GRAPH_OPT_ENABLE
+
 TfLiteStatus MulPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(MulPrepare(context, node));
 #if GRAPH_OPT_ENABLE
   AnalyzeUniformOutput(context, node);
   fastkernel::DeclareBinary(context, node);
+  PlanFastMul(context, node);
 #endif
   return kTfLiteOk;
 }
 
 TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  // the same as last time, from a recording (fast_node.h)
+  if (fastnode::Run(node)) return kTfLiteOk;
+#endif
   TFLITE_DCHECK(node->builtin_data != nullptr);
   auto* params = reinterpret_cast<TfLiteMulParams*>(node->builtin_data);
 
@@ -160,6 +232,7 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
       if (lnchain::Defer(role, chain, op_params, input1, input2)) {
         gplan::SetPeriod(out_index, 0);
         gplan::SetVirtual(out_index);
+        fastnode::RecordLn(out_index, role, chain, op_params, input1, input2);
         return kTfLiteOk;
       }
     }
@@ -187,6 +260,7 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
         } dims256 = {1, {256}};
         int8_t table_in[256], table_out[256];
         memcpy(table_in, attn::Table(), 256);
+        const uint32_t source_id = attn::TableId();
         // Same table, same value, same parameters as last time: same result.
         const int32_t step_key[attn::kStepKeyInts] = {
             x,
@@ -203,6 +277,9 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
           attn::SetTable(kept, out_index);
           attn::MarkVirtual(out_index, true);
           gplan::SetPeriod(out_index, 0);
+          fastnode::RecordAttnStep(out_index, node->inputs->data[x],
+                                   node->inputs->data[1 - x], true, other,
+                                   other->data.int8[0], true, source_id);
           return kTfLiteOk;
         }
         TfLiteEvalTensor t_in = {}, t_out = {};
@@ -216,6 +293,9 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
         attn::SetTable(table_out, out_index);
         attn::MarkVirtual(out_index, true);
         gplan::SetPeriod(out_index, 0);
+        fastnode::RecordAttnStep(out_index, node->inputs->data[x],
+                                 node->inputs->data[1 - x], true, other,
+                                 other->data.int8[0], true, source_id);
         return kTfLiteOk;
       }
       // cannot continue the chain: compute this input for real
@@ -230,13 +310,18 @@ TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
     const int out_index = node->outputs->data[kMulOutputTensor];
     int8_t value = 0;
     if (output->type == kTfLiteInt8 && gplan::UniformOutput(out_index, &value)) {
-      if (gplan::ConsumersAware(context, out_index)) {
+      const bool aware = gplan::ConsumersAware(context, out_index);
+      const uint32_t total =
+          static_cast<uint32_t>(gplan::NumElements(output->dims));
+      if (aware) {
         output->data.int8[0] = value;      // one value says it all
         gplan::SetCompact(out_index, 1);
       } else {
-        memset(output->data.int8, value, gplan::NumElements(output->dims));
+        memset(output->data.int8, value, total);
         gplan::SetPeriod(out_index, 1);
       }
+      fastnode::RecordUniform(out_index, node, 0, nullptr, nullptr, output,
+                              value, aware, total);
       return kTfLiteOk;
     }
     gplan::SetPeriod(out_index, 0);

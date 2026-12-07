@@ -65,6 +65,26 @@ const int8_t* Table();
 // Replace the table and move the pending value to `tensor`.
 void SetTable(const int8_t* table, int tensor);
 
+// ---- repeating a link from the previous Invoke (fast_node.h) ---------------
+// Every table the chain holds has an id that names its contents (TableId(),
+// 0 = not known). A MUL / ADD link that turned table `id` into table T last
+// time turns it into T again: same node, same parameters, same single value.
+uint32_t TableId();
+uint32_t NewTableId();
+// The current table is now `table` (which must stay where it is until the
+// chain ends), with contents named `id`.
+void AdoptTable(const int8_t* table, uint32_t id);
+// The pending value stands for `tensor` and its table is `table_id` (not 0).
+bool ChainAt(int tensor, uint32_t table_id);
+// The link: the pending value moves to `tensor` (virtual) through `table`.
+void Step(int tensor, const int8_t* table, uint32_t id);
+// SOFTMAX: SetSoftmax() with tables found by an earlier one (still valid
+// for `params` is checked), provided the value pending is `in`.
+const void* SoftmaxTablesNow();
+const void* SoftmaxTablesFor(const tflite::SoftmaxParams& params);
+bool FastSoftmax(int in, int out, const tflite::SoftmaxParams& params,
+                 const void* tables);
+
 // The table a MUL / ADD of the chain makes depends only on the table it
 // starts from, the single value of its other operand and the node's own
 // parameters. `key` holds those last two (kStepKeyInts values, unused ones

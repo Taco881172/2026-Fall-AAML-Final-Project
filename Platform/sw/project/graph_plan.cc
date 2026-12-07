@@ -6,6 +6,8 @@
 
 #if GRAPH_OPT_ENABLE
 
+#include "fast_node.h"
+
 #ifdef GPLAN_TRACE
 #include <stdio.h>
 #endif
@@ -157,6 +159,7 @@ void Reset() {
   row_source_tensor = -1;
   ystore_tensor = -1;
   xstore_tensor = -1;
+  fastnode::Reset();
 }
 
 // A Prepare-time call after a finished plan means a new interpreter is being
@@ -651,11 +654,15 @@ void Finalize(TfLiteContext* context) {
   }
 
   usable = true;
+  // the recordings made at Prepare can be completed now (fast_node.h)
+  fastnode::PlanFinished(context);
 }
 
 }  // namespace
 
 namespace gplan {
+
+void NotePrepare() { BeginDeclaration(); }
 
 void MarkUniformOutput(int output_tensor, int ignored_input_tensor,
                        int8_t value) {
@@ -841,6 +848,26 @@ void ResetForm(int tensor) {
   if (row_source_tensor == tensor) row_source_tensor = -1;
   if (ystore_tensor == tensor) ystore_tensor = -1;
   if (xstore_tensor == tensor) xstore_tensor = -1;
+}
+
+void FreshOutput(int tensor, bool is_virtual) {
+  ResetForm(tensor);
+  if (!InRange(tensor)) return;
+  period[tensor] = 0;
+  if (is_virtual) virtual_now[tensor] = 1;
+}
+
+bool PlainTensor(int tensor) {
+  return InRange(tensor) && period[tensor] == 0 && valid_bytes[tensor] == 0 &&
+         alias_ptr[tensor] == nullptr && virtual_now[tensor] == 0 &&
+         tensor != row_source_tensor && tensor != ystore_tensor &&
+         tensor != xstore_tensor;
+}
+
+bool Unformed(int tensor) {
+  return InRange(tensor) && alias_ptr[tensor] == nullptr &&
+         virtual_now[tensor] == 0 && tensor != row_source_tensor &&
+         tensor != ystore_tensor && tensor != xstore_tensor;
 }
 
 bool ConsumersAllAdd(TfLiteContext* context, int tensor) {
