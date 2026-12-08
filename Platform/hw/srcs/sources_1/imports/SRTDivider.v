@@ -70,18 +70,42 @@ module SRTDivider (
     wire d_zero;
     wire d_one;
 
-    assign q_out = r_pos_q_o[20] - r_neg_q_o[20];
-    assign r_out = (r_r_1_o[20][65:32] + r_r_2_o[20][65:32]) >>> r_shift_o[20];
-    assign d_zero = ~(|r_d_o[20]);
-    assign d_one = (r_shift_o[20] == 5'd31); // |divisor| == 1: initial r ~ d breaks SRT bound r <= 2/3 d, bypass
+    // One more register stage after the last iteration (80 MHz): the final
+    // add/shift and the sign fix-up below were three carry chains in one
+    // cycle on the way to EX/MEM. The result comes one cycle later.
+    wire [31:0] q_out_c = r_pos_q_o[20] - r_neg_q_o[20];
+    wire [33:0] r_out_c = (r_r_1_o[20][65:32] + r_r_2_o[20][65:32]) >>> r_shift_o[20];
+    reg  [31:0] q_out_q;
+    reg  [33:0] r_out_q;
+    reg  [31:0] r_in_q;
+    reg         d_zero_q, d_one_q, r_sign_q, d_sign_q, unsign_q, rem_q, done_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) done_q <= 1'b0;
+        else        done_q <= r_start_o[20];
+    end
+    always @(posedge clk) begin
+        q_out_q  <= q_out_c;
+        r_out_q  <= r_out_c;
+        r_in_q   <= r_r_o[20];
+        d_zero_q <= ~(|r_d_o[20]);
+        d_one_q  <= (r_shift_o[20] == 5'd31); // |divisor| == 1: initial r ~ d breaks SRT bound r <= 2/3 d, bypass
+        r_sign_q <= r_r_sign_o[20];
+        d_sign_q <= r_d_sign_o[20];
+        unsign_q <= r_unsign_o[20];
+        rem_q    <= r_rem_o[20];
+    end
+    assign q_out = q_out_q;
+    assign r_out = r_out_q;
+    assign d_zero = d_zero_q;
+    assign d_one = d_one_q;
 
     assign quotient = d_zero ? -1 :
-                      d_one  ? (r_d_sign_o[20] & (~r_unsign_o[20]) ? -r_r_o[20] : r_r_o[20]) :
-                      (r_r_sign_o[20] ^ r_d_sign_o[20]) & (~r_unsign_o[20]) ? -q_out : q_out; // divide by 0: q = -1
-    assign remain = d_zero ? r_r_o[20] : d_one ? 32'b0 : r_r_sign_o[20] & (~r_unsign_o[20]) ? -r_out[31:0] : r_out[31:0]; // divide by 0: r = r_input
+                      d_one  ? (d_sign_q & (~unsign_q) ? -r_in_q : r_in_q) :
+                      (r_sign_q ^ d_sign_q) & (~unsign_q) ? -q_out : q_out; // divide by 0: q = -1
+    assign remain = d_zero ? r_in_q : d_one ? 32'b0 : r_sign_q & (~unsign_q) ? -r_out[31:0] : r_out[31:0]; // divide by 0: r = r_input
 
-    assign DIV_out = r_rem_o[20] ? remain : quotient;
-    assign DIV_done = r_start_o[20];
+    assign DIV_out = rem_q ? remain : quotient;
+    assign DIV_done = done_q;
 
     // stage EX0
     DivideLeftShift m_DivideLeftShift(

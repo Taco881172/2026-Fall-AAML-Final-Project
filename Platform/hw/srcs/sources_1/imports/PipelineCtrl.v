@@ -92,6 +92,11 @@ module PipelineCtrl(
     // that redirect_flush drives, so a real flush this cycle forces it low).
     input  wire ras_redirect_valid_i,
 
+    // The registered frontend redirect (Backend_top.v): high on the cycle
+    // after a redirect_flush / RAS redirect, when the frontend has not been
+    // redirected yet. What it hands over then is from the old path.
+    input  wire redirect_q_i,
+
     // ---- frontend handshake ----
     output wire req_inst_o,
 
@@ -181,7 +186,7 @@ assign ras_clear_nf_o =
 // it would just sit frozen and be admitted once the unrelated stall cleared.
 assign pc_en    = ~admit_stall;
 assign ID_en    = (~admit_stall) | redirect_flush;
-assign ID_clear = redirect_flush | ras_redirect_valid_i;
+assign ID_clear = redirect_flush | ras_redirect_valid_i | redirect_q_i;
 
 // EX_MEM_Reg is the EX/MEM boundary register for three cases now, not two:
 //  - hold:   mem_busy_reg_i high -- frozen, same as before (the in-flight mem
@@ -228,6 +233,6 @@ assign WB_clear = 1'b0;
 // squashes it from ever becoming a real instruction, and the frontend's
 // own ibuf_flush_o (driven by the same redirect_valid_o that carries this
 // RAS pulse) discards the rest of the buffer's wrong-path contents anyway.
-assign req_inst_o = inst_rdy_i & ID_en & ~redirect_flush;
+assign req_inst_o = inst_rdy_i & ID_en & ~redirect_flush & ~redirect_q_i;
 
 endmodule

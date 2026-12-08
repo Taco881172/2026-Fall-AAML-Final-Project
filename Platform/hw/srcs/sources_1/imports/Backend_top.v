@@ -176,12 +176,33 @@ wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear
 wire ras_clear, ras_clear_nf;
 wire ras_predict_raw;   // ras_predict_valid without the redirect_flush term
 
-assign redirect_valid_o = redirect_flush | ras_predict_raw;
-assign redirect_pc_o    = redirect_flush
-    ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
-    : ras_predict_pc;
-
-assign invalidate_o = fencei_flush;
+// The frontend gets its redirect (and fence.i's I-cache invalidate) one
+// cycle late, from registers (80 MHz): the branch compare -> redirect_flush
+// cone fanned out to the whole frontend in the same cycle. On the cycle in
+// between the backend squashes whatever the frontend still hands over
+// (PipelineCtrl: redirect_q_i clears ID and blocks the pop); the frontend
+// flushes its queue and in-flight fetch when the registered redirect lands.
+// No redirect can come on that cycle: EX and ID hold bubbles then.
+reg        redirect_q;
+reg [31:0] redirect_pc_q;
+reg        invalidate_q;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        redirect_q   <= 1'b0;
+        invalidate_q <= 1'b0;
+    end else begin
+        redirect_q   <= redirect_flush | ras_predict_raw;
+        invalidate_q <= fencei_flush;
+    end
+end
+always @(posedge clk) begin
+    redirect_pc_q <= redirect_flush
+        ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
+        : ras_predict_pc;
+end
+assign redirect_valid_o = redirect_q;
+assign redirect_pc_o    = redirect_pc_q;
+assign invalidate_o     = invalidate_q;
 
 // fence.i redirects/invalidates the I-cache from EX, but the stored code may still
 // sit dirty in the D-cache: block I-cache refills until MEM's clean_all walk is done.
@@ -214,6 +235,7 @@ PipelineCtrl m_PipelineCtrl(
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     .ras_redirect_valid_i (ras_predict_raw),   // only ORed with redirect_flush
+    .redirect_q_i (redirect_q),
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
