@@ -11,14 +11,6 @@
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
 
-// Debug knobs, set from project.mk (APP_DEFINES). Both default to off.
-#ifndef OP_TRACE
-#define OP_TRACE 0
-#endif
-#if OP_TRACE
-#include "op_tracer.h"
-#endif
-
 extern void reset_profile_state();
 extern void print_profile_summary();
 
@@ -61,23 +53,12 @@ void tflm_run_inference(void) {
   ProjectOpResolver resolver;
   tflm_register_project_ops(&resolver);
 
-#if OP_TRACE
-  OpTracer tracer;  // on the stack: a static would need __dso_handle
-  tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
-                                       sizeof(tensor_arena), nullptr, &tracer);
-#else
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        sizeof(tensor_arena));
-#endif
   if (interpreter.AllocateTensors() != kTfLiteOk) {
     printf("AllocateTensors failed.\n");
     return;
   }
-
-#if OP_TRACE
-  tracer.Attach(model, &interpreter);
-  tracer.set_checksum(OP_TRACE >= 2);
-#endif
 
   TfLiteTensor* input_0 = interpreter.input(0);
   TfLiteTensor* input_1 = interpreter.input(1);
@@ -88,10 +69,7 @@ void tflm_run_inference(void) {
     return;
   }
 
-  size_t sample_count = model_io_sample_count();
-#ifdef RUN_SAMPLES
-  if (sample_count > (size_t)(RUN_SAMPLES)) sample_count = (size_t)(RUN_SAMPLES);
-#endif
+  const size_t sample_count = model_io_sample_count();
   uint64_t total_cycles = 0;
 
   for (size_t sample_index = 0; sample_index < sample_count; ++sample_index) {
@@ -101,9 +79,6 @@ void tflm_run_inference(void) {
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
-    #if OP_TRACE
-      tracer.BeginInvoke();
-    #endif
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -122,13 +97,6 @@ void tflm_run_inference(void) {
         
     model_io_verify_output(output, sample_index);
     print_duration(cycles);
-#if OP_TRACE
-    {
-      char label[16];
-      snprintf(label, sizeof(label), "s%u", (unsigned)sample_index);
-      tracer.Report(label, true);
-    }
-#endif
   }
 
   print_profile_summary();
