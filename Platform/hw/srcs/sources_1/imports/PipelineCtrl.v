@@ -107,7 +107,8 @@ module PipelineCtrl(
     output wire WB_clear,
 
     // RAS-only clear -- see the ras_clear assign below.
-    output wire ras_clear_o
+    output wire ras_clear_o,
+    output wire ras_clear_nf_o   // ras_clear_o without redirect_flush
 );
 
 // EX's own stall: purely "has EX finished the instruction it is holding",
@@ -170,6 +171,8 @@ assign EX_clear = redirect_flush |
 // clear/predict_valid_o/redirect_valid_o cone, which otherwise lands
 // directly on the frontend instruction buffer's wide CE fanout.
 assign ras_clear_o = redirect_flush |
+    (mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
+assign ras_clear_nf_o =
     (mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
 
 // ID_en must also assert on a flush for the usual reason: PipelineRegister's

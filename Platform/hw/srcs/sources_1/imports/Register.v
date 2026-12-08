@@ -13,12 +13,21 @@ module Register #(parameter sp_init = 65536) (
     output [31:0] rd_data2_o
 );
     reg [31:0] regs [0:31];
+
+    // Own copy of the reset, released on the falling edge the registers use
+    // (75 MHz): its release reaches them a full cycle later instead of half a
+    // cycle after the CPU reset register.
+    (* max_fanout = 300 *) reg rf_rst_n;
+    always @(negedge clk, negedge rst_n) begin
+        if (~rst_n) rf_rst_n <= 1'b0;
+        else        rf_rst_n <= 1'b1;
+    end
     
     assign rd_data1_o = regs[rs1];
     assign rd_data2_o = regs[rs2];
 
-    always @(negedge clk, negedge rst_n) begin
-        if(~rst_n) begin
+    always @(negedge clk, negedge rf_rst_n) begin
+        if(~rf_rst_n) begin
             regs[0] <= 0; regs[1] <= 0; regs[2] <= sp_init; regs[3] <= 0;
             regs[4] <= 0; regs[5] <= 0; regs[6] <= 0; regs[7] <= 0;
             regs[8] <= 0; regs[9] <= 0; regs[10] <= 0; regs[11] <= 0;

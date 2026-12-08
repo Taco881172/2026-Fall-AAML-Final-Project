@@ -27,6 +27,8 @@ module data_block32B(
     input [3:0]mask,
     input [8:0]index,
     input [2:0]word_offset, 
+    input [8:0]wr_index,     // cpu_wr: the (registered) store's set and word
+    input [2:0]wr_offset,
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
     output [31:0]cpu_data_o,
@@ -34,7 +36,10 @@ module data_block32B(
     );
     
     // parameter definition //
-    wire [7:0] word_ena = (1 << word_offset);
+    wire [7:0] word_ena = (1 << wr_offset);
+    // cpu_wr is the store registered the cycle before (dcache_pro); mem_wr
+    // (a refill) never comes on the same cycle and writes at index.
+    wire [8:0] waddr = cpu_wr ? wr_index : index;
     wire [31:0] word_o [0:7];
     reg  [3:0] wea [0:7];
     reg [31:0] data_i[0:7];
@@ -63,7 +68,7 @@ module data_block32B(
             ) b (
                 .clk(clk), 
                 .we(wea[j]), 
-                .waddr(index), 
+                .waddr(waddr), 
                 .din(data_i[j]), 
                 .raddr(index), 
                 .dout(word_o[j])

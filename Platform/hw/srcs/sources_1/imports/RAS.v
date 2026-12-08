@@ -31,6 +31,8 @@ module RAS #(
     input  wire        rst_n,
     input  wire        en,
     input  wire        clear,
+    // clear without its redirect_flush term (75 MHz): only for predict_raw_o
+    input  wire        clear_nf,
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -39,7 +41,13 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
-    output wire [31:0] predict_pc_o
+    output wire [31:0] predict_pc_o,
+    // predict_valid_o without the redirect_flush term: equal to it whenever
+    // redirect_flush is 0. Wherever it is ORed with redirect_flush (the
+    // frontend redirect, ID_clear) the two are interchangeable, and this one
+    // keeps the branch-compare -> redirect_flush -> clear depth off the
+    // frontend's redirect path.
+    output wire        predict_raw_o
 );
 
 localparam PTR_W = $clog2(DEPTH + 1);
@@ -59,6 +67,7 @@ wire fire = en & ~clear;
 
 assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
 assign predict_pc_o    = stack[sp - 1'b1];
+assign predict_raw_o   = en & ~clear_nf & is_return & (sp != {PTR_W{1'b0}});
 
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin

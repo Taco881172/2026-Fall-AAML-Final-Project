@@ -1296,61 +1296,71 @@ module npu_fc #(
     // ------------------------------------------------------------------
     // OP_MEAN: out[r] = (number of thresholds <= rsum[r]) - 128, r < rows,
     // the 255 non-decreasing thresholds in tab3 (index 255 is never read).
-    // Eight steps of a binary search per row, two cycles each (tab3 is read
-    // synchronously). The bytes go to row 127 of the Y store and are then
-    // written back as ceil(rows / 4) words at Y_PTR.
+    // Eight steps of a binary search per row. tab3 is read synchronously, so
+    // a step takes two cycles (address, compare); two searches (contexts 0
+    // and 1, each on its own row) take turns: every cycle tab3 is addressed
+    // for context mn_a and context !mn_a compares the word it asked for the
+    // cycle before. About 8 cycles per row. A context that is empty, or has
+    // just finished a row, takes the next row in its compare slot (row sums
+    // have one read port: one load per cycle). The bytes go to row 127 of
+    // the Y store and are then written back as ceil(rows / 4) words at Y_PTR.
     // ------------------------------------------------------------------
-    localparam M_LOAD = 2'd0, M_ADDR = 2'd1, M_CMP = 2'd2, M_END = 2'd3;
-    reg  [1:0]  mn_st;
-    reg  [6:0]  mn_r;
-    reg  [7:0]  mn_pos;
-    reg  [2:0]  mn_bit;
-    reg signed [31:0] mn_sum;
+    reg         mn_a;                 // context addressing tab3 this cycle
+    reg  [1:0]  mn_busy;
+    reg  [6:0]  mn_r;                 // next row to start
+    reg  [6:0]  mn_row [0:1];
+    reg  [7:0]  mn_pos [0:1];
+    reg  [2:0]  mn_bit [0:1];
+    reg signed [31:0] mn_sum [0:1];
     reg         mn_we;
     reg  [6:0]  mn_wr;
     reg  [7:0]  mn_byte;
     reg         mn_done;
-    wire [7:0]  mn_step = 8'd1 << mn_bit;
-    wire [7:0]  mn_idx  = mn_pos + mn_step - 8'd1;
-    wire        mn_le   = ($signed(tab3_q) <= mn_sum);
-    wire [7:0]  mn_next = mn_pos + (mn_le ? mn_step : 8'd0);
+    wire        mn_c    = !mn_a;      // context comparing this cycle
+    wire [7:0]  mn_idx  = mn_pos[mn_a] + (8'd1 << mn_bit[mn_a]) - 8'd1;
+    wire [7:0]  mn_cstep = 8'd1 << mn_bit[mn_c];
+    wire        mn_le   = ($signed(tab3_q) <= mn_sum[mn_c]);
+    wire [7:0]  mn_next = mn_pos[mn_c] + (mn_le ? mn_cstep : 8'd0);
+    wire        mn_more = ({1'b0, mn_r} < rows);
+    wire        mn_last = mn_busy[mn_c] && (mn_bit[mn_c] == 3'd0);
+    wire        mn_load = mn_more && (!mn_busy[mn_c] || mn_last);
     wire [31:0] rsum_rd = rsum[(state == S_MEAN) ? mn_r : ra_t];
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            mn_st   <= M_LOAD;
+            mn_a    <= 1'b0;
+            mn_busy <= 2'b00;
             mn_we   <= 1'b0;
             mn_done <= 1'b0;
         end else begin
             mn_we   <= 1'b0;
             mn_done <= 1'b0;
             if (state != S_MEAN) begin
-                mn_st <= M_LOAD;
-                mn_r  <= 7'd0;
+                mn_a    <= 1'b1;      // first cycle: context 0 compares (loads)
+                mn_busy <= 2'b00;
+                mn_r    <= 7'd0;
             end else begin
-                case (mn_st)
-                    M_LOAD: begin
-                        mn_sum <= rsum_rd;
-                        mn_pos <= 8'd0;
-                        mn_bit <= 3'd7;
-                        mn_st  <= M_ADDR;
-                    end
-                    M_ADDR: mn_st <= M_CMP;     // tab3[mn_idx] is read now
-                    M_CMP: begin
-                        mn_pos <= mn_next;
-                        if (mn_bit != 3'd0) begin
-                            mn_bit <= mn_bit - 3'd1;
-                            mn_st  <= M_ADDR;
-                        end else begin
-                            mn_we   <= 1'b1;
-                            mn_wr   <= mn_r;
-                            mn_byte <= mn_next ^ 8'h80;
-                            mn_r    <= mn_r + 7'd1;
-                            mn_st   <= ({1'b0, mn_r} + 8'd1 == rows) ? M_END : M_LOAD;
-                        end
-                    end
-                    M_END: mn_done <= !mn_done && !mn_we;   // last byte stored
-                    default: mn_st <= M_LOAD;
-                endcase
+                mn_a <= mn_c;
+                if (mn_busy[mn_c]) begin
+                    mn_pos[mn_c] <= mn_next;
+                    mn_bit[mn_c] <= mn_bit[mn_c] - 3'd1;
+                end
+                if (mn_last) begin
+                    mn_we   <= 1'b1;
+                    mn_wr   <= mn_row[mn_c];
+                    mn_byte <= mn_next ^ 8'h80;
+                    mn_busy[mn_c] <= 1'b0;
+                end
+                if (mn_load) begin
+                    mn_sum[mn_c] <= rsum_rd;
+                    mn_row[mn_c] <= mn_r;
+                    mn_pos[mn_c] <= 8'd0;
+                    mn_bit[mn_c] <= 3'd7;
+                    mn_busy[mn_c] <= 1'b1;
+                    mn_r <= mn_r + 7'd1;
+                end
+                // every row started and finished, its byte stored
+                if (!mn_more && mn_busy == 2'b00 && !mn_we)
+                    mn_done <= !mn_done;
             end
         end
     end

@@ -71,6 +71,17 @@ module CPU(
     output        npu_dcache_done
 );
 
+    // Local reset (75 MHz): asserted with rst_n, released one cycle later.
+    // The reset from the block design reached thousands of CPU flip-flops
+    // across the chip and its release missed timing (the register file, on
+    // the falling edge, had half a cycle). max_fanout lets synthesis
+    // replicate this register next to its loads.
+    (* max_fanout = 300 *) reg cpu_rst_n;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) cpu_rst_n <= 1'b0;
+        else        cpu_rst_n <= 1'b1;
+    end
+
     wire        cpu_req_inst;
     wire        cpu_inst_rdy;
     wire [31:0] cpu_inst_pc;
@@ -94,7 +105,7 @@ module CPU(
 
     Frontend_top u_Frontend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (cpu_rst_n),
 
         .redirect_valid_i (cpu_redirect_valid),
         .redirect_pc_i    (cpu_redirect_pc),
@@ -123,7 +134,7 @@ module CPU(
 
     Backend_top u_Backend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (cpu_rst_n),
 
         .inst_rdy_i       (cpu_inst_rdy),
         .inst_pc_i        (cpu_inst_pc),

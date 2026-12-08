@@ -173,9 +173,10 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
-wire ras_clear;
+wire ras_clear, ras_clear_nf;
+wire ras_predict_raw;   // ras_predict_valid without the redirect_flush term
 
-assign redirect_valid_o = redirect_flush | ras_predict_valid;
+assign redirect_valid_o = redirect_flush | ras_predict_raw;
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
     : ras_predict_pc;
@@ -212,7 +213,7 @@ PipelineCtrl m_PipelineCtrl(
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
-    .ras_redirect_valid_i (ras_predict_valid),
+    .ras_redirect_valid_i (ras_predict_raw),   // only ORed with redirect_flush
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
@@ -220,7 +221,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear)
+    .ras_clear_o (ras_clear), .ras_clear_nf_o (ras_clear_nf)
 );
 
 wire        ID_pc_valid_out;
@@ -256,11 +257,12 @@ Decode m_ID(
 // execution result, since EX_jalr_mispredicted's fallback still applies).
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (ras_clear),
+    .en         (EX_en), .clear      (ras_clear), .clear_nf (ras_clear_nf),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
-    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
+    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc),
+    .predict_raw_o   (ras_predict_raw)
 );
 
 // Prediction metadata follows the same enables and clears as the instruction

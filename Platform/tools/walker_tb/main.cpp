@@ -82,6 +82,32 @@ static uint32_t Cpu(bool wr, uint32_t a, uint32_t d) {
   Tick();
   return q;
 }
+// A store, then on the very cycle it completes (a hit: the cache is ready
+// again) a second access to the same line: the store reaches the data RAM
+// one cycle late (dcache_pro st_*), so this read needs the RAM's bypass.
+static uint64_t b2b_hits = 0;
+static void CpuBackToBack(uint32_t a, uint32_t d, uint32_t a2, bool wr2, uint32_t d2) {
+  int g = 0;
+  while (!t->dc_rdy) { Tick(); if (++g > 10000) Fail("cache never ready", a, 0, 0); }
+  t->cpu_addr = a; t->cpu_data = d; t->cpu_rd = 0; t->cpu_wr = 1;
+  Tick();
+  t->cpu_rd = 0; t->cpu_wr = 0;
+  g = 0;
+  while (true) { t->eval(); if (t->dc_vld) break; Tick(); if (++g > 10000) Fail("store never done", a, 0, 0); }
+  view[a] = d;
+  t->eval();
+  if (t->dc_rdy) ++b2b_hits;   // the second access goes in right now
+  while (!t->dc_rdy) { Tick(); t->eval(); }
+  t->cpu_addr = a2; t->cpu_data = d2; t->cpu_rd = !wr2; t->cpu_wr = wr2;
+  Tick();
+  t->cpu_rd = 0; t->cpu_wr = 0;
+  g = 0;
+  while (true) { t->eval(); if (t->dc_vld) break; Tick(); if (++g > 10000) Fail("second access never done", a2, 0, 0); }
+  const uint32_t q = t->cpu_q;
+  Tick();
+  if (wr2) view[a2] = d2;
+  else if (q != View(a2)) Fail("read right after a store", a2, View(a2), q);
+}
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   int rounds = argc > 1 ? atoi(argv[1]) : 300;
@@ -96,6 +122,14 @@ int main(int argc, char** argv) {
     const int ops = 50 + R() % 400;
     for (int k = 0; k < ops; ++k) {
       const uint32_t a = base + 4 * (R() % (span / 4));
+      if (R() % 4 == 0) {
+        // same word, another word of the line, or a store to the same word
+        const int kind = R() % 3;
+        const uint32_t a2 = kind == 0 ? a : (a & ~31u) + 4 * (R() % 8);
+        CpuBackToBack(a, R(), a2, kind == 2, R());
+        if (R() % 2) { const uint32_t q = Cpu(false, a2, 0); if (q != View(a2)) Fail("read after back-to-back", a2, View(a2), q); }
+        continue;
+      }
       if (R() % 3 == 0) { const uint32_t d = R(); Cpu(true, a, d); view[a] = d; }
       else { const uint32_t q = Cpu(false, a, 0); if (q != View(a)) Fail("cpu read", a, View(a), q); }
     }
@@ -137,6 +171,7 @@ int main(int argc, char** argv) {
     const uint32_t q = Cpu(false, a, 0);
     if (q != View(a)) Fail("final read", a, View(a), q);
   }
+  printf("back-to-back accesses right after a store hit: %llu\n", (unsigned long long)b2b_hits);
   printf("PASS rounds=%d lines=%llu npu_cycles=%llu (%.2f per line) dirty write-backs=%llu\n", rounds,
          (unsigned long long)lines_total, (unsigned long long)npu_cycles,
          (double)npu_cycles / lines_total, (unsigned long long)wm_count);

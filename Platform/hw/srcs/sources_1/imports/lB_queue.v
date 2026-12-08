@@ -48,9 +48,6 @@ always @(posedge clk_i or negedge rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -58,7 +55,6 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 
@@ -77,6 +73,15 @@ always @(posedge clk_i or negedge rst_n) begin
         endcase
 
     end
+end
+
+// The entries themselves: no reset and not gated by flush (75 MHz). A flush
+// resets the pointers and the count, so an entry written on a flush cycle is
+// never read; entries are only read below count. Without the reset and the
+// flush term this is a small LUT RAM instead of DEPTH x DATASIZE flip-flops
+// whose enables all hung on the frontend redirect.
+always @(posedge clk_i) begin
+    if (accept && push_i) ram_q[wr_ptr] <= data_i;
 end
 
 endmodule

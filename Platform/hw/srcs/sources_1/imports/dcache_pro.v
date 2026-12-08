@@ -444,6 +444,31 @@ module dcache_pro(
     
 
     
+    // Stores write the data arrays one cycle late (75 MHz): the hit way of a
+    // store came out of the tag compare too late to also drive the block RAM
+    // write enables in the same cycle. The write lands at the next clock edge
+    // from these registers. A read of the same set on that cycle (a load, or
+    // the line read for a write-back) gets the new bytes from SDPBRAMD's
+    // bypass; later reads see them in the RAM. The dirty/valid/LRU bits are
+    // still written on the hit cycle itself. The cycle after a store is
+    // always IDLE (a hit stays in IDLE, RECOMP goes to IDLE), so no refill
+    // (mem_wr, RMEND) competes for the write port.
+    reg [1:0]  st_we;
+    reg [8:0]  st_idx;
+    reg [2:0]  st_ofs;
+    reg [3:0]  st_mask;
+    reg [31:0] st_data;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) st_we <= 2'b00;
+        else        st_we <= cpu_wr;
+    end
+    always @(posedge clk) begin
+        st_idx  <= cache_idx_i;
+        st_ofs  <= cache_ofs_i;
+        st_mask <= cache_mask;
+        st_data <= cache_cpu_data_i;
+    end
+
     // instance construction //
     // The set index drives every array (about 360 loads): the timing path
     // address -> tags -> hit -> stall spent most of its time in that one net.
@@ -469,18 +494,20 @@ module dcache_pro(
 	
     way_32Bx512 way0(
         .clk(clk),
-        .cpu_wr(cpu_wr[0]),
+        .cpu_wr(st_we[0]),
         .mem_wr(mem_wr[0]),
 		.wr_vld(wr_vld[0]),
 		.wr_dty(wr_dty[0]),
 		.vld_i(vld_i),
 		.dty_i(dty_i),
-        .mask(cache_mask),
+        .mask(st_mask),
         .tag_i(cache_tag_i),
 .index(idx_d0),
         .tag_index(idx_t0),
         .word_offset(cache_ofs_i),
-        .cpu_data_i(cache_cpu_data_i),
+        .wr_index(st_idx),
+        .wr_offset(st_ofs),
+        .cpu_data_i(st_data),
         .mem_data_i(cache_mem_data_i),
         .cpu_data_o(cpu_data_o0),
         .mem_data_o(mem_data_o0),
@@ -491,18 +518,20 @@ module dcache_pro(
     
     way_32Bx512 way1(
         .clk(clk),
-        .cpu_wr(cpu_wr[1]),
+        .cpu_wr(st_we[1]),
         .mem_wr(mem_wr[1]),
 		.wr_vld(wr_vld[1]),
 		.wr_dty(wr_dty[1]),
 		.vld_i(vld_i),
 		.dty_i(dty_i),
-        .mask(cache_mask),
+        .mask(st_mask),
         .tag_i(cache_tag_i),
 .index(idx_d1),
         .tag_index(idx_t1),
         .word_offset(cache_ofs_i),
-        .cpu_data_i(cache_cpu_data_i),
+        .wr_index(st_idx),
+        .wr_offset(st_ofs),
+        .cpu_data_i(st_data),
         .mem_data_i(cache_mem_data_i),
         .cpu_data_o(cpu_data_o1),
         .mem_data_o(mem_data_o1),
