@@ -101,6 +101,11 @@
 // byte xblk*512 + column of row r's lane, and also writes it back as usual:
 // the layers that read the LayerNorm output skip loading their x.
 //
+// FLAGS.x_bcast (FC, rev 8): x is a single row of accum bytes, written into
+// every lane as it arrives, for a layer whose input rows are all the same
+// (the attention output of a layer whose attention is uniform); with res_add
+// that layer and its residual ADD run in one pass for all rows.
+//
 // Residual ADD in the FC epilogue (FLAGS.res_add, rev 6). OP_YLOAD first
 // loads the residual, rows x outc bytes, into the Y store; the FC then sends
 // each result y through tab1 and the matching residual byte through tab2 and
@@ -455,7 +460,7 @@ module npu_fc #(
     reg signed [8:0] mul_off1, mul_off2;
     reg signed [8:0] w_off;          // added to every streamed weight byte
     reg [1:0]  x_skip;               // leading bytes of the x stream to drop
-    reg [8:0]  flags;                // {res_add, wb_overlap, xblk[1:0], to_x, flat,
+    reg [9:0]  flags;                // {x_bcast, res_add, wb_overlap, xblk[1:0], to_x, flat,
                                      //  keep y in the store, track row max, postlut}
     wire       f_postlut  = flags[0];
     wire       f_maxtrack = flags[1];
@@ -471,6 +476,10 @@ module npu_fc #(
     // FC: residual ADD in the epilogue, z = rq4(tab1[y] + tab2[res]), with the
     // residual already in the Y store (OP_YLOAD) and z written over it
     wire       f_resadd   = flags[8] && (op_mode == OP_FC);
+    // FC (rev 8): x is one row, loaded into every lane at once (X_BEATS =
+    // accum / 4): all `rows` outputs are that row's, as for a tensor whose
+    // rows are all the same
+    wire       f_bcast    = flags[9] && (op_mode == OP_FC);
     reg  [8:0] x_base;
     wire       sm_mode    = (op_mode == OP_SMSUM) || (op_mode == OP_SMOUT);
     wire       sm_out     = (op_mode == OP_SMOUT);
@@ -516,7 +525,7 @@ module npu_fc #(
                 CFG_MUL_OFF2: mul_off2 <= cfg_data[8:0];
                 CFG_W_OFF:    w_off    <= cfg_data[8:0];
                 CFG_X_SKIP:   x_skip   <= cfg_data[1:0];
-                CFG_FLAGS:    flags    <= cfg_data[8:0];
+                CFG_FLAGS:    flags    <= cfg_data[9:0];
                 CFG_YSTRIDE: y_stride   <= cfg_data;
                 CFG_IN_OFF:  in_off     <= cfg_data[8:0];
                 CFG_MULT:    out_mult   <= cfg_data;
@@ -748,7 +757,8 @@ module npu_fc #(
         xw_lane   <= sm_out ? (q8_v ? ({{(LANES-1){1'b0}}, 1'b1} << q8_t) : {LANES{1'b0}})
                    : q8x   ? ({{(LANES-1){1'b0}}, 1'b1} << q8_t)
                    : cp2_v ? ({{(LANES-1){1'b0}}, 1'b1} << cp2_t)
-                   : (x_store && !ew_mode_x) ? xt_onehot : {LANES{1'b0}};
+                   : (x_store && !ew_mode_x) ? (f_bcast ? {LANES{1'b1}} : xt_onehot)
+                   : {LANES{1'b0}};
         yl_we     <= x_store && ew_mode_x && !sm_out;
         xw_t      <= xr[6:0];
         xw_addr   <= sm_out ? {2'b00, q8_oc[8:2]}

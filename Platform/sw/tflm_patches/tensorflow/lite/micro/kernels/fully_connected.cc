@@ -172,6 +172,42 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               break;
             }
             if (one_row) {
+#if NPU_ENABLE
+              // rev 8: the only reader is the residual ADD right after this
+              // node: leave the layer to it, with the one input row loaded
+              // into every lane (npu_api.h, x_broadcast), so the ADD runs
+              // in the layer's epilogue (fast_kernel.h, TryNpuFcResAdd).
+              if (NPU_REV >= 8 && rows == batches &&
+                  op_params.weights_offset == 0 &&
+                  batches <= NPU_EW_MAX_ROWS &&
+                  out_depth <= NPU_FC_MAX_OUTC &&
+                  out_depth <= NPU_EW_MAX_COLS &&
+                  gplan::YStoreCandidate(context, out_index)) {
+                NpuFcJob job;
+                job.input = gplan::PrefixOf(in_index, input,
+                                            static_cast<size_t>(accum_depth));
+                job.filter = filter_data;
+                job.bias = bias_data;
+                job.output = out_data;
+                job.rows = batches;
+                job.accum_depth = accum_depth;
+                job.out_depth = out_depth;
+                job.input_offset = op_params.input_offset;
+                job.output_multiplier = op_params.output_multiplier;
+                job.output_shift = op_params.output_shift;
+                job.output_offset = op_params.output_offset;
+                job.activation_min = op_params.quantized_activation_min;
+                job.activation_max = op_params.quantized_activation_max;
+                job.x_broadcast = true;
+                if (npu_fc_supported(job)) {
+                  gplan::SetPeriod(out_index, 0);
+                  gplan::SetVirtual(out_index);
+                  gplan::SetYStoreDeferred(out_index, job, /*x_in_store=*/false,
+                                           /*input_in_ddr=*/false);
+                  break;
+                }
+              }
+#endif  // NPU_ENABLE
               // Compute one output row with the normal routine; the others
               // are copies of it.
               const int32_t in_dims[2] = {1, accum_depth};

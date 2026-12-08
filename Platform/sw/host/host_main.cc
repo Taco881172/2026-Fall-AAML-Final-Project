@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <functional>
 #include <math.h>
 #include <sys/stat.h>
 
@@ -308,6 +309,14 @@ int NpuFcSelfTest(int count) {
     int32_t* b = pool_b + (Rng() % 1024u);
     int8_t* y = pool_y + kGuard + 4 * (Rng() % 1000u);
     for (int i = 0; i < j.rows * j.accum_depth; ++i) x[i] = (int8_t)Rng();
+    // rev 8: a quarter of the multi-row jobs have identical input rows and
+    // also run with x_broadcast (only row 0 read, into every lane)
+    const bool bcast = NPU_REV >= 8 && j.rows > 1 && (Rng() & 3u) == 0;
+    if (bcast) {
+      for (int r = 1; r < j.rows; ++r) {
+        memcpy(x + r * j.accum_depth, x, (size_t)j.accum_depth);
+      }
+    }
     for (int i = 0; i < j.out_depth * j.accum_depth; ++i) w[i] = (int8_t)Rng();
     for (int i = 0; i < j.out_depth; ++i) {
       b[i] = (int32_t)(Rng() % 2000001u) - 1000000;
@@ -348,7 +357,20 @@ int NpuFcSelfTest(int count) {
         want[r * j.out_depth + c] = (int8_t)acc;
       }
     }
-    npu_fc_run(j);
+    // With x_broadcast the rows after the first are overwritten while the
+    // job runs: the NPU must not read them (nor did the CPU write them back).
+    static int8_t x_keep[125 * 2048];
+    auto run_bcast = [&](const std::function<void()>& job_fn) {
+      if (!bcast) { job_fn(); return; }
+      const size_t rest = (size_t)(j.rows - 1) * j.accum_depth;
+      memcpy(x_keep, x + j.accum_depth, rest);
+      for (size_t i = 0; i < rest; ++i) x[j.accum_depth + i] = (int8_t)Rng();
+      j.x_broadcast = true;
+      job_fn();
+      j.x_broadcast = false;
+      memcpy(x + j.accum_depth, x_keep, rest);
+    };
+    run_bcast([&] { npu_fc_run(j); });
     const int n = j.rows * j.out_depth;
     int bad = memcmp(y, want, (size_t)n) != 0;
     for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
@@ -544,7 +566,9 @@ int NpuFcSelfTest(int count) {
         static int32_t rs[125];
         for (int only = 0; only < 2 && what == nullptr; ++only) {
           memset(pool_y, 0x5A, sizeof(pool_y));
-          npu_fc_run_resadd(j, false, res, t_y, t_res, add, y, only != 0);
+          run_bcast([&] {
+            npu_fc_run_resadd(j, false, res, t_y, t_res, add, y, only != 0);
+          });
           if (!only && memcmp(y, want_z, (size_t)n) != 0) what = "residual ADD";
           for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
             if ((only || p < y || p >= y + n) && *p != 0x5A && what == nullptr) {

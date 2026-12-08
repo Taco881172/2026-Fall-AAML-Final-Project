@@ -38,6 +38,8 @@
 //        the row sums (OP_MEAN), degenerate softmax (OP_SMDEG, npu_attn.h)
 //   7  + LayerNorm tail output also into the X store (OP_LNTAIL with
 //        FLAGS.to_x): the FULLY_CONNECTED layers reading it skip their x load
+//   8  + x of one row loaded into every lane (FLAGS.x_bcast): a layer whose
+//        input rows are all the same runs with its residual ADD in one pass
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -48,7 +50,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 7
+#define NPU_REV 8
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -123,6 +125,7 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_XBLK(b) ((uint32_t)(b) << 5)
 #define NPU_FLAG_WB_OVERLAP 128u  // element-wise: write rows back during the pass
 #define NPU_FLAG_RES_ADD 256u     // FC: residual ADD in the epilogue (rev 6)
+#define NPU_FLAG_X_BCAST 512u     // FC: x is one row, for every lane (rev 8)
 
 // OP_MODE values.
 enum {
@@ -294,7 +297,19 @@ struct NpuFcJob {
   int32_t output_offset;
   int32_t activation_min;
   int32_t activation_max;
+  // rev 8: every input row is the same; `input` holds only the first
+  // (accum_depth bytes), which the NPU puts into every lane (FLAGS.x_bcast).
+  // Only npu_fc_run() and npu_fc_run_resadd() take such a job.
+  bool x_broadcast = false;
 };
+
+// Bytes of x the NPU reads from memory, and the FLAGS bit that goes with it.
+static inline size_t npu_fc_x_bytes(const NpuFcJob& j) {
+  return (size_t)(j.x_broadcast ? 1 : j.rows) * (size_t)j.accum_depth;
+}
+static inline uint32_t npu_fc_x_flags(const NpuFcJob& j) {
+  return j.x_broadcast ? NPU_FLAG_X_BCAST : 0u;
+}
 
 static inline const int32_t* npu_zero_bias(void) {
   static const int32_t zeros[NPU_FC_MAX_OUTC] = {0};
@@ -325,14 +340,15 @@ static inline bool npu_fc_supported(const NpuFcJob& j) {
 static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false,
                               bool x_in_store = false, int x_base = 0) {
   const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
-  if (!x_in_store) npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
+  if (!x_in_store) npu_clean_range(j.input, npu_fc_x_bytes(j));
   if (j.bias == nullptr) {
     npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
   }
   if (!keep_y) npu_prepare_output(j.output, (size_t)j.rows * j.out_depth);
 
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
-  cfu_op5(0, NPU_FC_FLAGS, keep_y ? NPU_FLAG_KEEP_Y : 0);
+  cfu_op5(0, NPU_FC_FLAGS,
+          (keep_y ? NPU_FLAG_KEEP_Y : 0) | npu_fc_x_flags(j));
   cfu_op5(0, NPU_FC_W_OFF, 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
@@ -345,7 +361,7 @@ static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false,
   cfu_op5(0, NPU_FC_OUT_OFF, j.output_offset);
   cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
-  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
+  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)npu_fc_x_bytes(j) / 4u);
 
   // At most NPU_FC_MAX_OUTC output channels per START; x is read once.
   for (int c0 = 0; c0 < j.out_depth; c0 += NPU_FC_MAX_OUTC) {
@@ -359,7 +375,7 @@ static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false,
     if (c0 == 0 && x_base != 0) cfu_op5(0, NPU_FC_X_BASE, (uint32_t)x_base);
     npu_go((c0 == 0 && !x_in_store) ? 1 : 0);
   }
-  if (keep_y) cfu_op5(0, NPU_FC_FLAGS, 0);
+  if (keep_y || j.x_broadcast) cfu_op5(0, NPU_FC_FLAGS, 0);
   if (x_base != 0) cfu_op5(0, NPU_FC_X_BASE, 0);
   *npu_last_fc_output() = keep_y ? nullptr : j.output;
 }
@@ -1067,7 +1083,7 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
   const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
   const size_t out_bytes = (size_t)j.rows * j.out_depth;
   // x before anything is dropped from the cache (out may lie over it)
-  if (!x_in_store) npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
+  if (!x_in_store) npu_clean_range(j.input, npu_fc_x_bytes(j));
   if (j.bias == nullptr) {
     npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
   }
@@ -1091,8 +1107,9 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
 
   // 3. the FC, with the ADD in its epilogue
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
-  cfu_op5(0, NPU_FC_FLAGS,
-          NPU_FLAG_RES_ADD | (sums_only ? NPU_FLAG_KEEP_Y : 0));
+  cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_RES_ADD |
+                               (sums_only ? NPU_FLAG_KEEP_Y : 0) |
+                               npu_fc_x_flags(j));
   cfu_op5(0, NPU_FC_W_OFF, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
   cfu_op5(0, NPU_FC_ACCUM, j.accum_depth);
@@ -1103,7 +1120,7 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
   cfu_op5(0, NPU_FC_OUT_OFF, j.output_offset);
   cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
-  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
+  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)npu_fc_x_bytes(j) / 4u);
   cfu_op5(0, NPU_FC_W_PTR, j.filter);
   cfu_op5(0, NPU_FC_B_PTR, bias);
   cfu_op5(0, NPU_FC_Y_PTR, out);
