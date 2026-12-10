@@ -1,0 +1,46 @@
+# Optimization History
+
+Every step was measured on the board.
+
+- **Cycles**: one sample, sum of all nodes, measured with the per-node tracer.
+- **Time**: cycles / clock.
+- Traces are in `Platform/tools/profiles/` (`<step>_<name>.trace`).
+
+| Step | Commit    | Change                                                                  | Clock  | Cycles   | Time      |
+|-----:|-----------|-------------------------------------------------------------------------|-------:|---------:|----------:|
+| 0    | `278b30c` | Template software                                                       | 65 MHz | 52.63 G  | 809.7 s   |
+| 1    | `1f11cc4` | NPU dot product for FC and BATCH_MATMUL                                 | 65 MHz | 5.02 G   | 77.3 s    |
+| 2    | `15feaf9` | Software optimization                                                   | 65 MHz | 1.79 G   | 27.5 s    |
+| 3    | `6d83d64` | Matrix engine for FC                                                    | 65 MHz | 841.6 M  | 12.9 s    |
+| 4    | `c051473` | Element-wise ops on the NPU (LayerNorm, residual)                       | 65 MHz | 234.0 M  | 3.60 s    |
+| 5    | `f25e1c5` | BATCH_MATMUL on the matrix engine                                       | 65 MHz | 180.3 M  | 2.77 s    |
+| 6    | `852c652` | Cache coherence in hardware                                             | 65 MHz | 176.5 M  | 2.72 s    |
+| 7    | `39f53f5` | Attention chain on the NPU                                              | 65 MHz | 127.5 M  | 1.96 s    |
+| 8    | `f2a9539` | Outputs written in their final layout, two weights per cycle            | 65 MHz | 36.66 M  | 564.1 ms  |
+| 9    | `40d1b59` | LayerNorm tail in one NPU pass                                          | 70 MHz | 29.27 M  | 418.2 ms  |
+| 10   | `decd403` | Tables for MEAN, SOFTMAX and TANH                                       | 70 MHz | 25.21 M  | 360.2 ms  |
+| 11   | `ad1dff1` | Four weights per cycle, tables loaded from DDR                          | 60 MHz | 17.87 M  | 297.8 ms  |
+| 12   | `9e82ff6` | Plan at Prepare, software caches, dead mask ops skipped                 | 60 MHz | 16.68 M  | 278.0 ms  |
+| 13   | `6ec7441` | GATHER read in place by the NPU, bucket index for MEAN                  | 60 MHz | 15.99 M  | 266.6 ms  |
+| 14   | `215dbc4` | Smaller MEAN bucket index                                               | 60 MHz | 15.78 M  | 263.0 ms  |
+| 15   | `593d11a` | FC result stays in the NPU for the residual ADD                         | 60 MHz | 15.38 M  | 256.3 ms  |
+| 16   | `0de138f` | FFN intermediate stays in the NPU                                       | 60 MHz | 14.41 M  | 240.2 ms  |
+| 17   | `76d07be` | Small nodes replay results recorded at Prepare                          | 60 MHz | 13.79 M  | 229.9 ms  |
+| 18   | `4ad4699` | One-pass softmax, write-back during compute, residual ADD inside FC, MEAN on the NPU | 60 MHz | 12.21 M | 203.4 ms |
+| 19   | `f51ca8d` | Faster D-cache walker                                                   | 60 MHz | 11.91 M  | 198.4 ms  |
+| 20   | `d7bad4e` | CPU: 32 KB I-cache, shorter critical paths                              | 70 MHz | 11.81 M  | 168.7 ms  |
+| 21   | `b4a3177` | LayerNorm output also stays in the NPU, lower fixed costs               | 70 MHz | 11.16 M  | 159.4 ms  |
+| 22   | `6448383` | Attention-out FC and its residual ADD in one pass                       | 70 MHz | 10.99 M  | 157.1 ms  |
+| 23   | `a3b1577` | CPU timing fixes, MEAN two rows at a time                               | 75 MHz | 10.99 M  | 146.6 ms  |
+| 24   | `b62e5a1` | CPU timing fixes                                                        | 80 MHz | 11.07 M  | 138.3 ms  |
+
+## Final
+
+The submitted build has no tracer: **11.03 M cycles, 137 ms** per sample at 80 MHz.
+
+## Notes
+
+- Step 11: the clock goes down to 60 MHz. The larger NPU makes the CPU timing worse.
+- Step 20: CPU changes bring the clock back up.
+- Steps 23 and 24: the cycle count does not go down. The gain is the clock.
+- Total: about 810 s to 137 ms, about 5900 times faster.
