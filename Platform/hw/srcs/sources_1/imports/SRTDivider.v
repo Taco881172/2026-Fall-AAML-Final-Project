@@ -11,21 +11,38 @@ module SRTDivider (
     output wire DIV_done
 );
 
+    // Operand register (85 MHz): the operands come straight from EX's
+    // forwarding mux, and taking |x| + normalizing in that same cycle was the
+    // CPU's worst path. Register them first; the divide finishes one cycle
+    // later (Exec.v waits on DIV_done, so nothing else changes).
+    reg        start_q;
+    reg [31:0] remainder_q, divisor_q;
+    reg [2:0]  ctrl_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) start_q <= 1'b0;
+        else        start_q <= start;
+    end
+    always @(posedge clk) begin
+        remainder_q <= remainder;
+        divisor_q   <= divisor;
+        ctrl_q      <= MUL_DIV_ctrl;
+    end
+
     // start
     wire unsign;
     wire rem;
-    assign unsign = MUL_DIV_ctrl[0];
-    assign rem = MUL_DIV_ctrl[1];
+    assign unsign = ctrl_q[0];
+    assign rem = ctrl_q[1];
 
     wire remainder_sign;
     wire divisor_sign;
-    assign remainder_sign = remainder[31];
-    assign divisor_sign = divisor[31];
+    assign remainder_sign = remainder_q[31];
+    assign divisor_sign = divisor_q[31];
 
     wire [31:0] abs_remainder;
     wire [31:0] abs_divisor;
-    assign abs_remainder = remainder_sign & (~unsign) ? -remainder : remainder;
-    assign abs_divisor = divisor_sign & (~unsign) ? -divisor : divisor;
+    assign abs_remainder = remainder_sign & (~unsign) ? -remainder_q : remainder_q;
+    assign abs_divisor = divisor_sign & (~unsign) ? -divisor_q : divisor_q;
 
     // for normalize
     wire [65:0] r_o [3:0];
@@ -120,8 +137,8 @@ module SRTDivider (
     DIV_Reg m_DIV_0_Reg(
         .clk(clk),
         .rst_n(rst_n),
-        .start_i(start),
-        .r_i(remainder),
+        .start_i(start_q),
+        .r_i(remainder_q),
         .d_i(d_o[0]),
         .neg_d_i(-d_o[0]),
         .r_1_i(r_o[0]),
