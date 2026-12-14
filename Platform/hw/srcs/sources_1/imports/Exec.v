@@ -64,11 +64,9 @@ module Exec(
     ,input wire fetch_invalid_i
 
     // forwarding
-    ,input [4:0]  MEM_rd_i
-    ,input        MEM_reg_wr_en_i
+    ,input [1:0]  fwd_sel1_i        // registered select from ForwardUnit (Backend_top)
+    ,input [1:0]  fwd_sel2_i
     ,input [31:0] MEM_fwd_data_i
-    ,input [4:0] WB_rd_i
-    ,input WB_reg_wr_en_i
     ,input [31:0] wb_data_i
 //=================================
     // output
@@ -206,14 +204,9 @@ PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .cle
 
 
 // Forwarding
-wire [1:0] EX_fwd1_sel;
-wire [1:0] EX_fwd2_sel;
-ForwardUnit m_Forward(
-    .EX_rs1(rs1_o), .EX_rs2(rs2_o), .EX_rs3(rs3_o),
-    .MEM_rd(MEM_rd_i), .MEM_reg_wr_en(MEM_reg_wr_en_i),
-    .WB_rd(WB_rd_i),   .WB_reg_wr_en(WB_reg_wr_en_i),
-    .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
-);
+// select is computed a cycle early by ForwardUnit in Backend_top
+wire [1:0] EX_fwd1_sel = fwd_sel1_i;
+wire [1:0] EX_fwd2_sel = fwd_sel2_i;
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;

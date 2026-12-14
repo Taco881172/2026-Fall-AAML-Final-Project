@@ -347,6 +347,8 @@ PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
     .data_i(ID_pred_taken_out), .data_o(EX_pred_taken_out)
 );
 
+wire [1:0] EX_fwd_sel1, EX_fwd_sel2;   // from ForwardUnit (end of file)
+
 Exec m_EX(
     .clk              (clk), .rst_n            (rst_n), .en               (EX_en), .clear            (EX_clear),
     .is_impl_i        (is_impl), .pc_valid_i       (ID_pc_valid_out), .inst_i           (ID_inst_out),
@@ -361,8 +363,8 @@ Exec m_EX(
     .ALU_sel2_i       (ALU_sel2), .ALU_ctrl_i       (ALU_ctrl), .is_MUL_DIV_i     (is_MUL_DIV),
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
-    .MEM_rd_i         (MEM_rd), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
-    .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
+    .fwd_sel1_i       (EX_fwd_sel1), .fwd_sel2_i      (EX_fwd_sel2),
+    .MEM_fwd_data_i   (MEM_result), .wb_data_i        (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
     .pc_o             (EX_pc_out), .pc_p4_o          (EX_pc_p4_out), .reg_fwd_data1_o  (EX_fwd_data1), .reg_fwd_data2_o  (EX_fwd_data2),
@@ -816,5 +818,22 @@ Writeback m_WB(
     .is_impl_o   (WB_is_impl_out), .pc_valid_o  (WB_pc_valid_out),
     .pc_o        (WB_pc_out), .rd_o        (WB_rd_out),
     .wb_data_o   (wb_data_in), .reg_wr_en_o (WB_reg_wr_en_out)
+);
+
+// Forwarding select for EX, registered one cycle early (see ForwardUnit.v).
+// Each *_d is exactly what that pipeline register samples: EX/MEM's input mux
+// (drain buffer or EX) and Writeback's reg_wr_en gating.
+ForwardUnit m_Forward(
+    .clk (clk), .rst_n (rst_n),
+    .EX_en  (EX_en),  .EX_clear  (EX_clear),
+    .ID_rs1 (decode_rs1), .ID_rs2 (decode_rs2), .EX_rs1 (EX_rs1_out), .EX_rs2 (EX_rs2_out),
+    .MEM_en (MEM_en), .MEM_clear (MEM_clear),
+    .MEM_rd_d (buffer_valid ? pending_rd : EX_rd_out),
+    .MEM_wr_d (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en),
+    .MEM_rd (MEM_rd), .MEM_wr (MEM_reg_wr_en),
+    .WB_en  (WB_en),  .WB_clear  (WB_clear),
+    .WB_rd_d (wb_rd), .WB_wr_d (wb_reg_wr_en & wb_pc_valid & wb_is_impl),
+    .WB_rd  (WB_rd_out), .WB_wr (WB_reg_wr_en_out),
+    .EX_fwd_sel1 (EX_fwd_sel1), .EX_fwd_sel2 (EX_fwd_sel2)
 );
 endmodule
