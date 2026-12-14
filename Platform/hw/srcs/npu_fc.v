@@ -79,6 +79,7 @@
 //   g         每行一個值      (colvec)
 //   b         每行一個值，已經過 SUB 的第一張 scale 表 (colw)
 //   tab3      SUB 的第二張 scale 表；tab1 / tab2 則是 ADD 的
+// FLAGS.two（rev 10）：每個 cycle 取兩個元素，第二個走 lane 2（outc 須為偶數）。
 //
 // FC 輸出直接寫進 X store（FLAGS.to_x、FLAGS.xblk；CFG X_BASE）：一層的
 // 輸出就是下一層的 x。開啟 to_x 時，block 的結果不寫進 Y store 或記憶體，
@@ -345,7 +346,7 @@ module npu_requant #(
 endmodule
 
 module npu_fc #(
-    parameter LUT_PAIRS = 8              // 沒有 DSP48E1 的 MAC pair 數
+    parameter LUT_PAIRS = 12             // 沒有 DSP48E1 的 MAC pair 數（rev 10：讓 DSP 給 lane 2）
 ) (
     input             clk,
     input             rst_n,
@@ -461,10 +462,10 @@ module npu_fc #(
     // FC（rev 8）：x 只有一列，同時載入每條 lane（X_BEATS = accum / 4）：
     // 所有 `rows` 個輸出都是這一列的結果，相當於各列完全相同的 tensor
     wire       f_bcast    = flags[9] && (op_mode == OP_FC);
-    // SQDIFF 只要列總和時（rev 9，搭配 keep_y，運算元為 STREAM 與 ROW）：
-    // 每個 cycle 兩個元素，第二個走 lane 2（tab1b/tab2b、平方、閒置的
-    // u_rq4），結果只加進列總和
-    wire       f_sq2      = flags[10] && (op_mode == OP_SQDIFF);
+    // 兩條 lane（rev 9 SQDIFF 只要列總和時；rev 10 加上 LNTAIL）：每個 cycle
+    // 取同一列的兩個 column，奇數 column 走 lane 2（見 lane 2 那一段）。
+    // 需要 outc 為偶數。
+    wire       f_2x       = flags[10] && (op_mode == OP_SQDIFF || op_mode == OP_LNTAIL);
     reg  [8:0] x_base;
     wire       sm_mode    = (op_mode == OP_SMSUM) || (op_mode == OP_SMOUT);
     wire       sm_out     = (op_mode == OP_SMOUT);
@@ -694,6 +695,7 @@ module npu_fc #(
     reg  [6:0]        q8_t;
     reg  [8:0]        q8_oc;
     reg  [7:0]        q8_y;
+    reg  signed [7:0] q8_y2;            // lane 2 的結果（f_2x，column q8_oc + 1）
     // 每個 cycle 寫一整個 word（四個 byte），以下例外：開頭要丟掉的 byte、
     // 長度不是 4 的倍數的列的最後一個 word，以及最後一列之後的資料
     // （補齊到整個匯流排 word 的 padding）。
@@ -748,9 +750,11 @@ module npu_fc #(
                    : q8x   ? {f_xblk, q8_oc[8:2]}
                    : cp2_v ? {f_xblk, cp2_w}
                    : ew_mode_x ? xd[10:2] : xd[10:2] + x_base;
-        xw_data   <= (sm_out || q8x) ? {4{q8_y}}
+        xw_data   <= sm_out ? {4{q8_y}}
+                   : q8x   ? {q8_y2, q8_y, q8_y2, q8_y}       // lane 2 在下一個 byte（f_2x）
                    : cp2_v ? cp2_word : hold[31:0];
-        xw_we     <= (sm_out || q8x) ? (4'b0001 << q8_oc[1:0]) : 4'b1111;
+        xw_we     <= sm_out ? (4'b0001 << q8_oc[1:0])
+                   : q8x   ? ((f_2x ? 4'b0011 : 4'b0001) << q8_oc[1:0]) : 4'b1111;
         if (state != S_XLOAD)        xskip_cnt <= x_skip;
         else if (x_take && x_skipb)  xskip_cnt <= xskip_cnt - 2'd1;
         if (state != S_XLOAD) begin
@@ -815,9 +819,9 @@ module npu_fc #(
                              (sel_b == SEL_STREAM) || lntail);
     reg         e_active;
     wire        e_take = (state == S_EW) && e_active &&
-                         (!ew_stream || (f_sq2 ? bcnt >= 4'd2 : bs_valid));
+                         (!ew_stream || (f_2x ? bcnt >= 4'd2 : bs_valid));
     assign bs_n = x_take ? x_n : w_take ? w_n
-                : (e_take && ew_stream) ? (f_sq2 ? 3'd2 : 3'd1) : 3'd0;
+                : (e_take && ew_stream) ? (f_2x ? 3'd2 : 3'd1) : 3'd0;
 
     // p0：已取 byte；p1：X store 輸出有效，權重加上 offset；
     // p2..p5：lane (npu_mac_pair) 運算中；p6_cap：其總和已確定
@@ -1060,7 +1064,7 @@ module npu_fc #(
     reg        e_start;              // 來自序列器、長度一個 cycle 的脈衝
     reg [6:0]  er;
     reg [8:0]  ec;
-    wire [8:0] oc_last    = f_sq2 ? outc_m1[8:0] - 9'd1 : outc_m1[8:0];   // lane 1 的最後一個 column
+    wire [8:0] oc_last    = f_2x ? outc_m1[8:0] - 9'd1 : outc_m1[8:0];   // lane 1 的最後一個 column
     wire       e_row_last = (ec == oc_last);
     wire       e_last     = e_row_last && ({1'b0, er} + 8'd1 == rows);
     reg signed [31:0] rs_acc;
@@ -1085,7 +1089,7 @@ module npu_fc #(
                 ec <= 9'd0;
                 er <= er + 7'd1;
             end else begin
-                ec <= ec + (f_sq2 ? 9'd2 : 9'd1);
+                ec <= ec + (f_2x ? 9'd2 : 9'd1);
             end
             if (op_mode == OP_ROWSUM) begin
                 rs_acc <= e_row_last ? 32'sd0 : rs_next;
@@ -1234,35 +1238,85 @@ module npu_fc #(
         .rshift(l3_misc[4:0]), .out_off(l3_misc[13:5]),
         .act_min(l3_misc[21:14]), .act_max(l3_misc[29:22]), .y(t21_m));
     // ------------------------------------------------------------------
-    // SQDIFF lane 2（f_sq2）：每個 cycle 的第二個元素（同一列的下一個
-    // column），與 lane 1 一樣經過 tab1/tab2（這裡是複本）、相減、平方。
-    // requantize 借用此時閒置的 u_rq4（firmware 把 L4 設成與主路徑相同的
-    // 參數），兩者 stage 數相同，所以 sq2_y 與 q8_y 對齊，只加進列總和。
+    // Lane 2（f_2x）：每個 cycle 的第二個元素（同一列的下一個 column）。
+    //   LNTAIL  stage 1..4 各複製一份（r、mean 每列一個，兩條 lane 共用；
+    //           g 與 lane 1 在同一個 colvec word 裡），表格用複本
+    //   SQDIFF  e3 起與 lane 1 相同：tab1/tab2（複本）、相減、平方
+    // 最後的 requantize (u_rq5) 用主 pipeline 的參數，stage 數相同，
+    // 所以 q8_y2 與 q8_y 同時備妥（column q8_oc + 1）。
     // ------------------------------------------------------------------
+    (* ram_style = "block" *) reg [31:0] colwb [0:511];
+    (* ram_style = "block" *) reg [31:0] tab3b [0:255];
     (* ram_style = "block" *) reg [31:0] tab1b [0:255];
     (* ram_style = "block" *) reg [31:0] tab2b [0:255];
+    reg  [31:0] colw_q2, tab3_q2;
+    reg  signed [7:0]  t1_g2, t1_x2;
+    reg  signed [9:0]  t2_mb2, t12_ma2b, t12_mb2b, t12_mb3b;
+    (* use_dsp = "no" *) reg signed [19:0] t3_p2, t13_p2b, t13_p3b;   // DSP 留給 requantize
+    wire signed [7:0]  t11_s2, t11_x2, t21_a2, t21_m2, t31_a2, t31_d2;
+    wire        [31:0] t22_b2;
+    reg  signed [31:0] t23_diff2;
     reg  [7:0]  e0_s2, e1_s2, e2_s2, e3_a2, e3_b2;
-    reg  signed [31:0] ta2_q, tb2_q, e5_sub2, e6_x2;
-    reg  signed [7:0]  sq2_y;
+    reg  signed [31:0] ta2_q, tb2_q, e5_add2, e5_sub2, e6_x2;
+    wire signed [7:0]  y2_q7;
     wire signed [17:0] sq2_in  = e5_sub2[17:0];
     wire signed [35:0] sq2_out = sq2_in * sq2_in;
     always @(posedge clk) begin
+        if (vw_we && vw_sel == 4'd8) colwb[vw_idx[8:0]] <= vw_data;
+        if (vw_we && vw_sel == 4'd9) tab3b[vw_idx[7:0]] <= vw_data;
         if (vw_we && vw_sel == 4'd2) tab1b[vw_idx[7:0]] <= vw_data;
         if (vw_we && vw_sel == 4'd3) tab2b[vw_idx[7:0]] <= vw_data;
+        // 尾段 stage 1..4（與 lane 1 同一個 cycle）
+        colw_q2  <= colwb[e0_c | 9'd1];
+        t1_g2    <= colvec_t[8 * {e0_c[1], 1'b1} +: 8];
+        t1_x2    <= e0_s2;
+        t2_mb2   <= {{2{t1_g2[7]}}, t1_g2} + {l1_offb[8], l1_offb};
+        t3_p2    <= t2_ma * t2_mb2;
+        t12_ma2b <= {{2{t11_x2[7]}}, t11_x2} + {l2_offa[8], l2_offa};
+        t12_mb2b <= {{2{t11_s2[7]}}, t11_s2} + {l2_offb[8], l2_offb};
+        t12_mb3b <= {{2{t11_s2[7]}}, t11_s2} + {l3_offb[8], l3_offb};
+        t13_p2b  <= t12_ma2b * t12_mb2b;
+        t13_p3b  <= t12_ma3 * t12_mb3b;
+        tab3_q2  <= tab3b[t21_m2];
+        t23_diff2 <= $signed(t22_b2) - $signed(tab3_q2);
+        // e0..e6
         e0_s2 <= hold[15:8];                         // 與 e0_s 同時取的第二個 byte
         e1_s2 <= e0_s2;
         e2_s2 <= e1_s2;
-        e3_a2 <= (sel_a == SEL_STREAM) ? e2_s2 : sel_a_byte;   // ROW 運算元兩條 lane 相同
-        e3_b2 <= (sel_b == SEL_STREAM) ? e2_s2 : sel_b_byte;
+        e3_a2 <= lntail ? t31_a2 : (sel_a == SEL_STREAM) ? e2_s2 : sel_a_byte;   // ROW 運算元兩條 lane 相同
+        e3_b2 <= lntail ? t31_d2 : (sel_b == SEL_STREAM) ? e2_s2 : sel_b_byte;
         ta2_q <= tab1b[e3_a2];
         tb2_q <= tab2b[e3_b2];
+        e5_add2 <= ta2_q + tb2_q;
         e5_sub2 <= ta2_q - tb2_q;
-        e6_x2 <= sq2_out[31:0];
-        sq2_y <= t31_d;                              // u_rq4 輸出在 q7，再存一拍對齊 q8
+        e6_x2 <= lntail ? e5_add2 : sq2_out[31:0];
+        q8_y2 <= y2_q7;                              // u_rq5 輸出在 q7，再存一拍對齊 q8
     end
+    npu_requant #(.XW(20)) u_rq1b (
+        .clk(clk), .x(t3_p2), .mult(l1_mult),
+        .rshift(l1_misc[4:0]), .out_off(l1_misc[13:5]),
+        .act_min(l1_misc[21:14]), .act_max(l1_misc[29:22]), .y(t11_s2));
+    npu_requant #(.XW(20)) u_rq2b (
+        .clk(clk), .x(t13_p2b), .mult(l2_mult),
+        .rshift(l2_misc[4:0]), .out_off(l2_misc[13:5]),
+        .act_min(l2_misc[21:14]), .act_max(l2_misc[29:22]), .y(t21_a2));
+    npu_requant #(.XW(20)) u_rq3b (
+        .clk(clk), .x(t13_p3b), .mult(l3_mult),
+        .rshift(l3_misc[4:0]), .out_off(l3_misc[13:5]),
+        .act_min(l3_misc[21:14]), .act_max(l3_misc[29:22]), .y(t21_m2));
+    npu_requant u_rq4b (
+        .clk(clk), .x(t23_diff2), .mult(l4_mult),
+        .rshift(l4_misc[4:0]), .out_off(l4_misc[13:5]),
+        .act_min(l4_misc[21:14]), .act_max(l4_misc[29:22]), .y(t31_d2));
+    npu_requant u_rq5 (
+        .clk(clk), .x(e6_x2), .mult(out_mult), .rshift(out_rshift), .out_off(out_off),
+        .act_min(act_min), .act_max(act_max), .y(y2_q7));
+    npu_delay #(.W(8),  .N(10)) u_dx2 (.clk(clk), .d(t1_x2),   .q(t11_x2));
+    npu_delay #(.W(32), .N(21)) u_db2 (.clk(clk), .d(colw_q2), .q(t22_b2));
+    npu_delay #(.W(8),  .N(10)) u_da2 (.clk(clk), .d(t21_a2),  .q(t31_a2));
 
     npu_requant u_rq4 (
-        .clk(clk), .x(f_sq2 ? e6_x2 : f_resadd ? e5_add : t23_diff), .mult(l4_mult),
+        .clk(clk), .x(f_resadd ? e5_add : t23_diff), .mult(l4_mult),
         .rshift(l4_misc[4:0]), .out_off(l4_misc[13:5]),
         .act_min(l4_misc[21:14]), .act_max(l4_misc[29:22]), .y(t31_d));
 
@@ -1276,8 +1330,8 @@ module npu_fc #(
     // （結果以 row-major 順序離開 requantize）。
     reg  signed [17:0] rw_acc;
     wire signed [17:0] q8_sx   = {{10{q8_y[7]}}, q8_y};
-    wire signed [17:0] sq2_sx  = f_sq2 ? {{10{sq2_y[7]}}, sq2_y} : 18'sd0;   // lane 2
-    wire signed [17:0] rw_next = ((q8_oc == 9'd0) ? q8_sx : rw_acc + q8_sx) + sq2_sx;
+    wire signed [17:0] y2_sx   = f_2x ? {{10{q8_y2[7]}}, q8_y2} : 18'sd0;   // lane 2
+    wire signed [17:0] rw_next = ((q8_oc == 9'd0) ? q8_sx : rw_acc + q8_sx) + y2_sx;
     // SMOUT：同樣的總和，針對它寫進 X store 的那一列。
     wire        rw_en = q8_v && ew_mode && (!sm_mode || sm_out);
     wire        rw_last = rw_en && (q8_oc == oc_last);
@@ -1611,16 +1665,20 @@ module npu_fc #(
                         : mn_we ? {7'd127, 2'b00, mn_wr[6:2]} : y_waddr;
     wire [1:0]  y_wl    = ra_we ? ra_oc[1:0] : mn_we ? mn_wr[1:0] : y_wlane;
     wire [7:0]  y_wd    = ra_we ? t31_d : mn_we ? mn_byte : q8_y;
+    wire        y2_we   = y_we && f_2x;
     reg  [13:0] y_raddr;
     always @(posedge clk) begin
         if (state == S_IDLE)       flat_n <= 17'd0;
         else if (y_we && f_flat)   flat_n <= flat_n + 17'd1;
     end
     always @(posedge clk) begin
+        // lane 2 (f_2x) 的 byte 寫在 lane 1 的下一格（y_wl 必為偶數）
         if (yl_we || (y_wb && y_wl == 2'd0)) ymem0[y_wa] <= yl_we ? xw_data[7:0]   : y_wd;
-        if (yl_we || (y_wb && y_wl == 2'd1)) ymem1[y_wa] <= yl_we ? xw_data[15:8]  : y_wd;
+        if (yl_we || (y_wb && y_wl == 2'd1) || y2_we && y_wl == 2'd0)
+            ymem1[y_wa] <= yl_we ? xw_data[15:8] : y2_we ? q8_y2 : y_wd;
         if (yl_we || (y_wb && y_wl == 2'd2)) ymem2[y_wa] <= yl_we ? xw_data[23:16] : y_wd;
-        if (yl_we || (y_wb && y_wl == 2'd3)) ymem3[y_wa] <= yl_we ? xw_data[31:24] : y_wd;
+        if (yl_we || (y_wb && y_wl == 2'd3) || y2_we && y_wl == 2'd2)
+            ymem3[y_wa] <= yl_we ? xw_data[31:24] : y2_we ? q8_y2 : y_wd;
         yq0 <= ymem0[y_rd];
         yq1 <= ymem1[y_rd];
         yq2 <= ymem2[y_rd];
