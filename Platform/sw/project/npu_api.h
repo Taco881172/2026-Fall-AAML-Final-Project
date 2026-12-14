@@ -40,6 +40,8 @@
 //        FLAGS.to_x): the FULLY_CONNECTED layers reading it skip their x load
 //   8  + x of one row loaded into every lane (FLAGS.x_bcast): a layer whose
 //        input rows are all the same runs with its residual ADD in one pass
+//   9  + SQDIFF that only feeds a MEAN (the variance of a LayerNorm) takes two
+//        elements per cycle (FLAGS.sq2)
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -50,7 +52,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 8
+#define NPU_REV 9
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -126,6 +128,7 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_WB_OVERLAP 128u  // element-wise: write rows back during the pass
 #define NPU_FLAG_RES_ADD 256u     // FC: residual ADD in the epilogue (rev 6)
 #define NPU_FLAG_X_BCAST 512u     // FC: x is one row, for every lane (rev 8)
+#define NPU_FLAG_SQ2 1024u        // SQDIFF, row sums only: two elements per cycle (rev 9)
 
 // OP_MODE values.
 enum {
@@ -813,7 +816,23 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   }
   cfu_op5(0, NPU_FC_SEL_A, sel[0]);
   cfu_op5(0, NPU_FC_SEL_B, sel[1]);
-  cfu_op5(0, NPU_FC_FLAGS, j.sums_only ? NPU_FLAG_KEEP_Y
+
+  // rev 9: the variance SQDIFF of a LayerNorm (row sums only, one operand
+  // streamed, the other one value per row) takes two elements per cycle. The
+  // second lane is requantized by the L4 registers (33, 34), given the same
+  // parameters (LNTAIL and the FC residual ADD set L4 again for every job).
+  const bool sq2 = NPU_REV >= 9 && j.op == NPU_OP_SQDIFF && j.sums_only &&
+                   j.cols % 2 == 0 &&
+                   ((sel[0] == NPU_SRC_STREAM && sel[1] == NPU_SRC_ROW) ||
+                    (sel[0] == NPU_SRC_ROW && sel[1] == NPU_SRC_STREAM));
+  if (sq2) {
+    cfu_op5(0, 33, j.output_multiplier);
+    cfu_op5(0, 34, ((uint32_t)(j.activation_max & 0xFF) << 22) |
+                       ((uint32_t)(j.activation_min & 0xFF) << 14) |
+                       ((uint32_t)(j.output_offset & 0x1FF) << 5) |
+                       (uint32_t)(-j.output_shift));
+  }
+  cfu_op5(0, NPU_FC_FLAGS, j.sums_only ? NPU_FLAG_KEEP_Y | (sq2 ? NPU_FLAG_SQ2 : 0)
                            : overlap   ? NPU_FLAG_WB_OVERLAP : 0);
 
   if (j.op != NPU_OP_MUL) {
