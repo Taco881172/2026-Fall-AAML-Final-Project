@@ -17,6 +17,8 @@ SECTIONS
         _stext = .;
         KEEP(*crt0.o(.text.startup))
         *(.text.startup)
+        /* 熱函式先放、各自對齊到指定的 I-cache 組（tools/hot_text.py 產生） */
+        INCLUDE runtime/hot_text.ld
         *(.text .text.*)
         *(.gnu.linkonce.t.*)
         _etext = .;

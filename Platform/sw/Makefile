@@ -195,10 +195,10 @@ endif
 build-binary: prepare-src
 	@$(MAKE) link-binary
 
-link-binary: $(STARTUP_OBJ) $(APP_OBJS) $(TFLM_OBJS) $(LINKER_SCRIPT)
+link-binary: $(STARTUP_OBJ) $(APP_OBJS) $(TFLM_OBJS) $(LINKER_SCRIPT) $(RUNTIME_DIR)/hot_text.ld
 	@$(MKDIR) $(BUILD_DIR)
 	@echo ">> [LINK] Finalizing ELF..."
-	$(CXX) $(LDFLAGS) -o $(BUILD_DIR)/main.elf $(filter-out $(LINKER_SCRIPT),$^) $(LDLIBS)
+	$(CXX) $(LDFLAGS) -o $(BUILD_DIR)/main.elf $(filter-out $(LINKER_SCRIPT) $(RUNTIME_DIR)/hot_text.ld,$^) $(LDLIBS)
 	$(OBJCOPY) -O binary $(BUILD_DIR)/main.elf $(BUILD_DIR)/main.bin
 
 ifeq ($(TFLM_MODEL_ENABLED),1)
