@@ -1,0 +1,11 @@
+slack_ns,source,dest,levels,delay_ns,logic_ns,route_ns,skew_ns
+0.134,NPU_0/u_fc/xw_we_reg[1]_rep,NPU_0/u_fc/lane[83].u_xram/mem_reg,0,11.682,0.456,11.226,-0.068
+0.134,NPU_0/u_fc/xw_we_reg[1]_rep,NPU_0/u_fc/lane[87].u_xram/mem_reg,0,11.682,0.456,11.226,-0.068
+0.149,CPU_0/u_Backend/m_EX_MEM/r_rd/data_o_reg[0],CPU_0/u_Backend/m_RAS/stack_reg[0][28],16,12.149,2.818,9.331,0.05
+0.149,CPU_0/u_Backend/m_EX_MEM/r_rd/data_o_reg[0],CPU_0/u_Backend/m_RAS/stack_reg[0][29],16,12.149,2.818,9.331,0.05
+0.157,CPU_0/u_Backend/m_EX_MEM/r_mem_ctrl/data_o_reg[0],CPU_0/u_Backend/m_WB/m_WB_Reg/r_result/data_o_reg[21],18,12.247,3.794,8.454,-0.044
+0.178,CPU_0/u_Backend/m_EX_MEM/r_rd/data_o_reg[0],CPU_0/u_Backend/m_RAS/stack_reg[0][18],16,12.126,2.818,9.308,0.056
+0.178,CPU_0/u_Backend/m_EX_MEM/r_rd/data_o_reg[0],CPU_0/u_Backend/m_RAS/stack_reg[0][19],16,12.126,2.818,9.308,0.056
+0.178,CPU_0/u_Backend/m_EX_MEM/r_rd/data_o_reg[0],CPU_0/u_Backend/m_RAS/stack_reg[0][1],16,12.126,2.818,9.308,0.056
+0.178,CPU_0/u_Backend/m_EX_MEM/r_rd/data_o_reg[0],CPU_0/u_Backend/m_RAS/stack_reg[0][3],16,12.126,2.818,9.308,0.056
+0.195,NPU_0/u_fc/xw_we_reg[1]_rep,NPU_0/u_fc/lane[81].u_xram/mem_reg,0,11.612,0.456,11.156,-0.078
