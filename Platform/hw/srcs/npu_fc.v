@@ -442,7 +442,7 @@ module npu_fc #(
     reg signed [8:0] mul_off1, mul_off2;
     reg signed [8:0] w_off;          // 加到每個串流進來的權重 byte 上
     reg [1:0]  x_skip;               // x stream 開頭要丟掉的 byte 數
-    reg [9:0]  flags;                // {x_bcast, res_add, wb_overlap, xblk[1:0], to_x, flat,
+    reg [10:0] flags;                // {sq2, x_bcast, res_add, wb_overlap, xblk[1:0], to_x, flat,
                                      //  結果留在 store, 追蹤列最大值, postlut}
     wire       f_postlut  = flags[0];
     wire       f_maxtrack = flags[1];
@@ -461,6 +461,10 @@ module npu_fc #(
     // FC（rev 8）：x 只有一列，同時載入每條 lane（X_BEATS = accum / 4）：
     // 所有 `rows` 個輸出都是這一列的結果，相當於各列完全相同的 tensor
     wire       f_bcast    = flags[9] && (op_mode == OP_FC);
+    // SQDIFF 只要列總和時（rev 9，搭配 keep_y，運算元為 STREAM 與 ROW）：
+    // 每個 cycle 兩個元素，第二個走 lane 2（tab1b/tab2b、平方、閒置的
+    // u_rq4），結果只加進列總和
+    wire       f_sq2      = flags[10] && (op_mode == OP_SQDIFF);
     reg  [8:0] x_base;
     wire       sm_mode    = (op_mode == OP_SMSUM) || (op_mode == OP_SMOUT);
     wire       sm_out     = (op_mode == OP_SMOUT);
@@ -506,7 +510,7 @@ module npu_fc #(
                 CFG_MUL_OFF2: mul_off2 <= cfg_data[8:0];
                 CFG_W_OFF:    w_off    <= cfg_data[8:0];
                 CFG_X_SKIP:   x_skip   <= cfg_data[1:0];
-                CFG_FLAGS:    flags    <= cfg_data[9:0];
+                CFG_FLAGS:    flags    <= cfg_data[10:0];
                 CFG_YSTRIDE: y_stride   <= cfg_data;
                 CFG_IN_OFF:  in_off     <= cfg_data[8:0];
                 CFG_MULT:    out_mult   <= cfg_data;
@@ -810,8 +814,10 @@ module npu_fc #(
                             ((op_mode == OP_ROWSUM) || (sel_a == SEL_STREAM) ||
                              (sel_b == SEL_STREAM) || lntail);
     reg         e_active;
-    wire        e_take = (state == S_EW) && e_active && (!ew_stream || bs_valid);
-    assign bs_n = x_take ? x_n : w_take ? w_n : (e_take && ew_stream) ? 3'd1 : 3'd0;
+    wire        e_take = (state == S_EW) && e_active &&
+                         (!ew_stream || (f_sq2 ? bcnt >= 4'd2 : bs_valid));
+    assign bs_n = x_take ? x_n : w_take ? w_n
+                : (e_take && ew_stream) ? (f_sq2 ? 3'd2 : 3'd1) : 3'd0;
 
     // p0：已取 byte；p1：X store 輸出有效，權重加上 offset；
     // p2..p5：lane (npu_mac_pair) 運算中；p6_cap：其總和已確定
@@ -1054,7 +1060,8 @@ module npu_fc #(
     reg        e_start;              // 來自序列器、長度一個 cycle 的脈衝
     reg [6:0]  er;
     reg [8:0]  ec;
-    wire       e_row_last = (ec == outc_m1[8:0]);
+    wire [8:0] oc_last    = f_sq2 ? outc_m1[8:0] - 9'd1 : outc_m1[8:0];   // lane 1 的最後一個 column
+    wire       e_row_last = (ec == oc_last);
     wire       e_last     = e_row_last && ({1'b0, er} + 8'd1 == rows);
     reg signed [31:0] rs_acc;
     wire signed [31:0] rs_next = rs_acc + {{24{bs_data[7]}}, bs_data};
@@ -1078,7 +1085,7 @@ module npu_fc #(
                 ec <= 9'd0;
                 er <= er + 7'd1;
             end else begin
-                ec <= ec + 9'd1;
+                ec <= ec + (f_sq2 ? 9'd2 : 9'd1);
             end
             if (op_mode == OP_ROWSUM) begin
                 rs_acc <= e_row_last ? 32'sd0 : rs_next;
@@ -1226,8 +1233,36 @@ module npu_fc #(
         .clk(clk), .x(t13_p3), .mult(l3_mult),
         .rshift(l3_misc[4:0]), .out_off(l3_misc[13:5]),
         .act_min(l3_misc[21:14]), .act_max(l3_misc[29:22]), .y(t21_m));
+    // ------------------------------------------------------------------
+    // SQDIFF lane 2（f_sq2）：每個 cycle 的第二個元素（同一列的下一個
+    // column），與 lane 1 一樣經過 tab1/tab2（這裡是複本）、相減、平方。
+    // requantize 借用此時閒置的 u_rq4（firmware 把 L4 設成與主路徑相同的
+    // 參數），兩者 stage 數相同，所以 sq2_y 與 q8_y 對齊，只加進列總和。
+    // ------------------------------------------------------------------
+    (* ram_style = "block" *) reg [31:0] tab1b [0:255];
+    (* ram_style = "block" *) reg [31:0] tab2b [0:255];
+    reg  [7:0]  e0_s2, e1_s2, e2_s2, e3_a2, e3_b2;
+    reg  signed [31:0] ta2_q, tb2_q, e5_sub2, e6_x2;
+    reg  signed [7:0]  sq2_y;
+    wire signed [17:0] sq2_in  = e5_sub2[17:0];
+    wire signed [35:0] sq2_out = sq2_in * sq2_in;
+    always @(posedge clk) begin
+        if (vw_we && vw_sel == 4'd2) tab1b[vw_idx[7:0]] <= vw_data;
+        if (vw_we && vw_sel == 4'd3) tab2b[vw_idx[7:0]] <= vw_data;
+        e0_s2 <= hold[15:8];                         // 與 e0_s 同時取的第二個 byte
+        e1_s2 <= e0_s2;
+        e2_s2 <= e1_s2;
+        e3_a2 <= (sel_a == SEL_STREAM) ? e2_s2 : sel_a_byte;   // ROW 運算元兩條 lane 相同
+        e3_b2 <= (sel_b == SEL_STREAM) ? e2_s2 : sel_b_byte;
+        ta2_q <= tab1b[e3_a2];
+        tb2_q <= tab2b[e3_b2];
+        e5_sub2 <= ta2_q - tb2_q;
+        e6_x2 <= sq2_out[31:0];
+        sq2_y <= t31_d;                              // u_rq4 輸出在 q7，再存一拍對齊 q8
+    end
+
     npu_requant u_rq4 (
-        .clk(clk), .x(f_resadd ? e5_add : t23_diff), .mult(l4_mult),
+        .clk(clk), .x(f_sq2 ? e6_x2 : f_resadd ? e5_add : t23_diff), .mult(l4_mult),
         .rshift(l4_misc[4:0]), .out_off(l4_misc[13:5]),
         .act_min(l4_misc[21:14]), .act_max(l4_misc[29:22]), .y(t31_d));
 
@@ -1241,10 +1276,11 @@ module npu_fc #(
     // （結果以 row-major 順序離開 requantize）。
     reg  signed [17:0] rw_acc;
     wire signed [17:0] q8_sx   = {{10{q8_y[7]}}, q8_y};
-    wire signed [17:0] rw_next = (q8_oc == 9'd0) ? q8_sx : rw_acc + q8_sx;
+    wire signed [17:0] sq2_sx  = f_sq2 ? {{10{sq2_y[7]}}, sq2_y} : 18'sd0;   // lane 2
+    wire signed [17:0] rw_next = ((q8_oc == 9'd0) ? q8_sx : rw_acc + q8_sx) + sq2_sx;
     // SMOUT：同樣的總和，針對它寫進 X store 的那一列。
     wire        rw_en = q8_v && ew_mode && (!sm_mode || sm_out);
-    wire        rw_last = rw_en && (q8_oc == outc_m1[8:0]);
+    wire        rw_last = rw_en && (q8_oc == oc_last);
     wire        rw_wr = rw_last && !sm_out;
     always @(posedge clk) begin
         if (rw_en) rw_acc <= rw_next;
@@ -1741,7 +1777,7 @@ module npu_fc #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)       rows_done <= 8'd0;
         else if (state == S_IDLE || e_start) rows_done <= 8'd0;
-        else if (q8_v && ew_mode && q8_oc == outc_m1[8:0])
+        else if (q8_v && ew_mode && q8_oc == oc_last)
                           rows_done <= rows_done + 8'd1;
     end
 
