@@ -7,9 +7,10 @@
 #   2. 在副本的 tb_soc.v / main.cpp 插入探針訊號與 bd_observe()
 #   3. 找 OpTracer::BeginEvent / EndEvent 的位址，跑模擬
 # 用法：analysis/sim/run_breakdown.sh [DDR read latency, 預設 40] [樣本數, 預設 2]
+#       SIM_WORK=<資料夾> 可換副本位置（多個 worktree 平行跑時各用一份）
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
-WORK=$HOME/projects/aaml/sim-work
+WORK=${SIM_WORK:-$HOME/projects/aaml/sim-work}
 LAT=${1:-40}
 SAMPLES=${2:-2}
 export PATH=$HOME/.local/verilator/bin:$HOME/riscv64-unknown-elf-gcc-10.1.0-2020.08.2-x86_64-linux-ubuntu14/bin:$PATH
