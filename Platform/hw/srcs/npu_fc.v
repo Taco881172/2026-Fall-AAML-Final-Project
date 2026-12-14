@@ -733,6 +733,7 @@ module npu_fc #(
     reg  [31:0]      cp2_word;
     reg              cp_end;             // 所有 word 都已發出
     wire             q8x = q8_v && (f_tox || f_lnx);  // 結果寫入 X store
+    wire       [7:0] q8x_odd = f_2x ? q8_y2 : q8_y;   // 奇數 byte：兩條 lane 時是 lane 2
     always @(posedge clk) begin
         // FC：x stream 寫入 X store。逐元素模式：STORE 運算元寫入 Y store，
         // 運算時從那裡讀，並把結果覆寫上去。SMOUT 把 requantize 的輸出
@@ -751,7 +752,7 @@ module npu_fc #(
                    : cp2_v ? {f_xblk, cp2_w}
                    : ew_mode_x ? xd[10:2] : xd[10:2] + x_base;
         xw_data   <= sm_out ? {4{q8_y}}
-                   : q8x   ? {q8_y2, q8_y, q8_y2, q8_y}       // lane 2 在下一個 byte（f_2x）
+                   : q8x   ? {q8x_odd, q8_y, q8x_odd, q8_y}
                    : cp2_v ? cp2_word : hold[31:0];
         xw_we     <= sm_out ? (4'b0001 << q8_oc[1:0])
                    : q8x   ? ((f_2x ? 4'b0011 : 4'b0001) << q8_oc[1:0]) : 4'b1111;
