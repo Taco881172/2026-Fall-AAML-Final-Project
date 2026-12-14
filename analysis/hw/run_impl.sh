@@ -12,11 +12,14 @@ TAG=$1; MHZ=$2; STRATEGY=${3:-}
 WORK=$HOME/projects/aaml/hw-work/$TAG
 source /tools/Xilinx/Vivado/2024.1/settings64.sh
 
-# ---- 1. 副本（保留 boot.hex，build_SoC.tcl 會把它放進 bitstream）----
+# ---- 1. 副本，並編 bootloader（build_SoC.tcl 把 boot.hex 放進 BootROM；
+#         沒有它 Vivado 只給 CRITICAL WARNING，板子收不到 SYNC）----
 mkdir -p "$WORK"
 rsync -a --delete --exclude .git --exclude analysis --exclude 'Platform/build/hw' \
       --exclude 'Platform/build/sw' --exclude 'Platform/build/reports' "$SRC/" "$WORK/"
 cd "$WORK/Platform"
+make -C hw/boot all BUILD_DIR="$WORK/Platform/build/boot" > /dev/null
+test -s build/boot/boot.hex
 
 # ---- 2. 時脈與策略 ----
 sed -i "s/^#define PLATFORM_CLOCK_HZ .*/#define PLATFORM_CLOCK_HZ ${MHZ}000000u/" sw/app/platform_config.h
