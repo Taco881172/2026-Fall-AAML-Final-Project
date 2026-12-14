@@ -707,7 +707,7 @@ module npu_fc #(
     wire             x_take   = (state == S_XLOAD) && (bcnt >= {1'b0, x_n});
     wire             x_store  = x_take && !x_single;
     reg              xw_en;              // 正在存入一個 word 或 byte
-    reg  [3:0]       xw_we;
+    (* max_fanout = 32 *) reg [3:0] xw_we;  // 推 125 塊 BRAM 的 WE，和 xw_addr 一樣要複製（85 MHz）
     reg  [LANES-1:0] xw_lane;            // 寫入的 X store lane（沒有則全為 0）
     reg              yl_we;              // 這個 word 改寫進 Y store
     reg  [6:0]       xw_t;
@@ -817,7 +817,8 @@ module npu_fc #(
     // p2..p5：lane (npu_mac_pair) 運算中；p6_cap：其總和已確定
     reg        p0_v, p0_first, p0_last;
     reg [2:0]  p0_n;
-    reg [7:0]  p0_w0, p0_w1, p0_w2, p0_w3;
+    // p1_r* 被複製到各 lane 附近，p0_w* 也要複製，否則一份 p0_w 要繞到全晶片（85 MHz）
+    (* max_fanout = 4 *) reg [7:0] p0_w0, p0_w1, p0_w2, p0_w3;
     (* max_fanout = 32 *) reg [8:0] p0_d;          // 四個 column 組成的 word
     reg        p1_v, p1_first, p1_last;
     // 給 lane 的權重，該列沒有 byte 的位置為 0

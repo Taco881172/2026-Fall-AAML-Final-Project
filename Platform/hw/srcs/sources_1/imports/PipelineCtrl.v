@@ -219,8 +219,8 @@ assign MEM_clear = buffer_valid_i ? 1'b0 : ~EX_has_result;
 assign WB_en    = 1'b1;
 assign WB_clear = 1'b0;
 
-// Do not pop the frontend on the cycle a redirect is issued: that entry is
-// from the wrong path and is about to be flushed anyway.
+// Do not pop the frontend on the cycle after a redirect (redirect_q_i): what
+// it hands over then is from the old path and the queue is being flushed.
 //
 // Deliberately NOT also gated on ras_redirect_valid_i here (unlike
 // ID_clear below): req_inst_o fans out to every entry of the frontend's
@@ -233,6 +233,12 @@ assign WB_clear = 1'b0;
 // squashes it from ever becoming a real instruction, and the frontend's
 // own ibuf_flush_o (driven by the same redirect_valid_o that carries this
 // RAS pulse) discards the rest of the buffer's wrong-path contents anyway.
-assign req_inst_o = inst_rdy_i & ID_en & ~redirect_flush & ~redirect_q_i;
+//
+// redirect_flush is left out too (85 MHz): forward -> branch compare ->
+// redirect_flush -> pop was the last failing path. Same argument as above:
+// the entry popped on a redirect cycle is wrong-path, ID_clear squashes it,
+// and the frontend flushes the rest one cycle later (redirect_q). ~admit_stall
+// is used instead of ID_en because ID_en itself ORs in redirect_flush.
+assign req_inst_o = inst_rdy_i & ~admit_stall & ~redirect_q_i;
 
 endmodule

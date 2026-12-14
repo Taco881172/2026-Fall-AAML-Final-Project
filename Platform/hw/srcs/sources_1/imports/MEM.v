@@ -56,12 +56,11 @@ module MEM
     ,input   [31:0]  reg_mem_addr_i
     ,input   [31:0]  reg_mem_data_wr_i
     ,input   [ 3:0]  reg_mem_mask_i
-    ,input           reg_mem_cacheable_i // classified in Exec.v now, held by EX_MEM_Reg
+    ,input           reg_mem_fast_i // fast-path eligible, classified in Exec.v, held by EX_MEM_Reg
 
     // ---- completion to WB -------------------------------------------------
     ,output  [31:0]  mem_writeback_value_o
-    ,output          mem_writeback_valid_o
-    ,output          mem_hit_o          // dcache hit_o, observability only
+    ,output          mem_writeback_valid_o    ,output          mem_hit_o          // dcache hit_o, observability only
 
     // ---- occupancy, for PipelineCtrl.v's EX_MEM_Reg hold and Backend_top's
     // admission/load-use interlocks ------------------------------------
@@ -142,17 +141,10 @@ end
 
 assign mem_busy_o = mem_busy_p;
 
-// ---- fast-path eligibility (combinational off EX_MEM_Reg's held output) ---
-// is_cacheable itself is no longer computed here -- it is classified in
-// Exec.v (mem_cacheable_o, mirrors mmu.v's D_ADDR_MIN/D_ADDR_MAX range check)
-// and arrives already held via reg_mem_cacheable_i, same as the address/mask.
-wire is_plain_ldst = reg_mem_rd_i | reg_mem_wr_i; // CBO/fence.i never assert these
-wire is_cacheable  = reg_mem_cacheable_i;
-wire is_unaligned_half = (reg_mem_addr_i[1:0] == 2'b11) & (reg_mem_ctrl_i[2:0] == 3'b010); // lh/sh straddle
-wire is_unaligned_word = (reg_mem_addr_i[1:0] != 2'b00) & (reg_mem_ctrl_i[2:0] == 3'b100); // lw/sw misaligned
-wire is_misaligned = is_unaligned_half | is_unaligned_word;
-
-wire dispatch_is_fast = req_p & is_plain_ldst & is_cacheable & ~is_misaligned;
+// ---- fast-path eligibility -----------------------------------------------
+// Plain aligned cacheable ld/st, classified in Exec.v (mem_fast_o) and held
+// by EX_MEM_Reg, so only req_p is ANDed in here (85 MHz).
+wire dispatch_is_fast = req_p & reg_mem_fast_i;
 
 // ---- fence.i: whole-D-cache writeback, handled here instead of in lsu.v ----
 wire dispatch_is_fencei = req_p & (reg_mem_ctrl_i == 4'b0110);
@@ -273,8 +265,26 @@ assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;
 assign dcache_req_wr_o = dispatch_is_fast ? reg_mem_wr_i   : mmu_dcache_wr;
 
-// fast path's own value extraction -- mirrors lsu.v's, computed combinationally
-// off the held fields (already stable for the whole window, no latch needed).
+// ---- fast path completes one cycle after the D-cache answers (85 MHz) ----
+// The cycle the D-cache answers was address mux -> tag compare -> way select
+// -> byte align -> WB, the longest path in the CPU. Now that cycle ends at
+// fast_data_p and the access completes on the next one, from the register.
+// mem_busy_o / EX_MEM_Reg's hold / the load-use interlock all key off
+// mem_writeback_valid_o, so they simply last one cycle longer. Back-to-back
+// mem ops are not affected: PipelineCtrl.v's admission never uses
+// mem_confirmed_hit_i (a second mem op always waits for mem_busy to drop).
+reg        fast_done_p;              // fast access answered last cycle
+reg [31:0] fast_data_p;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) fast_done_p <= 1'b0;
+    else        fast_done_p <= mem_fast_active & dcache_resp_valid_i;
+end
+always @(posedge clk_i) begin
+    if (mem_fast_active & dcache_resp_valid_i) fast_data_p <= dcache_resp_data_i;
+end
+
+// fast path's own value extraction -- mirrors lsu.v's, off fast_data_p and
+// EX_MEM_Reg's held fields (still held: mem_busy only drops after completion).
 // Misalignment is already excluded from the fast path, so no resp_u_type
 // stitching is needed.
 wire mem_fast_sign = reg_mem_ctrl_i[3] & (reg_mem_ctrl_i[1:0] != 2'b11) & reg_mem_rd_i; // mirrors lsu.v's sign_inst
@@ -284,15 +294,14 @@ wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;            
 reg [31:0] mem_fast_value_r;
 always @(*) begin
     case (reg_mem_mask_i)
-        4'b0001: mem_fast_value_r = {24'b0, dcache_resp_data_i[ 7: 0]};
-        4'b0010: mem_fast_value_r = {24'b0, dcache_resp_data_i[15: 8]};
-        4'b0100: mem_fast_value_r = {24'b0, dcache_resp_data_i[23:16]};
-        4'b1000: mem_fast_value_r = {24'b0, dcache_resp_data_i[31:24]};
-        4'b0011: mem_fast_value_r = {16'b0, dcache_resp_data_i[15: 0]};
-        4'b0110: mem_fast_value_r = {16'b0, dcache_resp_data_i[23: 8]};
-        4'b1100: mem_fast_value_r = {16'b0, dcache_resp_data_i[31:16]};
-        4'b1111: mem_fast_value_r = dcache_resp_data_i;
-        default: mem_fast_value_r = dcache_resp_data_i;
+        4'b0001: mem_fast_value_r = {24'b0, fast_data_p[ 7: 0]};
+        4'b0010: mem_fast_value_r = {24'b0, fast_data_p[15: 8]};
+        4'b0100: mem_fast_value_r = {24'b0, fast_data_p[23:16]};
+        4'b1000: mem_fast_value_r = {24'b0, fast_data_p[31:24]};
+        4'b0011: mem_fast_value_r = {16'b0, fast_data_p[15: 0]};
+        4'b0110: mem_fast_value_r = {16'b0, fast_data_p[23: 8]};
+        4'b1100: mem_fast_value_r = {16'b0, fast_data_p[31:16]};
+        default: mem_fast_value_r = fast_data_p;
     endcase
     if (mem_fast_sign && mem_fast_lh && mem_fast_value_r[15])
         mem_fast_value_r = {16'hFFFF, mem_fast_value_r[15:0]};
@@ -301,9 +310,12 @@ always @(*) begin
 end
 
 // ---- merged completion: single source of truth for Backend_top.v ----
-assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
+// While mem_fast_active the fast access is still waiting for the D-cache, so
+// nothing completes; on fast_done_p nothing else can be in flight.
+assign mem_writeback_valid_o = fast_done_p     ? 1'b1                :
+                               mem_fast_active ? 1'b0                :
                                fencei_active   ? dcache_clean_done_i : lsu_writeback_valid;
-assign mem_writeback_value_o = mem_fast_active ? mem_fast_value_r    :
+assign mem_writeback_value_o = fast_done_p     ? mem_fast_value_r    :
                                fencei_active   ? 32'b0               : lsu_writeback_value;
 
 endmodule

@@ -113,8 +113,8 @@ module Exec(
     ,output wire [31:0] mem_addr_o
     ,output wire [ 3:0] mem_mask_o
     ,output wire [31:0] mem_data_wr_o
-    // cacheable-address classification, computed here instead of MEM.v (Phase 1 roadmap)
-    ,output wire         mem_cacheable_o
+    // fast-path eligibility (plain aligned cacheable ld/st), held by EX_MEM_Reg for MEM.v
+    ,output wire         mem_fast_o
 
     // MUL/DIV
     ,output wire is_MUL_DIV_o
@@ -313,13 +313,17 @@ wire mem_is_sw_w = (mem_ctrl_o[2:0] == 3'b100) & mem_wr_en_o & mem_req_o;
 
 assign mem_addr_o = reg_fwd_data1_o + imm_o;
 
-// Cacheable-address classification, moved here from MEM.v: same range check
-// mmu.v's d_cachable uses (mmu.v:3-4,76), duplicated as a plain combinational
-// function of mem_addr_o so MEM.v no longer has to re-derive it after the
-// address arrives one stage later.
+// Fast-path eligibility (plain aligned cacheable ld/st), classified here so
+// MEM.v's dispatch_is_fast is just req_p & this held bit (85 MHz: it selects
+// the dcache address on the load-hit -> WB path). Cacheable uses the same
+// range check as mmu.v's d_cachable (mmu.v:3-4,76); misaligned = lh/sh
+// straddling a word, or lw/sw not word-aligned.
 localparam [31:0] D_ADDR_MIN = 32'h6000_0000;
 localparam [31:0] D_ADDR_MAX = 32'hFFFF_FFFF;
-assign mem_cacheable_o = (mem_addr_o >= D_ADDR_MIN) && (mem_addr_o <= D_ADDR_MAX);
+wire mem_cacheable_w  = (mem_addr_o >= D_ADDR_MIN) && (mem_addr_o <= D_ADDR_MAX);
+wire mem_misaligned_w = ((mem_addr_o[1:0] == 2'b11) & (mem_ctrl_o[2:0] == 3'b010)) |
+                        ((mem_addr_o[1:0] != 2'b00) & (mem_ctrl_o[2:0] == 3'b100));
+assign mem_fast_o = (mem_rd_en_o | mem_wr_en_o) & mem_cacheable_w & ~mem_misaligned_w;
 
 reg [31:0] mem_data_wr_r;
 reg [ 3:0] mem_mask_r;
