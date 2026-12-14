@@ -1,143 +1,128 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// npu_fc: matrix engine for FULLY_CONNECTED.
+// npu_fc：FULLY_CONNECTED 用的矩陣引擎。
 //
 //   y[t][oc] = clamp( requant( bias[oc] + sum_d w[oc][d] * (x[t][d] + in_off) )
 //                     + out_off )           t < rows (<=125), oc < outc (<=512)
 //
-// One START does a whole block of output channels:
-//   1. BIAS    read bias[0..outc)            -> bias RAM
-//   2. XLOAD   read x[rows][accum]           -> X store (skipped when the
-//              (optional)                       store already holds this x)
-//   3. WSTREAM read w[outc][accum] once, four weight bytes per cycle. All
-//              are multiplied with the matching x bytes of all tokens at the
-//              same time (125 MAC lanes; one DSP48 does one weight for two
-//              lanes, see npu_mac_pair; the device has 240 DSP48E1, so the
-//              last LUT_PAIRS pairs of lanes use multipliers in ordinary
-//              logic, npu_mac_pair_lut).
-//      at the end of each weight row the 125 sums are copied out and
-//      requantised one per cycle (bias, offset correction, fixed-point
-//      multiply, rounding shift, clamp) into the Y store, while the next
-//      row is already accumulating.
-//   4. YWRITE  write y back to memory, one AXI burst sequence per token row.
+// 一次 START 會處理一整個 block 的輸出通道：
+//   1. BIAS    讀 bias[0..outc)              -> bias RAM
+//   2. XLOAD   讀 x[rows][accum]             -> X store（若 store 裡已經是
+//              （可選）                          這份 x 則略過）
+//   3. WSTREAM 把 w[outc][accum] 讀過一遍，每個 cycle 四個權重 byte。這些
+//              權重同時與所有 token 對應的 x byte 相乘（125 條 MAC lane；
+//              一顆 DSP48 為兩條 lane 處理一個權重，見 npu_mac_pair；元件上
+//              只有 240 顆 DSP48E1，所以最後 LUT_PAIRS 對 lane 改用一般邏輯
+//              做的乘法器，見 npu_mac_pair_lut）。
+//      每一列權重結束時，125 個總和被複製出來，每個 cycle 做一個 requantize
+//      （bias、offset 修正、定點數乘法、帶捨入的右移、clamp），寫進 Y store；
+//      同時下一列已經開始累加。
+//   4. YWRITE  把 y 寫回記憶體，每個 token 列一串 AXI burst。
 //
-// X store: 125 block RAMs (one per token) x 512 words of four bytes, read
-// four columns at a time and loaded a word per cycle.
-// Both offsets are folded out of the lanes, which multiply plain bytes:
+// X store：125 塊 block RAM（每個 token 一塊）x 512 個 4-byte word，
+// 一次讀四個 column，每個 cycle 載入一個 word。
+// 兩個 offset 都移到 lane 之外處理，lane 只做純 byte 相乘：
 //   sum (w+woff)*(x+off) = sum w*x + woff * sum x + off * sum (w+woff)
-// (sum x is kept per token when the X store is written, the sums of w per
-// weight row.)
-// The read side asks for the next bus burst while the previous one is still
-// arriving (CFG RD_MODE), so a row of weights is not held up between bursts.
+// （寫入 X store 時順便記錄每個 token 的 sum x；sum w 則是每列權重各一個。）
+// 讀取端會在前一個 burst 還在傳的時候就請求下一個 burst（CFG RD_MODE），
+// 所以一列權重不會卡在 burst 與 burst 之間。
 //
-// All pointers must be 4-byte aligned, accum and outc multiples of 4.
+// 所有指標都必須 4-byte 對齊，accum 與 outc 必須是 4 的倍數。
 //
-// The same engine does BATCH_MATMUL, where the "weights" are activations too:
-//   - W_OFF is a weight offset (applied outside the lanes, see above);
-//   - X_SKIP drops the first 0..3 bytes of the x stream, so x itself may start
-//     at any address (rows of 125 bytes are not word aligned);
-//   - the row length (accum) can be any number of bytes, only the total
-//     weight stream must be a whole number of words.
+// 同一個引擎也處理 BATCH_MATMUL，此時「權重」也是 activation：
+//   - W_OFF 是權重的 offset（在 lane 之外處理，見上）；
+//   - X_SKIP 丟掉 x stream 開頭 0..3 個 byte，所以 x 本身可以從任意位址
+//     開始（125 byte 的列不是 word 對齊）；
+//   - 列長 (accum) 可以是任意 byte 數，只要整個權重 stream 是整數個 word。
 //
-// Element-wise mode (OP_MODE != 0), one element per cycle, rows x cols:
+// 逐元素模式 (OP_MODE != 0)，每個 cycle 一個元素，rows x cols：
 //   ADD / SUB / SQDIFF   y = requant( f( tab1[a], tab2[b] ) )
 //   MUL                  y = requant( (a + off1) * (b + off2) )
-//   ROWSUM               rsum[r] = sum_c a[r][c]          (no y)
-// The requantisation, Y store and write-back are the ones used by FC.
-// Each operand comes from one of four places:
-//   STREAM  a full rows x cols tensor read from memory while computing
-//   STORE   a full tensor loaded first, into the Y store: the pass reads it
-//           there and writes its result over it
-//   ROW     one value per row,    written by the CPU into rowvec
-//   COL     one value per column, written by the CPU into colvec
-// tab1/tab2 (256 x 32 bit) hold the per-operand fixed-point scaling of
-// ADD/SUB/SQDIFF, computed by the CPU with the TFLM routine. Like the other
-// small memories they are written by the CPU word by word (VEC) or read by
-// the NPU from memory in one burst (a start with start_vload).
+//   ROWSUM               rsum[r] = sum_c a[r][c]          （不產生 y）
+// requantize、Y store 與寫回都沿用 FC 的那一套。
+// 每個運算元可以來自四個地方之一：
+//   STREAM  完整的 rows x cols tensor，在計算時從記憶體讀入
+//   STORE   完整的 tensor，先載入 Y store：運算時從那裡讀，結果再覆寫
+//           回原處
+//   ROW     每列一個值，由 CPU 寫入 rowvec
+//   COL     每行一個值，由 CPU 寫入 colvec
+// tab1/tab2（256 x 32 bit）存放 ADD/SUB/SQDIFF 每個運算元的定點縮放，
+// 由 CPU 用 TFLM 的函式算好。跟其他小記憶體一樣，它們可由 CPU 逐 word
+// 寫入 (VEC)，或由 NPU 一次 burst 從記憶體讀入（帶 start_vload 的 start）。
 //
-// Attention without leaving the NPU (one head at a time):
-//   1. FC mode (Q.K^T) with FLAGS: every requantised score goes through
-//      `postlut` (the scale-MUL / mask-ADD / const-ADD of the graph folded into
-//      one 256-entry table), the running maximum of each row is kept in
-//      `rowmax`, and the result stays in the Y store (no write-back).
-//   2. SMSUM: rsum[r] = sum_c tab1[rowmax[r] - y[r][c]]   (softmax, first pass;
-//      tab1 holds exp() in the accumulation format). The CPU reads the row
-//      sums, takes the reciprocals and writes them to rmult/rshift.
-//   3. SMOUT: p[r][c] = requant(tab2[rowmax[r] - y[r][c]]) with the row's own
-//      multiplier and shift (softmax, second pass), written into the X store.
-//   4. FC mode (P.V) with the x operand already in the X store.
-// Two passes over the Y store instead of an "online" single pass keep the
-// fixed-point result bit-identical to the reference softmax.
-// When exp() is 0 for every element below the row maximum (the model's
-// softmax: its input scale is so large that diff_min is 0), steps 2 and 3
-// collapse: step 1 also counts the elements equal to the maximum (rowcnt),
-// and OP_SMDEG writes a whole word per cycle into the X store, P[count] where
-// a score equals the maximum and -128 elsewhere, with P[] and the row sums
-// from rmult (filled by the CPU, see npu_attn.h).
+// 完全不離開 NPU 的 attention（一次一個 head）：
+//   1. FC 模式 (Q.K^T) 加上 FLAGS：每個 requantize 後的分數都經過 `postlut`
+//      （把圖中的 scale-MUL / mask-ADD / const-ADD 合併成一張 256 項的表），
+//      每列的即時最大值記在 `rowmax`，結果留在 Y store（不寫回）。
+//   2. SMSUM：rsum[r] = sum_c tab1[rowmax[r] - y[r][c]]（softmax 第一趟；
+//      tab1 存的是累加格式的 exp()）。CPU 讀出各列總和，取倒數後寫進
+//      rmult/rshift。
+//   3. SMOUT：p[r][c] = requant(tab2[rowmax[r] - y[r][c]])，使用該列自己的
+//      multiplier 與 shift（softmax 第二趟），寫入 X store。
+//   4. FC 模式 (P.V)，x 運算元已經在 X store 裡。
+// 對 Y store 掃兩趟、而不是「online」單趟，可讓定點結果與參考 softmax
+// 逐 bit 相同。
+// 當所有小於該列最大值的元素其 exp() 都是 0 時（本模型的 softmax：輸入
+// scale 大到 diff_min 為 0），步驟 2 和 3 可以合併：步驟 1 同時計算等於
+// 最大值的元素個數 (rowcnt)，OP_SMDEG 每個 cycle 寫一整個 word 到 X store，
+// 分數等於最大值處寫 P[count]，其餘寫 -128；P[] 與列總和來自 rmult
+// （由 CPU 填入，見 npu_attn.h）。
 //
-// LayerNorm tail in one pass (OP_LNTAIL). The five nodes that end a layer
-// normalisation,
+// 一趟完成 LayerNorm 尾段 (OP_LNTAIL)。結束一個 layer normalization 的
+// 五個節點，
 //   s = MUL(r[row], g[col])   a = MUL(x, s)   m = MUL(mean[row], s)
 //   d = SUB(b[col], m)        y = ADD(a, d)
-// are computed element by element in one pipeline: x is streamed once and
-// only y is written back. Every stage is the same arithmetic as the
-// stand-alone MUL / SUB / ADD (own offsets, multiplier, shift, clamp), so y
-// is bit-identical to running the five nodes one after the other.
-//   r, mean   one value per row     (rowvec, rowvec2)
-//   g         one value per column  (colvec)
-//   b         per column, already through the SUB's first scale table (colw)
-//   tab3      the SUB's second scale table; tab1 / tab2 those of the ADD
+// 在同一條 pipeline 裡逐元素計算：x 只串流讀一次，只有 y 會寫回。每個
+// stage 的算術都與單獨的 MUL / SUB / ADD 相同（各自的 offset、multiplier、
+// shift、clamp），所以 y 與逐一執行五個節點的結果逐 bit 相同。
+//   r, mean   每列一個值      (rowvec, rowvec2)
+//   g         每行一個值      (colvec)
+//   b         每行一個值，已經過 SUB 的第一張 scale 表 (colw)
+//   tab3      SUB 的第二張 scale 表；tab1 / tab2 則是 ADD 的
 //
-// FC output into the X store (FLAGS.to_x, FLAGS.xblk; CFG X_BASE): the
-// output of a layer is the x of the next one. With to_x a block's results
-// are not written to the Y store or memory but into the X store, token t's
-// lane, at byte xblk*512 + oc. X_BASE (words) is where the block's own x is
-// loaded and read, so x can sit in the part of the store the last block
-// will fill. That last block keeps its result in the Y store
-// (FLAGS.keep_y), and OP_YTOX then copies rows x outc bytes from the Y
-// store to byte xblk*512 of every lane, a word per cycle. The next layer
-// starts without loading x. (Neither path keeps the X store row sums that
-// a non-zero W_OFF needs.) OP_LNTAIL with to_x (rev 7) writes y the same way,
-// byte xblk*512 + column of row r's lane, and also writes it back as usual:
-// the layers that read the LayerNorm output skip loading their x.
+// FC 輸出直接寫進 X store（FLAGS.to_x、FLAGS.xblk；CFG X_BASE）：一層的
+// 輸出就是下一層的 x。開啟 to_x 時，block 的結果不寫進 Y store 或記憶體，
+// 而是寫進 X store 中 token t 的 lane，位置為 byte xblk*512 + oc。
+// X_BASE（以 word 計）是這個 block 自己的 x 載入與讀取的位置，所以 x 可以
+// 放在最後一個 block 才會填入的區域。最後那個 block 把結果留在 Y store
+// (FLAGS.keep_y)，接著 OP_YTOX 把 rows x outc 個 byte 從 Y store 複製到
+// 每條 lane 的 byte xblk*512，每個 cycle 一個 word。下一層開始時就不必
+// 再載入 x。（這兩條路徑都不會保留非零 W_OFF 所需的 X store 列總和。）
+// OP_LNTAIL 搭配 to_x（rev 7）也用同樣方式寫 y：寫到第 r 列 lane 的
+// byte xblk*512 + column，同時照常寫回記憶體：讀取 LayerNorm 輸出的
+// 那幾層就可以略過載入 x。
 //
-// FLAGS.x_bcast (FC, rev 8): x is a single row of accum bytes, written into
-// every lane as it arrives, for a layer whose input rows are all the same
-// (the attention output of a layer whose attention is uniform); with res_add
-// that layer and its residual ADD run in one pass for all rows.
+// FLAGS.x_bcast（FC，rev 8）：x 只有一列 accum 個 byte，資料一到就寫入每條
+// lane，用於輸入各列完全相同的層（attention 是均勻分布時該層的 attention
+// 輸出）；搭配 res_add，該層與其 residual ADD 可一趟處理完所有列。
 //
-// Residual ADD in the FC epilogue (FLAGS.res_add, rev 6). OP_YLOAD first
-// loads the residual, rows x outc bytes, into the Y store; the FC then sends
-// each result y through tab1 and the matching residual byte through tab2 and
-// requantises their sum with u_rq4 (L4 registers, idle in FC mode). The sum z
-// overwrites the residual, the store is written back as usual and rsum[t]
-// collects every z row (for the MEAN that follows).
+// FC 收尾 (epilogue) 中的 residual ADD（FLAGS.res_add，rev 6）。OP_YLOAD 先把
+// residual（rows x outc 個 byte）載入 Y store；接著 FC 把每個結果 y 送過
+// tab1、對應的 residual byte 送過 tab2，再用 u_rq4（L4 暫存器，FC 模式下
+// 閒置）對兩者之和做 requantize。和 z 覆寫 residual，store 照常寫回，
+// rsum[t] 累加每一列的 z（給後面的 MEAN 用）。
 //
-// OP_MEAN (rev 6): out[r] = (number of thresholds <= rsum[r]) - 128, the 255
-// thresholds in tab3, eight binary-search steps per row; the bytes go to the
-// unused row 127 of the Y store and are written back as ceil(rows / 4) words.
-// rsum is left as it was.
+// OP_MEAN（rev 6）：out[r] = （<= rsum[r] 的門檻個數）- 128，255 個門檻放在
+// tab3，每列做八步二分搜尋；結果 byte 放到 Y store 沒用到的第 127 列，
+// 再以 ceil(rows / 4) 個 word 寫回。rsum 保持不變。
 //
-// FLAGS.wb_overlap (element-wise, rev 6): the write-back starts with the pass
-// and writes row r as soon as its last element is in the Y store, sharing
-// the store's read port with the pipeline (which reads a STORE operand word
-// once per four columns).
+// FLAGS.wb_overlap（逐元素，rev 6）：寫回與運算同時開始，第 r 列的最後一個
+// 元素一進 Y store 就把該列寫回，與 pipeline 共用 store 的讀取埠
+// （pipeline 每四個 column 才讀一次 STORE 運算元的 word）。
 //
-// By-products and output options:
-//   - FC mode: colsum[oc] = sum over the token rows of y[t][oc]. Read by the
-//     CPU; with FLAGS.keep_y nothing is written back (a BATCH_MATMUL whose
-//     other operand is one repeated value only needs these sums).
-//   - element-wise modes: rsum[r] = sum over the columns of y[r][c] (the
-//     following MEAN needs nothing else; with FLAGS.keep_y the tensor itself
-//     is not written back).
-//   - FLAGS.flat (FC mode): y is written back in the order it is produced,
-//     y[oc][t] with the tokens of one channel side by side, i.e. transposed.
-//   - write-back streams one beat per cycle (read-ahead from the Y store
-//     through a 4-entry FIFO).
+// 副產品與輸出選項：
+//   - FC 模式：colsum[oc] = 所有 token 列的 y[t][oc] 總和。由 CPU 讀取；
+//     搭配 FLAGS.keep_y 則完全不寫回（另一個運算元只是單一重複值的
+//     BATCH_MATMUL 只需要這些總和）。
+//   - 逐元素模式：rsum[r] = 所有 column 的 y[r][c] 總和（後面的 MEAN
+//     只需要這個；搭配 FLAGS.keep_y 則 tensor 本身不寫回）。
+//   - FLAGS.flat（FC 模式）：y 依產生順序寫回，也就是 y[oc][t]，同一通道
+//     的各 token 相鄰，即轉置後的結果。
+//   - 寫回時每個 cycle 送一個 beat（透過 4 項 FIFO 從 Y store 預先讀取）。
 //////////////////////////////////////////////////////////////////////////////////
 
-// Four bytes per word, written whole or byte by byte. `en` selects the
-// lane, `we` (shared by all lanes) the bytes.
+// 每個 word 四個 byte，可整個寫或逐 byte 寫。`en` 選擇 lane，`we`
+// （所有 lane 共用）選擇 byte。
 module npu_xram (
     input             clk,
     input             en,
@@ -159,33 +144,31 @@ module npu_xram (
     end
 endmodule
 
-// Multiply-accumulate for two lanes (lo, hi), four weights per cycle, on four
-// DSP48E1. One multiplier does one weight for both lanes:
+// 兩條 lane（lo、hi）的乘加，每個 cycle 四個權重，用四顆 DSP48E1。
+// 一個乘法器同時為兩條 lane 處理一個權重：
 //     (hi * 2^17 + lo') * w  =  (hi * w) * 2^17 + (lo' * w)
-// and the post-adder of the second DSP of a couple adds two such products
-// (weights 0+1 and 2+3). lo' = lo + 128 is lane lo's byte as an unsigned
-// number (the caller takes 128 * sum(w) off again): hi * 2^17 + lo' then
-// always fits the 25-bit multiplier input, and with |w| <= 128 the sum of two
-// lo' * w is within +-65280, a signed 17-bit number. So the low 17 bits of
-// the couple's sum are lane lo's part, and the upper bits are lane hi's part
-// minus one when the low part is negative (its sign bit borrows); adding that
-// bit back gives it exactly.
-// The sums over the row are kept in ordinary registers (the DSP post-adder
-// cannot keep two of them apart).
+// 一對 DSP 中第二顆的 post-adder 把兩個這樣的乘積相加（權重 0+1 與 2+3）。
+// lo' = lo + 128 是把 lane lo 的 byte 當成無號數（呼叫端會再扣回
+// 128 * sum(w)）：這樣 hi * 2^17 + lo' 一定放得進 25-bit 的乘法器輸入，
+// 而且 |w| <= 128 時兩個 lo' * w 的和落在 +-65280 內，是有號 17-bit 數。
+// 因此這對 DSP 的和，低 17 bit 是 lane lo 的部分，高位元則是 lane hi 的
+// 部分，但在低位部分為負時會少 1（其符號位元借了位）；把該位元加回去
+// 就能得到正確值。
+// 整列的累加和放在一般暫存器裡（DSP 的 post-adder 無法把兩個和分開保存）。
 module npu_mac_pair (
     input                    clk,
-    input             [31:0] xlo,     // lane lo: the x bytes for weights 0..3
-    input             [31:0] xhi,     // lane hi
-    input      signed [7:0]  w0,      // weights (0 = unused)
+    input             [31:0] xlo,     // lane lo：權重 0..3 對應的 x byte
+    input             [31:0] xhi,     // lane hi 的 x byte
+    input      signed [7:0]  w0,      // 權重（0 = 未使用）
     input      signed [7:0]  w1,
     input      signed [7:0]  w2,
     input      signed [7:0]  w3,
-    input                    v,       // x/w valid
-    input                    first,   // first element of a row: restart the sums
-    output     signed [27:0] acc_lo,  // sum of w * (lo + 128)
-    output     signed [27:0] acc_hi   // sum of w * hi
+    input                    v,       // x/w 有效
+    input                    first,   // 一列的第一個元素：重新開始累加
+    output     signed [27:0] acc_lo,  // w * (lo + 128) 的總和
+    output     signed [27:0] acc_hi   // w * hi 的總和
 );
-    // |sum| <= 2048 * 255 * 128 < 2^26: 28 bits hold it
+    // |sum| <= 2048 * 255 * 128 < 2^26：28 bit 放得下
     (* use_dsp = "no" *) reg signed [27:0] a_lo, a_hi;
     assign acc_lo = a_lo;
     assign acc_hi = a_hi;
@@ -194,9 +177,9 @@ module npu_mac_pair (
     (* use_dsp = "yes" *) reg signed [32:0] m0, m1, m2, m3;
     (* use_dsp = "yes" *) reg signed [33:0] q01, q23;
     (* use_dsp = "no" *)  reg signed [18:0] s_lo, s_hi;
-    // Every pair keeps its own copy of the control bits: they enable 56
-    // accumulator bits right next to them. (Merged into one register for all
-    // pairs they would have to reach across the whole array in one cycle.)
+    // 每一對都保有自己一份控制位元：它們要致能旁邊 56 個 accumulator
+    // bit。（若合併成所有 pair 共用的一個暫存器，就必須在一個 cycle 內
+    // 跨越整個陣列。）
     (* dont_touch = "true" *) reg v1, v2, v3, v4, f1, f2, f3, f4;
     wire signed [16:0] l01 = q01[16:0];
     wire signed [16:0] l23 = q23[16:0];
@@ -222,9 +205,9 @@ module npu_mac_pair (
     end
 endmodule
 
-// Two lanes without DSP48E1 (there are not enough of them for every pair):
-// eight small multipliers in ordinary logic, same timing. Here both lanes
-// are plain: acc_lo = sum of w * lo.
+// 不用 DSP48E1 的兩條 lane（DSP 不夠每一對都用）：八個用一般邏輯做的
+// 小乘法器，時序相同。這裡兩條 lane 都是一般數值：
+// acc_lo = w * lo 的總和。
 module npu_mac_pair_lut (
     input                    clk,
     input             [31:0] xlo,
@@ -266,7 +249,7 @@ module npu_mac_pair_lut (
     end
 endmodule
 
-// Fixed delay of N clock cycles (N >= 1).
+// 固定延遲 N 個 clock cycle（N >= 1）。
 module npu_delay #(
     parameter W = 8,
     parameter N = 4
@@ -289,12 +272,12 @@ module npu_delay #(
     assign q = st[N - 1].r;
 endmodule
 
-// The TFLM requantisation of npu_fc's main pipeline as a stand-alone block:
+// npu_fc 主 pipeline 的 TFLM requantize，獨立成一個模組：
 //   y = clamp(RoundingDivideByPOT(SaturatingRoundingDoublingHighMul(x, mult),
 //                                 rshift) + out_off)
-// y is valid 8 clock cycles after x.
+// y 在 x 之後 8 個 clock cycle 有效。
 module npu_requant #(
-    parameter XW = 32                    // bits of x that carry information
+    parameter XW = 32                    // x 中帶有資訊的 bit 數
 ) (
     input                    clk,
     input      signed [XW-1:0] x,
@@ -306,16 +289,15 @@ module npu_requant #(
     output reg signed [7:0]  y
 );
     wire signed [32:0] mult_s = {1'b0, mult};
-    wire signed [63:0] r3_w;             // x * mult, four cycles after x
+    wire signed [63:0] r3_w;             // x * mult，在 x 之後四個 cycle
     generate
         if (XW <= 25) begin : narrow
-            // x fits the A port of one DSP48E1, so Vivado builds the product
-            // from two DSPs that share A through the ACIN cascade. Left free
-            // to pack the registers below into them, it produced (in the full
-            // design only) a second DSP without its A registers: the upper
-            // partial product then ran two cycles ahead of the lower one. The
-            // RTL simulation cannot show that; the board did. dont_touch keeps
-            // these registers as plain flip-flops and the DSPs combinational.
+            // x 放得進一顆 DSP48E1 的 A 埠，所以 Vivado 用兩顆經由 ACIN
+            // cascade 共用 A 的 DSP 來組成乘積。若任由它把下面的暫存器併進
+            // DSP，它（只有在完整設計中）會產生一顆沒有 A 暫存器的 DSP：
+            // 於是高位部分乘積比低位的早了兩個 cycle。RTL 模擬看不出這個
+            // 問題，板子上才看得到。dont_touch 讓這些暫存器保持為一般
+            // flip-flop，DSP 則維持純組合邏輯。
             (* dont_touch = "true" *) reg signed [XW-1:0] r0_x;
             (* use_dsp = "yes", dont_touch = "true" *) reg signed [XW+32:0] r1_p;
             (* dont_touch = "true" *) reg signed [XW+32:0] r2_p, r3_p;
@@ -325,12 +307,12 @@ module npu_requant #(
                 r2_p <= r1_p;
                 r3_p <= r2_p;
             end
-            assign r3_w = r3_p;          // sign-extended to 64 bits
+            assign r3_w = r3_p;          // 符號延伸到 64 bit
         end else begin : wide
             reg signed [XW-1:0] r0_x;
             (* use_dsp = "yes" *) reg signed [XW+32:0] r1_p;
             reg signed [63:0] r2_p, r3_p;
-            wire signed [63:0] r1_ext = r1_p;   // sign-extended (or exact) to 64 bits
+            wire signed [63:0] r1_ext = r1_p;   // 符號延伸（或剛好）到 64 bit
             always @(posedge clk) begin
                 r0_x <= x;
                 r1_p <= r0_x * mult_s;
@@ -363,32 +345,32 @@ module npu_requant #(
 endmodule
 
 module npu_fc #(
-    parameter LUT_PAIRS = 8              // MAC pairs without DSP48E1
+    parameter LUT_PAIRS = 8              // 沒有 DSP48E1 的 MAC pair 數
 ) (
     input             clk,
     input             rst_n,
 
-    // configuration registers (written one per custom instruction)
+    // 設定暫存器（每道自訂指令寫一個）
     input             cfg_we,
     input      [5:0]  cfg_idx,
     input      [31:0] cfg_data,
-    // small memories written by the CPU: 0 rowvec, 1 colvec, 2 tab1, 3 tab2,
+    // CPU 寫入的小記憶體：0 rowvec, 1 colvec, 2 tab1, 3 tab2,
     // 4 rmult, 5 rshift, 6 postlut, 7 rowvec2, 8 colw, 9 tab3
-    // (or filled from memory by a start with start_vload, see below)
+    // （或由帶 start_vload 的 start 從記憶體填入，見下）
     input             vec_we,
     input      [3:0]  vec_sel,
     input      [9:0]  vec_idx,
     input      [31:0] vec_data,
-    // row sums (ROWSUM, SMSUM, element-wise) and column sums (FC)
+    // 列總和（ROWSUM、SMSUM、逐元素）與行總和（FC）
     input      [6:0]  rs_idx,
     output     [31:0] rs_data,
     input      [8:0]  cs_idx,
     output     [31:0] cs_data,
-    // start a block; load_x = 1 reads x into the X store first
+    // 啟動一個 block；load_x = 1 時先把 x 讀進 X store
     input             start,
     input             start_load_x,
-    // start_vload = 1: instead of a block, read vl_cnt words at vl_ptr into
-    // the small memory vl_sel, from its index 0
+    // start_vload = 1：不執行 block，而是從 vl_ptr 讀 vl_cnt 個 word，
+    // 從索引 0 開始寫入小記憶體 vl_sel
     input             start_vload,
     input      [3:0]  vl_sel,
     input      [10:0] vl_cnt,
@@ -396,7 +378,7 @@ module npu_fc #(
     output            busy,
     output reg        done,
 
-    // AXI read
+    // AXI 讀取
     output reg [31:0] m_araddr,
     output reg [7:0]  m_arlen,
     output reg        m_arvalid,
@@ -406,7 +388,7 @@ module npu_fc #(
     input             m_rlast,
     output            m_rready,
 
-    // AXI write
+    // AXI 寫入
     output reg [31:0] m_awaddr,
     output reg [7:0]  m_awlen,
     output reg        m_awvalid,
@@ -421,7 +403,7 @@ module npu_fc #(
     localparam LANES = 125;
 
     // ------------------------------------------------------------------
-    // configuration
+    // 設定
     // ------------------------------------------------------------------
     localparam CFG_X_PTR = 6'd0,  CFG_W_PTR = 6'd1,   CFG_B_PTR = 6'd2,
                CFG_Y_PTR = 6'd3,  CFG_ROWS = 6'd4,    CFG_ACCUM = 6'd5,
@@ -437,65 +419,64 @@ module npu_fc #(
                OP_MUL = 4'd4, OP_ROWSUM = 4'd5, OP_SMSUM = 4'd6,
                OP_SMOUT = 4'd7, OP_LNTAIL = 4'd8, OP_YTOX = 4'd9,
                OP_YLOAD = 4'd10, OP_SMDEG = 4'd11, OP_MEAN = 4'd12;
-    // LayerNorm tail: three registers for each of its first four stages
+    // LayerNorm 尾段：前四個 stage 每個各有三個暫存器
     //   +0 multiplier   +1 {act_max, act_min, out_off[8:0], rshift[4:0]}
-    //   +2 {offset of the second operand [8:0], of the first [8:0]}
+    //   +2 {第二個運算元的 offset [8:0], 第一個的 [8:0]}
     localparam CFG_L1 = 6'd24, CFG_L2 = 6'd27, CFG_L3 = 6'd30, CFG_L4 = 6'd33;
-    // RD_MODE bit 0: ask for the next read burst while the previous one is
-    // still arriving (two outstanding bursts). 0 after reset.
+    // RD_MODE bit 0：前一個讀取 burst 還在傳時就請求下一個
+    // （同時兩個未完成的 burst）。reset 後為 0。
     localparam CFG_RD_MODE = 6'd36;
-    // X_BASE: word offset of x in the X store (FC mode; 0 after reset)
+    // X_BASE：x 在 X store 中的 word offset（FC 模式；reset 後為 0）
     localparam CFG_X_BASE = 6'd37;
     localparam SEL_STREAM = 2'd0, SEL_STORE = 2'd1, SEL_ROW = 2'd2,
                SEL_COL = 2'd3;
 
     reg [31:0] x_ptr, w_ptr, b_ptr, y_ptr;
     reg [7:0]  rows;                 // 1..125
-    reg [11:0] accum;                // bytes per weight row, multiple of 4, <= 2048
-    reg [11:0] accum_m1;             // accum - 1, registered for the stream compare
-    reg [9:0]  outc;                 // output channels in this block, multiple of 4, <= 512
-    reg [9:0]  outc_m1;              // (element-wise: outc is the column count)
+    reg [11:0] accum;                // 每列權重的 byte 數，4 的倍數，<= 2048
+    reg [11:0] accum_m1;             // accum - 1，先暫存起來給 stream 比較用
+    reg [9:0]  outc;                 // 此 block 的輸出通道數，4 的倍數，<= 512
+    reg [9:0]  outc_m1;              // （逐元素模式：outc 為 column 數）
     reg [3:0]  op_mode;
     reg [1:0]  sel_a, sel_b;
     reg signed [8:0] mul_off1, mul_off2;
-    reg signed [8:0] w_off;          // added to every streamed weight byte
-    reg [1:0]  x_skip;               // leading bytes of the x stream to drop
+    reg signed [8:0] w_off;          // 加到每個串流進來的權重 byte 上
+    reg [1:0]  x_skip;               // x stream 開頭要丟掉的 byte 數
     reg [9:0]  flags;                // {x_bcast, res_add, wb_overlap, xblk[1:0], to_x, flat,
-                                     //  keep y in the store, track row max, postlut}
+                                     //  結果留在 store, 追蹤列最大值, postlut}
     wire       f_postlut  = flags[0];
     wire       f_maxtrack = flags[1];
     wire       f_keep_y   = flags[2];
     wire       f_flat     = flags[3] && (op_mode == OP_FC);
     wire       f_tox      = flags[4] && (op_mode == OP_FC);
-    // LayerNorm tail with to_x (rev 7): y also into the X store, as the x of
-    // the FULLY_CONNECTED layers that read it, and still written back
+    // LayerNorm 尾段搭配 to_x（rev 7）：y 也寫進 X store，作為讀取它的
+    // FULLY_CONNECTED 層的 x，同時照常寫回記憶體
     wire       f_lnx      = flags[4] && (op_mode == OP_LNTAIL);
     wire [1:0] f_xblk     = flags[6:5];
-    // element-wise: write each output row back as soon as it is complete
+    // 逐元素模式：每個輸出列一完成就立刻寫回
     wire       f_wbov     = flags[7];
-    // FC: residual ADD in the epilogue, z = rq4(tab1[y] + tab2[res]), with the
-    // residual already in the Y store (OP_YLOAD) and z written over it
+    // FC：收尾時做 residual ADD，z = rq4(tab1[y] + tab2[res])，residual
+    // 事先已在 Y store（OP_YLOAD），z 直接覆寫上去
     wire       f_resadd   = flags[8] && (op_mode == OP_FC);
-    // FC (rev 8): x is one row, loaded into every lane at once (X_BEATS =
-    // accum / 4): all `rows` outputs are that row's, as for a tensor whose
-    // rows are all the same
+    // FC（rev 8）：x 只有一列，同時載入每條 lane（X_BEATS = accum / 4）：
+    // 所有 `rows` 個輸出都是這一列的結果，相當於各列完全相同的 tensor
     wire       f_bcast    = flags[9] && (op_mode == OP_FC);
     reg  [8:0] x_base;
     wire       sm_mode    = (op_mode == OP_SMSUM) || (op_mode == OP_SMOUT);
     wire       sm_out     = (op_mode == OP_SMOUT);
-    reg [31:0] y_stride;             // bytes between consecutive y rows
+    reg [31:0] y_stride;             // 相鄰兩個 y 列之間的 byte 數
     reg signed [8:0]  in_off;
     reg [31:0] out_mult;             // 0 .. 2^31-1
     reg [4:0]  out_rshift;
     reg signed [8:0]  out_off;
     reg signed [7:0]  act_min, act_max;
     reg [19:0] x_beats, w_beats;     // rows*accum/4, outc*accum/4
-    // LayerNorm tail, stages 1..4 (stage 5 uses the registers above)
+    // LayerNorm 尾段，stage 1..4（stage 5 使用上面的暫存器）
     reg [31:0] l1_mult, l2_mult, l3_mult, l4_mult;
     reg [29:0] l1_misc, l2_misc, l3_misc, l4_misc;
     reg [17:0] l1_offs, l2_offs, l3_offs;
     wire       lntail = (op_mode == OP_LNTAIL);
-    reg        rd_two;               // two outstanding read bursts allowed
+    reg        rd_two;               // 允許同時兩個未完成的讀取 burst
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)                                x_base <= 9'd0;
@@ -553,7 +534,7 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // main sequencer
+    // 主控序列器 (main sequencer)
     // ------------------------------------------------------------------
     localparam S_IDLE = 4'd0, S_BIAS = 4'd1, S_XLOAD = 4'd2, S_WSTREAM = 4'd3,
                S_WFIN = 4'd4, S_YWRITE = 4'd5, S_DONE = 4'd6, S_EW = 4'd7,
@@ -563,18 +544,17 @@ module npu_fc #(
     assign busy = (state != S_IDLE);
 
     // ------------------------------------------------------------------
-    // AXI reader: `rd_total` beats starting at `rd_base`, split into bursts of
-    // at most 256 beats that do not cross a 4 KB boundary. With RD_MODE.0 the
-    // next burst is requested while the previous one is still arriving, so
-    // the slave's latency is not paid between bursts.
+    // AXI 讀取器：從 `rd_base` 開始讀 `rd_total` 個 beat，切成每次最多
+    // 256 個 beat、且不跨 4 KB 邊界的 burst。開啟 RD_MODE.0 時，前一個
+    // burst 還在傳就請求下一個，因此 burst 之間不必再付一次 slave 的 latency。
     // ------------------------------------------------------------------
     localparam R_IDLE = 2'd0, R_CALC = 2'd1, R_AR = 2'd2;
     reg  [1:0]  r_state;
     reg  [31:0] r_addr;
-    reg  [19:0] r_left;       // beats still to request
-    reg  [8:0]  r_beats;      // beats in the burst being requested (1..256)
-    reg  [1:0]  r_out;        // bursts requested and not completely received
-    reg         rd_go;        // one-cycle request from the sequencer
+    reg  [19:0] r_left;       // 尚待請求的 beat 數
+    reg  [8:0]  r_beats;      // 正在請求的 burst 的 beat 數（1..256）
+    reg  [1:0]  r_out;        // 已請求但尚未完全收到的 burst 數
+    reg         rd_go;        // 來自序列器、長度一個 cycle 的請求
     reg  [31:0] rd_base;
     reg  [19:0] rd_total;
 
@@ -582,19 +562,19 @@ module npu_fc #(
     wire [10:0] r_cap     = (r_to_4k > 11'd256) ? 11'd256 : r_to_4k;
     wire [8:0]  r_beats_n = (r_left < {9'd0, r_cap}) ? r_left[8:0] : r_cap[8:0];
 
-    // Read FIFO between the bus and the consumer.
+    // 匯流排與使用端之間的讀取 FIFO。
     (* ram_style = "distributed" *) reg [31:0] rf_mem [0:63];
     reg  [5:0]  rf_wr, rf_rd;
     reg  [6:0]  rf_cnt;                               // 0..64
     wire        rf_valid = (rf_cnt != 7'd0);
     wire [31:0] rf_data  = rf_mem[rf_rd];
     assign m_rready = (r_out != 2'd0) && !rf_cnt[6];
-    wire axi_fire   = m_rready && m_rvalid;           // bus -> FIFO
+    wire axi_fire   = m_rready && m_rvalid;           // 匯流排 -> FIFO
     wire ar_fire    = m_arvalid && m_arready;
     wire last_fire  = axi_fire && m_rlast;
-    wire beat_ready;                                  // consumer can take a beat
-    wire beat_fire  = rf_valid && beat_ready;         // FIFO -> consumer
-    // nothing requested, nothing on the way, nothing buffered
+    wire beat_ready;                                  // 使用端可以接收一個 beat
+    wire beat_fire  = rf_valid && beat_ready;         // FIFO -> 使用端
+    // 沒有請求、沒有在途資料、也沒有緩衝資料
     wire rd_idle    = (r_state == R_IDLE) && !rd_go && (r_out == 2'd0) && !rf_valid;
 
     always @(posedge clk) begin
@@ -644,15 +624,15 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // byte serialiser: bus beats (four bytes) in, up to four bytes per cycle
-    // out. Up to eight bytes are held, the next byte in hold[7:0]; a new beat
-    // is accepted whenever at most four will be left.
+    // byte 序列化器：輸入匯流排 beat（四個 byte），每個 cycle 最多輸出
+    // 四個 byte。最多暫存八個 byte，下一個 byte 位於 hold[7:0]；只要收下後
+    // 剩餘不超過四個，就接收新的 beat。
     // ------------------------------------------------------------------
-    reg  [63:0] hold;                 // bytes beyond bcnt are zero
-    reg  [3:0]  bcnt;                 // bytes in `hold`
+    reg  [63:0] hold;                 // 超過 bcnt 的 byte 都是 0
+    reg  [3:0]  bcnt;                 // `hold` 中的 byte 數
     wire        bs_valid  = (bcnt != 4'd0);
     wire [7:0]  bs_data   = hold[7:0];
-    wire [2:0]  bs_n;                 // bytes the active consumer takes (0..4)
+    wire [2:0]  bs_n;                 // 目前使用端要取的 byte 數（0..4）
     wire        ser_phase = (state == S_XLOAD) || (state == S_WSTREAM) ||
                             (state == S_EW);
     wire [3:0]  bcnt_after = bcnt - {1'b0, bs_n};
@@ -687,7 +667,7 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // bias RAM
+    // bias RAM（每個輸出通道的 bias）
     // ------------------------------------------------------------------
     (* ram_style = "block" *) reg [31:0] bias_mem [0:511];
     reg  [8:0]  bias_wi;
@@ -703,22 +683,22 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // X store: load (row major stream -> one RAM per token)
+    // X store：載入（row-major 串流 -> 每個 token 一塊 RAM）
     // ------------------------------------------------------------------
-    // requantisation output stage (declared here: it also feeds the X store)
+    // requantize 的輸出 stage（宣告在這裡：它也會寫入 X store）
     reg               q8_v;
     reg  [6:0]        q8_t;
     reg  [8:0]        q8_oc;
     reg  [7:0]        q8_y;
-    // A whole word (four bytes) per cycle, except: the leading bytes that are
-    // dropped, the last word of a row whose length is not a multiple of four,
-    // and whatever follows the last row (padding up to a whole bus word).
-    // Every row starts a new word in its lane.
-    reg  [1:0]       xskip_cnt;          // leading bytes still to drop
-    reg  [10:0]      xd;                 // column being written (multiple of 4)
-    reg  [11:0]      x_rem;              // bytes left in the row
-    reg  [7:0]       xr;                 // rows stored so far
-    reg  [LANES-1:0] xt_onehot;          // token being written
+    // 每個 cycle 寫一整個 word（四個 byte），以下例外：開頭要丟掉的 byte、
+    // 長度不是 4 的倍數的列的最後一個 word，以及最後一列之後的資料
+    // （補齊到整個匯流排 word 的 padding）。
+    // 每一列在自己的 lane 中都從新的 word 開始。
+    reg  [1:0]       xskip_cnt;          // 開頭尚待丟掉的 byte 數
+    reg  [10:0]      xd;                 // 正在寫入的 column（4 的倍數）
+    reg  [11:0]      x_rem;              // 該列剩餘的 byte 數
+    reg  [7:0]       xr;                 // 目前已存入的列數
+    reg  [LANES-1:0] xt_onehot;          // 正在寫入的 token
     wire             x_skipb  = (xskip_cnt != 2'd0);
     wire             x_all    = (xr == rows);
     wire             x_single = x_skipb || x_all;
@@ -726,33 +706,32 @@ module npu_fc #(
     wire [2:0]       x_n      = x_single ? 3'd1 : x_last ? x_rem[2:0] : 3'd4;
     wire             x_take   = (state == S_XLOAD) && (bcnt >= {1'b0, x_n});
     wire             x_store  = x_take && !x_single;
-    reg              xw_en;              // a word or byte is being stored
+    reg              xw_en;              // 正在存入一個 word 或 byte
     reg  [3:0]       xw_we;
-    reg  [LANES-1:0] xw_lane;            // X store lane written (none: all 0)
-    reg              yl_we;              // the word goes to the Y store instead
+    reg  [LANES-1:0] xw_lane;            // 寫入的 X store lane（沒有則全為 0）
+    reg              yl_we;              // 這個 word 改寫進 Y store
     reg  [6:0]       xw_t;
     (* max_fanout = 32 *) reg [8:0]  xw_addr;
     (* max_fanout = 32 *) reg [31:0] xw_data;
-    wire             ew_mode_x = (op_mode != OP_FC);   // (ew_mode, declared below)
+    wire             ew_mode_x = (op_mode != OP_FC);   // （ew_mode，宣告在下方）
 
-    // OP_YTOX: a Y store word read in cycle k (cp_v) is in yq* in k+1 (cp1_v)
-    // and, as it goes to the X store (OP_SMDEG: made into probabilities), in
-    // cp2_word in k+2 (cp2_v). The extra stage keeps the X store's write
-    // data from waiting on the store's read and the comparisons: cp2_v
-    // selects the data of every copy of xw_data (max_fanout: replicated).
+    // OP_YTOX：在 cycle k 讀出的 Y store word (cp_v) 於 k+1 出現在 yq* (cp1_v)，
+    // 寫往 X store 時（OP_SMDEG：轉換成機率）於 k+2 出現在 cp2_word (cp2_v)。
+    // 多加這一級，是為了讓 X store 的寫入資料不必等 store 的讀取與比較：
+    // cp2_v 選擇每一份 xw_data 複本的資料
+    // （max_fanout：會被複製）。
     reg              cp_v, cp1_v;
     (* max_fanout = 24 *) reg cp2_v;
     reg  [6:0]       cp_t, cp1_t, cp2_t;
     reg  [6:0]       cp_w, cp1_w, cp2_w;
     reg  [31:0]      cp2_word;
-    reg              cp_end;             // every word issued
-    wire             q8x = q8_v && (f_tox || f_lnx);  // result into the X store
+    reg              cp_end;             // 所有 word 都已發出
+    wire             q8x = q8_v && (f_tox || f_lnx);  // 結果寫入 X store
     always @(posedge clk) begin
-        // FC: the x stream goes to the X store. Element-wise: the STORE
-        // operand goes to the Y store, where the pass reads it and writes its
-        // result over it. SMOUT writes the requantisation output (the
-        // softmax result) to the X store, byte by byte; FC with to_x does
-        // the same with its result. OP_YTOX copies Y store words.
+        // FC：x stream 寫入 X store。逐元素模式：STORE 運算元寫入 Y store，
+        // 運算時從那裡讀，並把結果覆寫上去。SMOUT 把 requantize 的輸出
+        // （softmax 結果）逐 byte 寫進 X store；FC 搭配 to_x 時也同樣處理
+        // 它的結果。OP_YTOX 則複製 Y store 的 word。
         xw_en     <= sm_out ? q8_v : (q8x || x_store || cp2_v);
         xw_lane   <= sm_out ? (q8_v ? ({{(LANES-1){1'b0}}, 1'b1} << q8_t) : {LANES{1'b0}})
                    : q8x   ? ({{(LANES-1){1'b0}}, 1'b1} << q8_t)
@@ -788,9 +767,9 @@ module npu_fc #(
         end
     end
 
-    // Sum of every row stored in the X store (the weight offset is applied
-    // outside the lanes: sum (w + w_off) * x = sum w * x + w_off * sum x).
-    // Rows written by SMOUT are summed further down (rw_acc).
+    // X store 中每一列的總和（權重 offset 在 lane 之外處理：
+    // sum (w + w_off) * x = sum w * x + w_off * sum x）。
+    // SMOUT 寫入的列在後面另外加總 (rw_acc)。
     wire signed [9:0] x_b0 = {{2{hold[7]}},  hold[7:0]};
     wire signed [9:0] x_b1 = (x_n >= 3'd2) ? {{2{hold[15]}}, hold[15:8]}  : 10'sd0;
     wire signed [9:0] x_b2 = (x_n >= 3'd3) ? {{2{hold[23]}}, hold[23:16]} : 10'sd0;
@@ -810,22 +789,22 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // weight stream -> MAC lanes
+    // 權重串流 -> MAC lane
     // ------------------------------------------------------------------
-    reg  [10:0] wd;                       // column of the next weight byte (multiple of 4)
-    reg  [11:0] w_rem;                    // weight bytes left in the row
-    wire        w_last = (w_rem <= 12'd4);                  // this take ends the row
+    reg  [10:0] wd;                       // 下一個權重 byte 的 column（4 的倍數）
+    reg  [11:0] w_rem;                    // 該列剩餘的權重 byte 數
+    wire        w_last = (w_rem <= 12'd4);                  // 這次取完該列就結束
     wire [2:0]  w_n    = w_last ? w_rem[2:0] : 3'd4;
-    // Rows whose sums wait for the requantisation: 0, 1 or (for a moment) 2.
-    // The last bytes of a row may only be taken when the sums of the row
-    // before will have left the shadow registers by the time these arrive.
+    // 等待 requantize 的列（其總和）數：0、1，或（短暫地）2。
+    // 只有在前一列的總和會在這些 byte 抵達之前離開 shadow 暫存器時，
+    // 才可以取這一列的最後幾個 byte。
     reg  [1:0]  fin_cnt;
-    reg         ser_near_end;             // at most four tokens left to serialise
+    reg         ser_near_end;             // 最多只剩四個 token 待序列化
     wire        fin_pending = (fin_cnt != 2'd0);
     wire        w_fin_ok = (fin_cnt == 2'd0) || (fin_cnt == 2'd1 && ser_near_end);
     wire        w_take = (state == S_WSTREAM) && (bcnt >= {1'b0, w_n}) &&
                          !(w_last && !w_fin_ok);
-    // element-wise issue (declared here, defined further down)
+    // 逐元素模式的發送（在此宣告，定義在下方）
     wire        ew_mode   = (op_mode != OP_FC);
     wire        ew_stream = !sm_mode &&
                             ((op_mode == OP_ROWSUM) || (sel_a == SEL_STREAM) ||
@@ -834,14 +813,14 @@ module npu_fc #(
     wire        e_take = (state == S_EW) && e_active && (!ew_stream || bs_valid);
     assign bs_n = x_take ? x_n : w_take ? w_n : (e_take && ew_stream) ? 3'd1 : 3'd0;
 
-    // p0: bytes taken; p1: X store output valid, weights offset;
-    // p2..p5: the lanes (npu_mac_pair) work; p6_cap: their sums are final
+    // p0：已取 byte；p1：X store 輸出有效，權重加上 offset；
+    // p2..p5：lane (npu_mac_pair) 運算中；p6_cap：其總和已確定
     reg        p0_v, p0_first, p0_last;
     reg [2:0]  p0_n;
     reg [7:0]  p0_w0, p0_w1, p0_w2, p0_w3;
-    (* max_fanout = 32 *) reg [8:0] p0_d;          // word of four columns
+    (* max_fanout = 32 *) reg [8:0] p0_d;          // 四個 column 組成的 word
     reg        p1_v, p1_first, p1_last;
-    // the weights for the lanes, 0 where the row has no byte
+    // 給 lane 的權重，該列沒有 byte 的位置為 0
     (* max_fanout = 32 *) reg signed [7:0] p1_r0;
     (* max_fanout = 32 *) reg signed [7:0] p1_r1;
     (* max_fanout = 32 *) reg signed [7:0] p1_r2;
@@ -851,12 +830,12 @@ module npu_fc #(
     reg        p3_v, p3_first, p3_last;
     reg        p4_v, p4_first, p4_last;
     reg        p5_v, p5_first, p5_last;
-    reg signed [10:0] p2_ws, p3_ws, p4_ws, p5_ws;  // sum of the four weights
-    reg signed [12:0] p2_wo;              // W_OFF times the number of weights
-    reg signed [10:0] p3_wr, p4_wr, p5_wr; // sum of the four weights, without W_OFF
-    reg        p6_cap;                    // lane sums are final for one row
-    reg signed [20:0] sum_w;              // sum of the weights of the row
-    reg signed [20:0] sum_wo;             // sum of the weights + W_OFF
+    reg signed [10:0] p2_ws, p3_ws, p4_ws, p5_ws;  // 四個權重的和
+    reg signed [12:0] p2_wo;              // W_OFF 乘以權重個數
+    reg signed [10:0] p3_wr, p4_wr, p5_wr; // 四個權重的和，不含 W_OFF
+    reg        p6_cap;                    // lane 的總和已確定（一列）
+    reg signed [20:0] sum_w;              // 該列權重的總和
+    reg signed [20:0] sum_wo;             // 權重總和 + W_OFF
     wire signed [12:0] w_off_x = {{4{w_off[8]}}, w_off};
 
     always @(posedge clk or negedge rst_n) begin
@@ -891,7 +870,7 @@ module npu_fc #(
                : (p1_n == 3'd3) ? (w_off_x <<< 1) + w_off_x
                :                  (w_off_x <<< 2);
         p2_first <= p1_first;  p2_last <= p1_last;
-        p3_ws <= p2_ws + $signed(p2_wo[10:0]);       // weights + W_OFF (fits: 4 * 255)
+        p3_ws <= p2_ws + $signed(p2_wo[10:0]);       // 權重 + W_OFF（放得下：4 * 255）
         p3_first <= p2_first;  p3_last <= p2_last;
         p3_wr <= p2_ws;
         p4_ws <= p3_ws;   p4_first <= p3_first;  p4_last <= p3_last;  p4_wr <= p3_wr;
@@ -909,11 +888,11 @@ module npu_fc #(
         end
     end
 
-    wire [31:0]        xq  [0:LANES];        // [LANES] is a dummy partner
+    wire [31:0]        xq  [0:LANES];        // [LANES] 是虛設的配對對象
     wire signed [27:0] acc [0:LANES];
     assign xq[LANES] = 32'd0;
-    // The X store is read a word of four columns at a time.
-    // The last LUT_PAIRS pairs are built without DSP48E1 (the device has 240).
+    // X store 一次讀出一個含四個 column 的 word。
+    // 最後 LUT_PAIRS 對不使用 DSP48E1（元件上只有 240 顆）。
     localparam PAIRS     = (LANES + 1) / 2;
     localparam DSP_LANES = 2 * (PAIRS - LUT_PAIRS);
     genvar gi;
@@ -941,22 +920,22 @@ module npu_fc #(
     endgenerate
 
     // ------------------------------------------------------------------
-    // per-row finish: copy the sums out, then requantise one per cycle.
-    // The copies are read through a two-stage multiplexer (s1, s2), so a
-    // token reaches the requantisation (q0) three cycles after it is selected.
+    // 每列的收尾：把總和複製出來，再每個 cycle requantize 一個。
+    // 複本經由兩級多工器 (s1, s2) 讀取，所以 token 被選中後三個 cycle
+    // 才會進入 requantize (q0)。
     // ------------------------------------------------------------------
     wire signed [27:0] shadow_w [0:127];
-    reg  [9:0]  oc_cnt;                  // row (output channel) being accumulated
+    reg  [9:0]  oc_cnt;                  // 正在累加的列（輸出通道）
     reg  [9:0]  cap_oc;
-    reg signed [20:0] cap_sw;            // sum of the row's weights
-    reg signed [20:0] cap_swo;           // ... with W_OFF added to each
+    reg signed [20:0] cap_sw;            // 該列權重的總和
+    reg signed [20:0] cap_swo;           // ……每個權重都加上 W_OFF
     reg signed [31:0] cap_bias;
     reg         ser_active;
-    reg  [7:0]  ser_t;                   // token being selected
+    reg  [7:0]  ser_t;                   // 正在被選取的 token
     reg signed [29:0] off_prod;
     reg signed [31:0] lo_base;
     reg signed [31:0] row_const;         // bias + in_off * sum (w + w_off)
-    reg signed [31:0] row_const_lo;      // the same - 128 * sum w (lane lo of a DSP pair)
+    reg signed [31:0] row_const_lo;      // 同上再減 128 * sum w（DSP pair 中的 lane lo）
 
     generate
         for (gi = 0; gi < 128; gi = gi + 1) begin : shd
@@ -972,13 +951,13 @@ module npu_fc #(
         end
     endgenerate
 
-    reg signed [27:0] sg [0:15];         // stage 1: one of eight, sixteen times
+    reg signed [27:0] sg [0:15];         // 第 1 級：八選一，共十六組
     reg               s1_v, s2_v;
     reg  [6:0]        s1_t, s2_t;
     reg  [9:0]        s1_oc, s2_oc;
     reg               s2_lo;
-    reg signed [27:0] s2_x;              // stage 2: the selected sum
-    // row sums of the X store, and W_OFF times the selected one
+    reg signed [27:0] s2_x;              // 第 2 級：選中的總和
+    // X store 的列總和，以及 W_OFF 乘以選中的那個
     (* ram_style = "distributed" *) reg [18:0] sx_mem [0:127];
     reg  signed [18:0] sx1;
     (* use_dsp = "no" *) reg signed [27:0] wsx2;
@@ -998,26 +977,26 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // element-wise mode
+    // 逐元素模式 : 為等一下elementwise運算做好元素設定
     // ------------------------------------------------------------------
-    // small memories written by the CPU
-    reg [31:0] rowvec [0:31];        // 4 row values per word
-    reg [31:0] rowvec2 [0:31];       // a second value per row (LayerNorm tail)
-    reg [31:0] colvec [0:127];       // 4 column values per word
+    // CPU 寫入的小記憶體
+    reg [31:0] rowvec [0:31];        // 每個 word 存 4 個列值
+    reg [31:0] rowvec2 [0:31];       // 每列的第二個值（LayerNorm 尾段）
+    reg [31:0] colvec [0:127];       // 每個 word 存 4 個行值
     (* ram_style = "block" *) reg [31:0] tab1 [0:255];
     (* ram_style = "block" *) reg [31:0] tab2 [0:255];
     reg [31:0] rsum [0:127];
     assign rs_data = rsum[rs_idx];
-    // attention
-    reg [31:0] postlut [0:63];       // 256 bytes, 4 per word
-    reg [7:0]  rowmax  [0:127];      // running maximum of each row (signed)
-    reg [6:0]  rowcnt  [0:127];      // how many elements of the row equal it
-    reg [31:0] rmult   [0:127];      // per-row softmax multiplier (reciprocal)
-    reg [4:0]  rshiftm [0:127];      // per-row softmax shift
-    reg [7:0]  yq0, yq1, yq2, yq3;   // Y store read data (also read by the softmax passes)
+    // attention 用
+    reg [31:0] postlut [0:63];       // 256 byte，每個 word 4 個
+    reg [7:0]  rowmax  [0:127];      // 每列的即時最大值（有號）
+    reg [6:0]  rowcnt  [0:127];      // 該列中等於最大值的元素個數
+    reg [31:0] rmult   [0:127];      // 每列的 softmax multiplier（倒數）
+    reg [4:0]  rshiftm [0:127];      // 每列的 softmax shift
+    reg [7:0]  yq0, yq1, yq2, yq3;   // Y store 讀出的資料（softmax 兩趟也會讀）
 
-    // One write port for all of them: the CPU (VEC instruction) or, while a
-    // load from memory runs, the read FIFO.
+    // 全部共用一個寫入埠：來源是 CPU（VEC 指令），或在從記憶體載入
+    // 期間來自讀取 FIFO。
     reg  [3:0]  vl_sel_r;
     reg  [9:0]  vl_idx;
     wire        vl_fire = (state == S_VLOAD) && beat_fire;
@@ -1044,10 +1023,10 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // LayerNorm tail (OP_LNTAIL): stages 1..4, tN = value visible N cycles
-    // after the element was taken (e0 = t0). Stage 5 is the normal ADD path
-    // of the element-wise pipeline, entered at e3.
-    //   t1        r, mean, g, x, b' read
+    // LayerNorm 尾段 (OP_LNTAIL)：stage 1..4，tN = 元素被取入後 N 個 cycle
+    // 才看得到的值（e0 = t0）。Stage 5 就是逐元素 pipeline 一般的 ADD
+    // 路徑，從 e3 進入。
+    //   t1        讀取 r, mean, g, x, b'
     //   t2, t3    (r + off) * (g + off)                     -> requant  -> s   (t11)
     //   t12, t13  (x + off) * (s + off), (mean + off) * (s + off)
     //                                                       -> requant  -> a, m (t21)
@@ -1070,8 +1049,8 @@ module npu_fc #(
     wire        [6:0]  t31_r;
     wire        [8:0]  t31_c;
 
-    // element counters
-    reg        e_start;              // one-cycle pulse from the sequencer
+    // 元素計數器
+    reg        e_start;              // 來自序列器、長度一個 cycle 的脈衝
     reg [6:0]  er;
     reg [8:0]  ec;
     wire       e_row_last = (ec == outc_m1[8:0]);
@@ -1106,16 +1085,16 @@ module npu_fc #(
         end
     end
 
-    // e0: element taken        e1: X store / rowvec / colvec read
-    // e2: store byte selected  e3: operands a, b
-    // e4: tables read          e5: combine         e6: value for requant
+    // e0：取入元素       e1：讀 X store / rowvec / colvec
+    // e2：選出 store byte  e3：運算元 a, b
+    // e4：查表           e5：合併            e6：送去 requant 的值
     reg        e0_v, e1_v, e2_v, e3_v, e4_v, e5_v, e6_v;
     reg [6:0]  e0_r, e1_r, e2_r, e3_r, e4_r, e5_r, e6_r;
     reg [8:0]  e0_c, e1_c, e2_c, e3_c, e4_c, e5_c, e6_c;
-    reg [7:0]  e0_s, e1_s, e2_s;                 // stream byte
+    reg [7:0]  e0_s, e1_s, e2_s;                 // 串流 byte
     reg [7:0]  e1_rowb, e2_rowb, e1_colb, e2_colb;
     reg [7:0]  e3_a, e3_b;
-    // softmax passes: Y store byte, row maximum, "last element of the row"
+    // softmax 兩趟：Y store byte、列最大值、「該列最後一個元素」
     reg [7:0]  e2_yb, e2_max;
     reg [31:0] e_ylat;
     reg        e0_rl, e1_rl, e2_rl, e3_rl, e4_rl;
@@ -1144,7 +1123,7 @@ module npu_fc #(
         end else begin
             e0_v <= e_take && (op_mode != OP_ROWSUM);
             e1_v <= e0_v; e2_v <= e1_v;
-            e3_v <= lntail ? t_v[31] : e2_v;     // the tail joins at stage 3
+            e3_v <= lntail ? t_v[31] : e2_v;     // 尾段從 stage 3 加入
             e4_v <= e3_v; e5_v <= e4_v; e6_v <= e5_v;
         end
     end
@@ -1159,9 +1138,9 @@ module npu_fc #(
         e2_r <= e1_r;  e2_c <= e1_c;  e2_s <= e1_s;
         e2_rowb <= e1_rowb;  e2_colb <= e1_colb;
         e2_rl <= e1_rl;
-        // The Y store is read (at e0) only for the first column of a word;
-        // the word is kept here for the other three, leaving the read port to
-        // the write-back in between (FLAGS.wb_overlap).
+        // Y store 只在一個 word 的第一個 column 時讀取（於 e0）；
+        // 其餘三個 column 使用這裡保存的 word，讓中間的空檔把讀取埠
+        // 留給寫回使用 (FLAGS.wb_overlap)。
         if (e1_v && e1_c[1:0] == 2'd0) e_ylat <= {yq3, yq2, yq1, yq0};
         e2_yb <= (e1_c[1:0] == 2'd0) ? yq0 : (e1_c[1:0] == 2'd1) ? e_ylat[15:8]
                : (e1_c[1:0] == 2'd2) ? e_ylat[23:16] : e_ylat[31:24];
@@ -1170,8 +1149,8 @@ module npu_fc #(
         e3_r <= lntail ? t31_r : e2_r;
         e3_c <= lntail ? t31_c : e2_c;
         e3_rl <= e2_rl;
-        // softmax: both tables are indexed by (row maximum - value), 0..255
-        // LayerNorm tail: the operands of its last stage, the ADD
+        // softmax：兩張表都以 (列最大值 - 值) 為索引，0..255
+        // LayerNorm 尾段：最後一個 stage（ADD）的運算元
         e3_a <= sm_mode ? (e2_max - e2_yb) : lntail ? t31_a
               : f_resadd ? q8_y : sel_a_byte;
         e3_b <= sm_mode ? (e2_max - e2_yb) : lntail ? t31_d
@@ -1198,7 +1177,7 @@ module npu_fc #(
               : {{12{e5_mul[19]}}, e5_mul};
         e6_r <= e5_r;  e6_c <= e5_c;
     end
-    // LayerNorm tail, stages 1..4 (declared above)
+    // LayerNorm 尾段，stage 1..4（宣告在上方）
     wire [31:0] rowvec_t  = rowvec[e0_r[6:2]];
     wire [31:0] rowvec2_t = rowvec2[e0_r[6:2]];
     wire [31:0] colvec_t  = colvec[e0_c[8:2]];
@@ -1257,12 +1236,12 @@ module npu_fc #(
     npu_delay #(.W(8),  .N(10)) u_da  (.clk(clk), .d(t21_a),   .q(t31_a));
     npu_delay #(.W(16), .N(31)) u_drc (.clk(clk), .d({e0_r, e0_c}), .q({t31_r, t31_c}));
 
-    // By-product of ADD / SUB / SQDIFF / MUL: the sum of every output row
-    // (results leave the requantisation in row-major order).
+    // ADD / SUB / SQDIFF / MUL 的副產品：每個輸出列的總和
+    // （結果以 row-major 順序離開 requantize）。
     reg  signed [17:0] rw_acc;
     wire signed [17:0] q8_sx   = {{10{q8_y[7]}}, q8_y};
     wire signed [17:0] rw_next = (q8_oc == 9'd0) ? q8_sx : rw_acc + q8_sx;
-    // SMOUT: the same sum, of the row it writes into the X store.
+    // SMOUT：同樣的總和，針對它寫進 X store 的那一列。
     wire        rw_en = q8_v && ew_mode && (!sm_mode || sm_out);
     wire        rw_last = rw_en && (q8_oc == outc_m1[8:0]);
     wire        rw_wr = rw_last && !sm_out;
@@ -1274,12 +1253,11 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // FC with FLAGS.res_add: the residual byte of (t, oc) is read from the Y
-    // store at q7 (in yq at q8), both operands go through tab1 / tab2 (e3,
-    // e4: ta_q, tb_q), their sum (e5_add) through u_rq4 with the L4
-    // registers; z = t31_d is ready 11 cycles after q8 and written over the
-    // residual. rsum[t] collects the sum of every z row (outputs leave the
-    // pipeline channel by channel, so this is a read-modify-write).
+    // FC 搭配 FLAGS.res_add：(t, oc) 的 residual byte 在 q7 從 Y store 讀出
+    // （q8 時在 yq），兩個運算元都經過 tab1 / tab2（e3、e4：ta_q、tb_q），
+    // 兩者之和 (e5_add) 再以 L4 暫存器經過 u_rq4；z = t31_d 在 q8 之後
+    // 11 個 cycle 備妥，並覆寫 residual。rsum[t] 累加每個 z 列的總和
+    // （輸出是一個通道一個通道離開 pipeline 的，所以這是 read-modify-write）。
     // ------------------------------------------------------------------
     wire [7:0]  ra_res = (q8_oc[1:0] == 2'd0) ? yq0 : (q8_oc[1:0] == 2'd1) ? yq1
                        : (q8_oc[1:0] == 2'd2) ? yq2 : yq3;
@@ -1294,20 +1272,19 @@ module npu_fc #(
     npu_delay #(.W(16), .N(11)) u_dra (.clk(clk), .d({q8_t, q8_oc}), .q({ra_t, ra_oc}));
 
     // ------------------------------------------------------------------
-    // OP_MEAN: out[r] = (number of thresholds <= rsum[r]) - 128, r < rows,
-    // the 255 non-decreasing thresholds in tab3 (index 255 is never read).
-    // Eight steps of a binary search per row. tab3 is read synchronously, so
-    // a step takes two cycles (address, compare); two searches (contexts 0
-    // and 1, each on its own row) take turns: every cycle tab3 is addressed
-    // for context mn_a and context !mn_a compares the word it asked for the
-    // cycle before. About 8 cycles per row. A context that is empty, or has
-    // just finished a row, takes the next row in its compare slot (row sums
-    // have one read port: one load per cycle). The bytes go to row 127 of
-    // the Y store and are then written back as ceil(rows / 4) words at Y_PTR.
+    // OP_MEAN：out[r] = （<= rsum[r] 的門檻個數）- 128，r < rows，
+    // 255 個非遞減的門檻存在 tab3（索引 255 永遠不會被讀）。
+    // 每列做八步二分搜尋。tab3 是同步讀取，所以一步要兩個 cycle
+    // （給位址、比較）；兩個搜尋（context 0 與 1，各負責一列）輪流進行：
+    // 每個 cycle 由 context mn_a 對 tab3 給位址，context !mn_a 則比較它
+    // 前一個 cycle 要的那個 word。每列約 8 個 cycle。空閒的 context，
+    // 或剛做完一列的 context，會在它的比較時段取下一列（列總和只有
+    // 一個讀取埠：每個 cycle 只能載入一個）。結果 byte 放到 Y store 的
+    // 第 127 列，之後在 Y_PTR 以 ceil(rows / 4) 個 word 寫回。
     // ------------------------------------------------------------------
-    reg         mn_a;                 // context addressing tab3 this cycle
+    reg         mn_a;                 // 這個 cycle 對 tab3 給位址的 context
     reg  [1:0]  mn_busy;
-    reg  [6:0]  mn_r;                 // next row to start
+    reg  [6:0]  mn_r;                 // 下一個要開始的列
     reg  [6:0]  mn_row [0:1];
     reg  [7:0]  mn_pos [0:1];
     reg  [2:0]  mn_bit [0:1];
@@ -1316,7 +1293,7 @@ module npu_fc #(
     reg  [6:0]  mn_wr;
     reg  [7:0]  mn_byte;
     reg         mn_done;
-    wire        mn_c    = !mn_a;      // context comparing this cycle
+    wire        mn_c    = !mn_a;      // 這個 cycle 做比較的 context
     wire [7:0]  mn_idx  = mn_pos[mn_a] + (8'd1 << mn_bit[mn_a]) - 8'd1;
     wire [7:0]  mn_cstep = 8'd1 << mn_bit[mn_c];
     wire        mn_le   = ($signed(tab3_q) <= mn_sum[mn_c]);
@@ -1335,7 +1312,7 @@ module npu_fc #(
             mn_we   <= 1'b0;
             mn_done <= 1'b0;
             if (state != S_MEAN) begin
-                mn_a    <= 1'b1;      // first cycle: context 0 compares (loads)
+                mn_a    <= 1'b1;      // 第一個 cycle：context 0 做比較（載入）
                 mn_busy <= 2'b00;
                 mn_r    <= 7'd0;
             end else begin
@@ -1358,16 +1335,16 @@ module npu_fc #(
                     mn_busy[mn_c] <= 1'b1;
                     mn_r <= mn_r + 7'd1;
                 end
-                // every row started and finished, its byte stored
+                // 每一列都已開始並完成，結果 byte 也已存好
                 if (!mn_more && mn_busy == 2'b00 && !mn_we)
                     mn_done <= !mn_done;
             end
         end
     end
 
-    // Row sums. ROWSUM adds the stream bytes of a row; SMSUM (softmax first
-    // pass) adds tab1[diff] of a row at stage e4; the element-wise modes add
-    // their own results (above). All land in rsum.
+    // 列總和。ROWSUM 加總一列的串流 byte；SMSUM（softmax 第一趟）在
+    // stage e4 加總一列的 tab1[diff]；逐元素模式則加總自己的結果
+    // （見上方）。全部都存進 rsum。
     reg signed [31:0] sm_acc;
     wire signed [31:0] sm_next = sm_acc + ta_q;
     always @(posedge clk) begin
@@ -1383,8 +1360,8 @@ module npu_fc #(
                                        {{24{t31_d[7]}}, t31_d};
     end
 
-    // By-product of FC mode: the sum of every output channel over the token
-    // rows (results leave the requantisation channel by channel).
+    // FC 模式的副產品：每個輸出通道在所有 token 列上的總和
+    // （結果是一個通道一個通道離開 requantize 的）。
     (* ram_style = "distributed" *) reg [17:0] colsum [0:511];
     reg  signed [17:0] cs_acc;
     wire signed [17:0] cs_next = (q8_t == 7'd0) ? q8_sx : cs_acc + q8_sx;
@@ -1401,7 +1378,7 @@ module npu_fc #(
     wire ew_busy = e_active || e_start || e0_v || e1_v || e2_v || e3_v ||
                    e4_v || e5_v || e6_v || (|t_v);
 
-    // requantisation pipeline
+    // requantize 的 pipeline
     reg               q0_v;
     reg signed [31:0] q0_x;
     reg  [6:0]        q0_t;
@@ -1440,14 +1417,13 @@ module npu_fc #(
             q0_v <= 1'b0; q1_v <= 1'b0; q2_v <= 1'b0; q3_v <= 1'b0;
             q4_v <= 1'b0; q5_v <= 1'b0; q6_v <= 1'b0; q7_v <= 1'b0;
         end else begin
-            // a row is "pending" from the moment its last byte is taken until
-            // its last token has been selected from the copies
+            // 一列從它的最後一個 byte 被取入開始就處於「pending」，直到它的
+            // 最後一個 token 從複本中被選出為止
             fin_cnt <= fin_cnt + {1'b0, w_take && w_last}
                                - {1'b0, ser_active && (ser_t + 8'd1 == rows)};
-            // next cycle: still selecting, at most six tokens left. The row
-            // that follows may then finish: its sums are copied seven cycles
-            // after its last bytes are taken, one cycle after the last of
-            // these tokens has been selected.
+            // 下一個 cycle：仍在選取，最多剩六個 token。此時下一列可以結束：
+            // 它的總和會在最後幾個 byte 取入後七個 cycle 被複製，也就是
+            // 這些 token 中最後一個被選出之後的一個 cycle。
             ser_near_end <= ser_active && (ser_t + 8'd1 != rows) &&
                             ({1'b0, ser_t} + 9'd7 >= {1'b0, rows});
             if (state == S_IDLE) oc_cnt <= 10'd0;
@@ -1456,9 +1432,9 @@ module npu_fc #(
                 cap_oc   <= oc_cnt;
                 cap_sw   <= sum_w;
                 cap_swo  <= sum_wo;
-                cap_bias <= bias_q;                // bias of the row just finished
+                cap_bias <= bias_q;                // 剛結束那一列的 bias
                 oc_cnt   <= oc_cnt + 10'd1;
-                ser_active <= 1'b1;                // token 0 is selected next cycle
+                ser_active <= 1'b1;                // 下個 cycle 選取 token 0
                 ser_t      <= 8'd0;
             end else if (ser_active) begin
                 if (ser_t + 8'd1 == rows) ser_active <= 1'b0;
@@ -1476,11 +1452,11 @@ module npu_fc #(
     end
 
     always @(posedge clk) begin
-        // Row constant. bias_q follows oc_cnt, so it already shows the bias of
-        // the row being accumulated when that row is captured (cap_bias).
-        // The row constants settle in the two cycles after the copy; the
-        // first token of the row needs them a cycle later, and they stay put
-        // until the next row is copied.
+        // 列常數。bias_q 跟著 oc_cnt 走，所以在某列被擷取 (cap_bias) 時，
+        // 它已經是正在累加的那一列的 bias。
+        // 列常數在複製後的兩個 cycle 內穩定；該列第一個 token 晚一個 cycle
+        // 才需要它們，並且它們會保持不變直到下一列被複製。
+        //
         //   sum (w + w_off) * (x + in_off)
         //     = sum w * x  +  w_off * sum x  +  in_off * sum (w + w_off)
         bias_raddr   <= oc_cnt[8:0];
@@ -1495,7 +1471,7 @@ module npu_fc #(
         q0_t  <= ew_mode ? e6_r : s2_t;
         q0_oc <= ew_mode ? e6_c : s2_oc[8:0];
 
-        // SaturatingRoundingDoublingHighMul(x, mult), mult >= 0
+        // SaturatingRoundingDoublingHighMul(x, mult)，mult >= 0
         q1_p <= q0_x * mult_s;        q1_t <= q0_t; q1_oc <= q0_oc;
         q2_p <= q1_p;                 q2_t <= q1_t; q2_oc <= q1_oc;
         q3_p <= q2_p;                 q3_t <= q2_t; q3_oc <= q2_oc;
@@ -1504,12 +1480,12 @@ module npu_fc #(
         // RoundingDivideByPOT(x, rshift)
         q6_r <= rd_shift + ((rd_rem > rd_thr) ? 32'sd1 : 32'sd0);
         q6_t <= q5_t; q6_oc <= q5_oc;
-        // + output offset, activation clamp
+        // + 輸出 offset，activation clamp
         q7_y <= (q6_off < act_min_x) ? act_min
               : (q6_off > act_max_x) ? act_max
               : q6_off[7:0];
         q7_t <= q6_t; q7_oc <= q6_oc;
-        // output stage: optional lookup (attention), running row maximum
+        // 輸出 stage：可選的查表（attention）、即時列最大值
         q8_y  <= (f_postlut && !ew_mode) ? post_byte : q7_y;
         q8_t  <= q7_t;
         q8_oc <= q7_oc;
@@ -1524,26 +1500,26 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // Y store: 4 byte-lane RAMs, word address {token, oc/4}
+    // Y store：4 塊 byte-lane RAM，word 位址為 {token, oc/4}
     // ------------------------------------------------------------------
     (* ram_style = "block" *) reg [7:0] ymem0 [0:16383];
     (* ram_style = "block" *) reg [7:0] ymem1 [0:16383];
     (* ram_style = "block" *) reg [7:0] ymem2 [0:16383];
     (* ram_style = "block" *) reg [7:0] ymem3 [0:16383];
-    // FLAGS.flat: bytes are stored in arrival order (channel by channel)
-    reg  [16:0] flat_n;                          // bytes stored so far
+    // FLAGS.flat：byte 依抵達順序存放（一個通道接一個通道）
+    reg  [16:0] flat_n;                          // 目前已存入的 byte 數
     wire [13:0] y_waddr = f_flat ? flat_n[15:2] : {q8_t, q8_oc[8:2]};
     wire [1:0]  y_wlane = f_flat ? flat_n[1:0] : q8_oc[1:0];
-    // SMOUT, to_x: the X store instead; res_add: z is written further on
+    // SMOUT、to_x：改寫到 X store；res_add：z 在後面才寫入
     wire        y_we    = q8_v && !sm_out && !f_tox && !f_resadd;
-    // One read port. The write-back's own reads (ya_v) come first; the
-    // element-wise pipeline never asks for it in the same cycle (y_issue).
+    // 只有一個讀取埠。寫回自己的讀取 (ya_v) 優先；逐元素 pipeline
+    // 絕不會在同一個 cycle 要求讀取 (y_issue)。
     wire [13:0] y_rd    = ya_v              ? y_raddr
                         : (state == S_EW)   ? {e0_r, e0_c[8:2]}
                         : (state == S_YTOX) ? {cp_t, cp_w}
                         : f_resadd          ? {q7_t, q7_oc[8:2]}
                         : y_raddr;
-    // OP_YTOX address counter: token rows x outc/4 words
+    // OP_YTOX 位址計數器：token 列數 x outc/4 個 word
     always @(posedge clk) begin
         cp1_v <= cp_v;
         cp1_t <= cp_t;
@@ -1573,10 +1549,10 @@ module npu_fc #(
             end
         end
     end
-    // OP_SMDEG (softmax whose exp() is 0 for every element below the row
-    // maximum): p = P[count] where the element equals the row maximum, -128
-    // elsewhere. rmult[count] = {sum of the P row [18:0], P[count] [7:0]},
-    // computed by the CPU from the reference routines; count = rowcnt.
+    // OP_SMDEG（所有小於列最大值的元素其 exp() 皆為 0 的 softmax）：
+    // 元素等於列最大值處 p = P[count]，其餘為 -128。
+    // rmult[count] = {P 列的總和 [18:0], P[count] [7:0]}，
+    // 由 CPU 依參考函式算出；count = rowcnt。
     wire        smdeg = (op_mode == OP_SMDEG);
     reg  [7:0]  dg_max;
     reg  [31:0] dg_ent;
@@ -1589,9 +1565,9 @@ module npu_fc #(
     wire [7:0]  dg_b2 = (yq2 == dg_max) ? dg_ent[7:0] : 8'h80;
     wire [7:0]  dg_b3 = (yq3 == dg_max) ? dg_ent[7:0] : 8'h80;
     wire [31:0] deg_word = {dg_b3, dg_b2, dg_b1, dg_b0};
-    // Write port: the STORE / YLOAD operand (a word), the requantised result
-    // (a byte; FC res_add: z, 11 cycles later), or a MEAN result (row 127 of
-    // the store, which no job uses: rows <= 125).
+    // 寫入埠：STORE / YLOAD 運算元（一個 word）、requantize 的結果
+    // （一個 byte；FC res_add：z，晚 11 個 cycle），或 MEAN 的結果
+    // （store 的第 127 列，沒有任何工作會用到：rows <= 125）。
     wire        y_wb    = y_we || ra_we || mn_we;
     wire [13:0] y_wa    = yl_we ? {xw_t, xw_addr[6:0]}
                         : ra_we ? {ra_t, ra_oc[8:2]}
@@ -1615,34 +1591,34 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // Y write-back. Normal: for each token row, outc/4 beats to
-    // y_ptr + row*stride. Flat: one run of (bytes stored)/4 beats from y_ptr.
-    // Inside a burst the Y store is read ahead through a 4-entry FIFO, so the
-    // W channel gets one beat per cycle whenever the slave is ready.
+    // Y 寫回。一般：每個 token 列寫 outc/4 個 beat 到 y_ptr + row*stride。
+    // Flat：從 y_ptr 開始連續寫 (已存 byte 數)/4 個 beat。
+    // burst 內透過 4 項 FIFO 預先讀取 Y store，所以只要 slave 準備好，
+    // W 通道每個 cycle 都能拿到一個 beat。
     // ------------------------------------------------------------------
     localparam Y_IDLE = 3'd0, Y_ROW = 3'd1, Y_CALC = 3'd2, Y_AW = 3'd3,
                Y_SEND = 3'd4, Y_RESP = 3'd5;
     reg  [2:0]  y_state;
     reg  [7:0]  y_row;
-    reg  [31:0] y_row_addr;       // address of the current row
-    reg  [31:0] y_addr;           // address of the next burst
-    reg  [14:0] y_left;           // beats left in this row
-    reg  [8:0]  y_beats;          // beats in the current burst (1..256)
-    reg  [8:0]  y_iss;            // Y store reads still to issue in this burst
-    reg  [8:0]  y_sent;           // beats still to hand to the W channel
-    reg  [13:0] y_k;              // next word inside the row
-    reg         ya_v, yd_v;       // read pipeline: address set, data in yq*
+    reg  [31:0] y_row_addr;       // 目前這一列的位址
+    reg  [31:0] y_addr;           // 下一個 burst 的位址
+    reg  [14:0] y_left;           // 這一列剩餘的 beat 數
+    reg  [8:0]  y_beats;          // 目前 burst 的 beat 數（1..256）
+    reg  [8:0]  y_iss;            // 這個 burst 中尚待發出的 Y store 讀取數
+    reg  [8:0]  y_sent;           // 尚待交給 W 通道的 beat 數
+    reg  [13:0] y_k;              // 該列內的下一個 word
+    reg         ya_v, yd_v;       // 讀取 pipeline：位址已設定、資料在 yq*
     reg  [31:0] yf [0:3];         // FIFO
     reg  [1:0]  yf_rd, yf_wr;
     reg  [2:0]  yf_cnt;
     reg         yw_go;
     reg         yw_done;
-    reg         yw_fin;           // yw_done seen since the last yw_go
-    // wb_overlap: the writer starts with the pass and takes row r once the
-    // requantisation has stored its last element (rows_done > r).
+    reg         yw_fin;           // 自上次 yw_go 之後已看到 yw_done
+    // wb_overlap：寫回器與運算同時開始，當 requantize 已存入第 r 列的
+    // 最後一個元素 (rows_done > r) 時就處理該列。
     reg         ov_run;
     reg  [7:0]  rows_done;
-    // the element-wise pipeline reads the Y store in the next cycle
+    // 逐元素 pipeline 會在下一個 cycle 讀取 Y store
     wire        e_uses_y  = sm_mode || (!lntail && (sel_a == SEL_STORE || sel_b == SEL_STORE));
     wire        e_rd_next = (state == S_EW) && e_take && e_uses_y && (ec[1:0] == 2'd0);
     wire        mean_wr   = (op_mode == OP_MEAN);
@@ -1681,7 +1657,7 @@ module npu_fc #(
             if (yw_go)        yw_fin <= 1'b0;
             else if (yw_done) yw_fin <= 1'b1;
 
-            // read-ahead pipeline and FIFO (only active in Y_SEND)
+            // 預讀 pipeline 與 FIFO（只在 Y_SEND 時動作）
             ya_v <= y_issue;
             yd_v <= ya_v;
             if (y_issue) begin
@@ -1737,7 +1713,7 @@ module npu_fc #(
                 end
                 Y_RESP: if (m_bvalid) begin
                     if (y_left != 15'd0) begin
-                        y_state <= Y_CALC;            // the row continues
+                        y_state <= Y_CALC;            // 該列還沒結束
                     end else if (f_flat || mean_wr || y_row + 8'd1 == rows) begin
                         yw_done <= 1'b1;
                         y_state <= Y_IDLE;
@@ -1753,14 +1729,14 @@ module npu_fc #(
     end
 
     // ------------------------------------------------------------------
-    // sequencer
+    // 序列器
     // ------------------------------------------------------------------
-    reg [4:0] drain;      // lets the requantisation pipeline empty
-    // write-back overlapped with an element-wise pass (FLAGS.wb_overlap)
+    reg [4:0] drain;      // 讓 requantize pipeline 排空
+    // 與逐元素運算重疊進行的寫回 (FLAGS.wb_overlap)
     wire ov_en = f_wbov && !f_keep_y &&
                  (op_mode == OP_ADD || op_mode == OP_SUB || op_mode == OP_SQDIFF ||
                   op_mode == OP_MUL || lntail);
-    // rows whose last element has been stored (element-wise passes)
+    // 最後一個元素已存入的列數（逐元素運算）
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)       rows_done <= 8'd0;
         else if (state == S_IDLE || e_start) rows_done <= 8'd0;
@@ -1784,7 +1760,7 @@ module npu_fc #(
             case (state)
                 S_IDLE: if (start) begin
                     load_x_r <= start_load_x;
-                    if (start_vload) begin              // fill a small memory
+                    if (start_vload) begin              // 填入小記憶體
                         rd_base  <= vl_ptr;
                         rd_total <= {9'd0, vl_cnt};
                         rd_go    <= 1'b1;
@@ -1795,16 +1771,16 @@ module npu_fc #(
                         state    <= S_MEAN;
                     end else if (!ew_mode) begin
                         rd_base  <= b_ptr;
-                        rd_total <= {10'd0, outc};      // one 32-bit bias per channel
+                        rd_total <= {10'd0, outc};      // 每個通道一個 32-bit bias
                         rd_go    <= 1'b1;
                         state    <= S_BIAS;
-                    end else if (start_load_x) begin    // STORE operand first
+                    end else if (start_load_x) begin    // 先載入 STORE 運算元
                         rd_base  <= x_ptr;
                         rd_total <= x_beats;
                         rd_go    <= 1'b1;
                         state    <= S_XLOAD;
                     end else begin
-                        rd_base  <= w_ptr;              // STREAM operand, if any
+                        rd_base  <= w_ptr;              // STREAM 運算元（若有的話）
                         rd_total <= w_beats;
                         rd_go    <= ew_stream;
                         e_start  <= 1'b1;
@@ -1826,12 +1802,12 @@ module npu_fc #(
                         state    <= S_WSTREAM;
                     end
                 end
-                // The last beat is still being unpacked when the reader stops,
-                // so wait for the serialiser (and the write pipeline) to empty.
+                // reader 停下時最後一個 beat 還在拆解中，
+                // 所以要等序列化器（以及寫入 pipeline）清空。
                 S_XLOAD: if (rd_idle && !bs_valid && !xw_en) begin
                     rd_base  <= w_ptr;
                     rd_total <= w_beats;
-                    if (op_mode == OP_YLOAD) begin      // only the Y store load
+                    if (op_mode == OP_YLOAD) begin      // 只做 Y store 載入
                         state   <= S_DONE;
                     end else if (ew_mode) begin
                         rd_go   <= ew_stream;
@@ -1844,7 +1820,7 @@ module npu_fc #(
                         state <= S_WSTREAM;
                     end
                 end
-                // element-wise: all elements issued and the stream fully used
+                // 逐元素模式：所有元素都已發出，且串流資料已全部用完
                 S_EW: if (!e_active && !e_start && rd_idle && !bs_valid) begin
                     drain <= 5'd24;
                     state <= S_WFIN;
@@ -1854,8 +1830,8 @@ module npu_fc #(
                     state <= S_WFIN;
                 end
                 S_WFIN: begin
-                    // every row has been captured and requantised once nothing
-                    // is pending and the pipelines have had time to drain
+                    // 當沒有 pending 的列、且 pipeline 有足夠時間排空後，
+                    // 每一列都已被擷取並 requantize 完畢
                     if (fin_pending || ser_active || s1_v || s2_v ||
                         p0_v || p1_v || p2_v || p3_v || p4_v || p5_v || p6_cap ||
                         ew_busy || (|ra_sr)) begin
@@ -1863,9 +1839,9 @@ module npu_fc #(
                     end else if (drain != 5'd0) begin
                         drain <= drain - 5'd1;
                     end else if (ov_run) begin
-                        state <= S_YWRITE;              // already writing
+                        state <= S_YWRITE;              // 已經在寫回中
                     end else if (op_mode == OP_ROWSUM || sm_mode || f_keep_y || f_tox) begin
-                        state <= S_DONE;                // nothing to write back
+                        state <= S_DONE;                // 沒有需要寫回的資料
                     end else begin
                         yw_go <= 1'b1;
                         state <= S_YWRITE;
@@ -1884,7 +1860,7 @@ module npu_fc #(
                     end
                 end
                 S_VLOAD:  if (rd_idle) state <= S_DONE;
-                // the last word is written three cycles after it is issued
+                // 最後一個 word 在發出後三個 cycle 寫入
                 S_YTOX:   if (cp_end && !cp_v && !cp1_v && !cp2_v && !xw_en) state <= S_DONE;
                 S_DONE: begin
                     done  <= 1'b1;

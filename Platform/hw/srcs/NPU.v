@@ -1,38 +1,36 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
-// NPU top level: instruction decode and AXI sharing between two engines.
+// NPU 頂層：指令解碼，以及兩個引擎之間共用 AXI。
 //
-//   funct3 = 1  CACHE         rs1 = address, rs2 = byte count: make the D-cache
-//                             consistent with what the NPU is about to do to
-//                             [address, address + count) in memory
-//                               funct7[0] = 0  the NPU will READ it: write every
-//                                              dirty line back (lines stay valid)
-//                               funct7[0] = 1  the NPU will WRITE it: drop every
-//                                              line; the first and last line are
-//                                              written back first (a neighbour
-//                                              may share them)
-//   funct3 = 3, 4             (the dot-product engine of the first stages; it
-//                             is gone, its DSP48E1s went to the matrix engine.
-//                             Both return 0 at once.)
-//   funct3 = 5  FC_CFG        rs1 = register index, rs2 = value      (npu_fc.v)
-//   funct3 = 6  FC_START      funct7[0] = 0: run a block
-//                               rs1[0] = load x into the X store first
-//                               returns 0 when the block has been written back
-//                             funct7[0] = 1: fill a small memory from DDR
-//                               rs1[15:12] = which (as for VEC),
-//                               rs1[10:0] = words, rs2 = address
-//   funct3 = 7  VEC           funct7[0] = 0: write a small memory,
+//   funct3 = 1  CACHE         rs1 = 位址，rs2 = byte 數：讓 D-cache 與 NPU
+//                             即將對記憶體 [address, address + count) 所做的
+//                             操作保持一致
+//                               funct7[0] = 0  NPU 將會「讀」這段：把所有 dirty
+//                                              line 寫回（line 仍保持 valid）
+//                               funct7[0] = 1  NPU 將會「寫」這段：丟掉所有 line；
+//                                              第一條與最後一條 line 會先寫回
+//                                              （可能與相鄰資料共用同一條 line）
+//   funct3 = 3, 4             （早期階段的內積引擎；已移除，它的 DSP48E1 都給了
+//                             矩陣引擎。兩者都立即回傳 0。）
+//   funct3 = 5  FC_CFG        rs1 = 暫存器編號，rs2 = 值              (npu_fc.v)
+//   funct3 = 6  FC_START      funct7[0] = 0：執行一個 block
+//                               rs1[0] = 先把 x 載入 X store
+//                               block 寫回完成後回傳 0
+//                             funct7[0] = 1：從 DDR 填入一塊小記憶體
+//                               rs1[15:12] = 哪一塊（編號同 VEC），
+//                               rs1[10:0] = word 數，rs2 = 位址
+//   funct3 = 7  VEC           funct7[0] = 0：寫入小記憶體，
 //                               rs1[13:10] = 0 rowvec, 1 colvec, 2 tab1, 3 tab2,
 //                                            4 rmult, 5 rshift, 6 postlut,
 //                                            7 rowvec2, 8 colw, 9 tab3
-//                               rs1[9:0] = word index, rs2 = data
-//                             funct7[0] = 1: returns a sum computed on the side,
-//                               rs1[10] = 0 row sum rs1[6:0]
-//                               rs1[10] = 1 column sum rs1[8:0]
+//                               rs1[9:0] = word 索引，rs2 = 資料
+//                             funct7[0] = 1：回傳順帶算好的總和，
+//                               rs1[10] = 0 列總和 rs1[6:0]
+//                               rs1[10] = 1 行總和 rs1[8:0]
 //
-// Only one engine is ever active (every instruction blocks the CPU until
-// NPU_done), so the AXI master signals are simply switched between them.
-// The AXI port list is unchanged from the template.
+// 同一時間只會有一個引擎在動（每道指令都會讓 CPU 停住直到 NPU_done），
+// 所以 AXI master 訊號直接在兩者之間切換即可。
+// AXI 埠列表與範本相同，沒有更動。
 //////////////////////////////////////////////////////////////////////////////////
 
 
@@ -40,7 +38,7 @@ module NPU (
     input clk,
     input rst_n,
 
-    // CPU Interface //
+    // CPU 介面 //
     input      [31:0] rs1_i,
     input      [31:0] rs2_i,
     output reg [31:0] NPU_out,
@@ -50,7 +48,7 @@ module NPU (
     input [ 3:0] funct3_i,
     input [31:0] funct7_i,
 
-    // AXI4 Master Interface (M_AXI) //
+    // AXI4 Master 介面 (M_AXI) //
     // AW Channel
     //output  [3:0] M_AXI_AWID,
     output [31:0] M_AXI_AWADDR,
@@ -100,13 +98,13 @@ module NPU (
     input M_AXI_RVALID,
     output M_AXI_RREADY,
 
-    // D-cache request interface (hardware cache coherence, as in Lab 5)
-    output [31:0] dcache_addr_o,       // address inside the cache line to operate on
-    output        dcache_wb_o,         // 1-cycle pulse: write the line back if dirty, keep it valid
-    output        dcache_invalidate_o, // 1-cycle pulse: invalidate the line
-    output        dcache_flush_o,      // 1-cycle pulse: write the line back if dirty, then invalidate it
-    input         dcache_idle_i,       // no CPU memory access in flight and the D-cache is in IDLE
-    input         dcache_done_i        // 1-cycle pulse: the requested operation has finished
+    // D-cache 請求介面（硬體 cache coherence，同 Lab 5）
+    output [31:0] dcache_addr_o,       // 要操作的 cache line 內的位址
+    output        dcache_wb_o,         // 1 個 cycle 的脈衝：line 若為 dirty 則寫回，並保持 valid
+    output        dcache_invalidate_o, // 1 個 cycle 的脈衝：使該 line 失效 (invalidate)
+    output        dcache_flush_o,      // 1 個 cycle 的脈衝：line 若為 dirty 則寫回，然後 invalidate
+    input         dcache_idle_i,       // 沒有進行中的 CPU 記憶體存取，且 D-cache 處於 IDLE
+    input         dcache_done_i        // 1 個 cycle 的脈衝：請求的操作已完成
 );
     localparam F_CACHE       = 3'd1;
     localparam F_FC_CFG      = 3'd5;
@@ -121,7 +119,7 @@ module NPU (
     wire [31:0] rs_data;
     wire [31:0] cs_data;
 
-    // matrix-engine wires
+    // 矩陣引擎的連線
     wire        fc_busy;
     wire        fc_done;
     wire [31:0] fc_araddr, fc_awaddr, fc_wdata;
@@ -129,7 +127,7 @@ module NPU (
     wire        fc_arvalid, fc_rready, fc_awvalid, fc_wvalid, fc_wlast, fc_bready;
 
     // ------------------------------------------------------------------
-    // matrix engine
+    // 矩陣引擎
     // ------------------------------------------------------------------
     npu_fc u_fc (
         .clk(clk), .rst_n(rst_n),
@@ -155,7 +153,7 @@ module NPU (
     );
 
     // ------------------------------------------------------------------
-    // AXI master: both channels are npu_fc's
+    // AXI master：兩組通道都屬於 npu_fc
     // ------------------------------------------------------------------
     assign M_AXI_ARADDR  = fc_araddr;
     assign M_AXI_ARLEN   = fc_arlen;
@@ -186,36 +184,34 @@ module NPU (
     assign M_AXI_BREADY  = fc_bready;
 
     // ------------------------------------------------------------------
-    // D-cache walker: one request per 32-byte line, while the CACHE
-    // instruction keeps the CPU waiting in EX.
+    // D-cache walker：每條 32-byte line 發一個請求，期間 CACHE 指令讓 CPU
+    // 停在 EX 等待。
     //
-    // Backend_top registers a request (cycle t) and the D-cache handles it in
-    // the next cycle (t+1) if it is in IDLE then; its done output is a
-    // register, so done shows at t+2. An invalidate, and a write-back / flush
-    // of a line that is not dirty, finish at t+1 and leave the D-cache in
-    // IDLE, so the walker sends one line per cycle and checks at t+2 that the
-    // line sent at t is done. A dirty write-back takes the D-cache through
-    // WM / WMEND (done only at the end), and the two lines sent after it are
-    // ignored: when a line's done is missing, the walker waits for IDLE and
-    // starts again from that line. Doing a line twice is harmless (written
-    // back or dropped already: nothing to do). Any done that shows while it
-    // waits for IDLE, or before a line sent after the wait can be due, is
-    // not looked at.
+    // Backend_top 會把請求暫存起來（cycle t），若 D-cache 在下一個 cycle
+    // (t+1) 處於 IDLE 就會處理它；D-cache 的 done 輸出是暫存器，所以 done
+    // 在 t+2 出現。invalidate，以及對非 dirty line 的 write-back / flush，
+    // 會在 t+1 完成並讓 D-cache 留在 IDLE，因此 walker 每個 cycle 送出一條
+    // line，並在 t+2 檢查 t 送出的那條是否已 done。dirty line 的 write-back
+    // 會讓 D-cache 經過 WM / WMEND（只有最後才 done），在它之後送出的兩條
+    // line 會被忽略：當某條 line 的 done 沒出現時，walker 會等到 IDLE，
+    // 再從那條 line 重新開始。同一條 line 做兩次並無害處（已經寫回或丟掉了，
+    // 沒事可做）。等待 IDLE 期間出現的 done，以及等待後送出的 line 尚未
+    // 到期前出現的 done，都不予理會。
     // ------------------------------------------------------------------
     localparam C_IDLE = 3'd0, C_WAIT_IDLE = 3'd1, C_ISSUE = 3'd2,
                C_DRAIN = 3'd3, C_FIN = 3'd4;
     reg  [2:0]  c_state;
-    reg  [31:0] c_addr;       // line requested in C_ISSUE
-    reg  [31:0] c_head;       // first line of the range
-    reg  [31:0] c_last;       // last line of the range
-    reg  [31:0] c_h1, c_h2;   // lines requested one and two cycles ago
-    reg         c_v1, c_v2;   // ... and whether they were
-    reg         c_prepare;    // 1: range will be written by the NPU
+    reg  [31:0] c_addr;       // C_ISSUE 時請求的 line
+    reg  [31:0] c_head;       // 範圍內的第一條 line
+    reg  [31:0] c_last;       // 範圍內的最後一條 line
+    reg  [31:0] c_h1, c_h2;   // 一個與兩個 cycle 前請求的 line
+    reg         c_v1, c_v2;   // ……以及當時是否真的有請求
+    reg         c_prepare;    // 1：這段範圍將被 NPU 寫入
     reg         cache_done;
     wire [31:0] c_end   = rs1_i + rs2_i - 32'd1;
     wire        c_edge  = (c_addr == c_head) || (c_addr == c_last);
     wire        c_req   = (c_state == C_ISSUE);
-    wire        c_lost  = c_v2 && !dcache_done_i;   // c_h2 did not finish in time
+    wire        c_lost  = c_v2 && !dcache_done_i;   // c_h2 沒有及時完成
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -241,7 +237,7 @@ module NPU (
                     if (dcache_idle_i) c_state <= C_ISSUE;
                 end
                 C_ISSUE, C_DRAIN: if (c_lost) begin
-                    c_addr  <= c_h2;              // again from the slow line
+                    c_addr  <= c_h2;              // 從較慢的那條 line 重來
                     c_v1    <= 1'b0;
                     c_v2    <= 1'b0;
                     c_state <= C_WAIT_IDLE;
@@ -254,7 +250,7 @@ module NPU (
                         if (c_addr == c_last) c_state <= C_DRAIN;
                         else                  c_addr  <= c_addr + 32'd32;
                     end else if (!c_v1) begin
-                        c_state <= C_FIN;         // the last line is done
+                        c_state <= C_FIN;         // 最後一條 line 已完成
                     end
                 end
                 C_FIN: begin
@@ -271,11 +267,11 @@ module NPU (
     assign dcache_invalidate_o = c_req && c_prepare && !c_edge;
 
     // ------------------------------------------------------------------
-    // completion: one registered NPU_done pulse per instruction
+    // 完成：每道指令產生一個暫存的 NPU_done 脈衝
     // ------------------------------------------------------------------
-    // Instructions that finish at once: FC_CFG, VEC write and any unknown
-    // funct3. A VEC read answers one cycle later: rs1/rs2 stay stable for the
-    // whole instruction, so the sum memories get a full cycle to be read.
+    // 立即完成的指令：FC_CFG、VEC 寫入，以及任何未知的 funct3。
+    // VEC 讀取會晚一個 cycle 回應：rs1/rs2 在整道指令期間保持穩定，
+    // 所以總和記憶體有完整的一個 cycle 可以讀取。
     wire vec_read = is_vec && funct7_i[0];
     wire quick    = NPU_start && !is_fc_start && !is_cache && !vec_read;
     reg  vec_rd_pending;
