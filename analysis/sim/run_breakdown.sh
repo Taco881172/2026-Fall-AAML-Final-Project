@@ -20,9 +20,10 @@ if [ ! -f "$WORK/Platform/build/sw/main.bin" ]; then
   rsync -a --delete --exclude .git --exclude 'Platform/build/hw' --exclude 'Platform/build/sw' \
         --exclude analysis "$SRC/" "$WORK/"
   cd "$WORK"
-  git apply Platform/tools/op_trace.patch
+  patch -p1 --forward < Platform/tools/op_trace.patch   # 不用 git apply：副本在別的 git repo 裡時它會默默略過
   echo 'APP_DEFINES += -DOP_TRACE=1' >> Platform/sw/project.mk      # 只量 cycles，不算 checksum
   make -C Platform sw_build
+  make -C Platform/hw/boot all BUILD_DIR="$WORK/Platform/build/boot"   # soc_sim 的 BootROM 要 boot.hex
 fi
 # RTL 每次都同步（韌體編過後也要），run.sh 看到較新的 .v 會重編 Vtb_soc
 rsync -a --delete "$SRC/Platform/hw/srcs/" "$WORK/Platform/hw/srcs/"
