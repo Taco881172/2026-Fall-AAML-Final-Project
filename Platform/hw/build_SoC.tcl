@@ -88,6 +88,9 @@ add_files -norecurse [make_wrapper -files [get_files MMIO.bd] -top]
 
 set_property top SoC [current_fileset]
 update_compile_order -fileset sources_1
+# 85 MHz：預設策略下 CPU forwarding 路徑的 slack 會因擺放而上下約 0.2 ns，
+# 加上 post-route phys_opt 的策略才穩定 >= 0
+set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs 8
 wait_on_run impl_1
 
