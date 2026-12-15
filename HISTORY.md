@@ -41,10 +41,12 @@ Every step was measured on the board.
 | 30   | `9a019ad` | CPU: forwarding select registered one cycle early                       | 85 MHz | 9.88 M   | 116.2 ms  |
 | 31   | `4c08ac4` | Hot functions placed in distinct I-cache sets                           | 85 MHz | 9.76 M   | 114.8 ms  |
 | 32   | `6fecb93` | LayerNorm tail ADD and MEAN replayed from a recording                   | 85 MHz | 9.67 M   | 113.8 ms  |
+| 33   | `8b353f0` | Template `build_SoC.tcl` again; D-cache index in registers, iterative divider | 85 MHz | 9.66 M | 113.6 ms |
+| 34   | `70e8883` | D-cache index registers do not wait for the tag compare                 | 90 MHz | 9.69 M   | 107.7 ms  |
 
 ## Final
 
-The submitted build has no tracer: **9.67 M cycles, 113.8 ms** per sample at 85 MHz (569 ms for the 5 samples).
+The submitted build has no tracer: **9.69 M cycles, 107 ms** per sample at 90 MHz (539 ms for the 5 samples).
 
 ## Notes
 
@@ -53,4 +55,7 @@ The submitted build has no tracer: **9.67 M cycles, 113.8 ms** per sample at 85 
 - Steps 23 and 24: the cycle count does not go down. The gain is the clock.
 - Steps 25 to 32: board rows are `make run` without the tracer (mean of the 5 samples). Rows marked sim were measured only in the SoC simulation.
 - Step 29 alone fails timing (WNS -0.127 ns). Step 30 fixes it and uses the `Performance_NetDelay_high` strategy.
-- Total: about 810 s to 113.8 ms, about 7100 times faster.
+- Steps 28 to 32 were built with an implementation strategy set in `build_SoC.tcl`. That file may not be changed, so step 33 puts the template file back. With it the step 32 design fails timing at 85 MHz (WNS -0.231 ns) and at 80 MHz (-0.208 ns), on the D-cache: address select, index mux, tag read, compare, write enables, all in one cycle. Step 33 keeps the index in registers, loaded one cycle ahead, and frees 4 k LUTs (divider): WNS +0.155 ns at 85 MHz.
+- Step 34: 90 MHz, WNS +0.088 ns. A D-cache miss costs two cycles more.
+- Steps 33 and 34: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace`).
+- Total: about 810 s to 107 ms, about 7500 times faster.

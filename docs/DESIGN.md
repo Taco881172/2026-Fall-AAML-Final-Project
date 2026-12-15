@@ -1,6 +1,6 @@
-# 設計：第 25–32 步改了什麼
+# 設計：第 25–34 步改了什麼
 
-**目標｜在隊友的第 24 步（137 ms）之上，再快 17%（113.8 ms）。**
+**目標｜在第 24 步（137 ms）之上，再快 22%（107 ms）。**
 
 profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板上數字見 [HISTORY.md](../HISTORY.md)。
 
@@ -16,6 +16,8 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 | 30 | 第 29 步後 WNS −0.127，最差在 CPU forwarding | forwarding 選擇訊號提前一拍 | 修回時序，板上 116 ms |
 | 31 | 64 KB 還在 miss：程式放得下，但 220 組分到 3–5 行 | 用 profile 排熱函式在 I-cache 的位置 | 板上 114.8 ms |
 | 32 | LN 佔 CPU 43%，大多是 TFLM 每次重做的參數準備 | LN 尾段 ADD、MEAN 照紀錄重做 | 板上 113.8 ms |
+| 33 | `build_SoC.tcl` 不能改；換回範本後 85、80 MHz 都不過，最差在 D-cache | D-cache index 提前一拍存進暫存器；除法器改迭代式 | 85 MHz，WNS +0.155，板上 113.6 ms |
+| 34 | D-cache 剩下的長路徑是 tag 比對 → 下一拍的 index | index 不等比對結果，miss 時多等兩拍 | 90 MHz，WNS +0.088，板上 107 ms |
 
 ## 第 25 步：85 MHz
 
@@ -77,6 +79,23 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 - 條件不成立（例如輸入還沒算好）就走原本的路徑。
 - `fast_node.cc/.h`、`ln_chain.h`、`tflm_patches/.../add.cc`、`reduce_common.cc`、`hot_text.ld`。
 
+## 第 33 步：換回範本的 build_SoC.tcl，85 MHz
+
+- 助教規定 `build_SoC.tcl` 不能改，所以第 28、30 步的實作策略不能用。換回範本後，第 32 步的設計在 85 MHz 是 WNS −0.231、80 MHz 是 −0.208。
+- 失敗的都是 D-cache：位址來源選擇 → index mux → tag LUT-RAM → 比對 → 寫入致能，全在一拍內。光是「選擇 → index → RAM 位址腳」就用掉 4.1 ns。
+- **index 改成暫存器**：下一拍的 index 在這一拍就算好（`Backend_top.v` 的 `d_cache_daddr_n`，用各暫存器這一拍的輸入），`dcache_pro.v` 的五份 index 都直接從暫存器出來。
+- `MEM.v` 的位址來源選擇也改成暫存器（`sel_mmu`）。
+- 模擬時每拍和原本的組合邏輯算法對照，不一致就停（`dcache_pro.v`、`MEM.v` 內）。
+- **除法器**：原本是 22 級展開的 SRT 除法器（4.1 k LUT、3.4 k FF），一次推論只除約 90 次。改成每拍 2 bit 的迭代式（`Divider.v`，19 拍，比原本的 23 拍還快）。LUT 86% → 80%。
+- `Backend_top.v`、`MEM.v`、`dcache_pro.v`、`Divider.v`、`MUL_DIV_top.v`；`tools/walker_tb`、`tools/div_tb`。
+
+## 第 34 步：90 MHz
+
+- 第 33 步後 D-cache 最長的路徑變成 tag 比對 → hit → 下一個狀態 → 下一拍的 index。
+- 在 IDLE 時 index 一律換成下一個位址，不看這一拍的比對結果；miss（或要寫回）時多兩個狀態（`MW1`、`MW2`）把 index 換回來、讓資料 RAM 多讀一拍。
+- 代價：每次 miss 多 2 拍，一次推論多約 9 k cycles（+0.09%）。
+- `dcache_pro.v`。
+
 ## 驗證
 
 每個改動都跑：
@@ -84,7 +103,8 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 | 層級 | 做什麼 |
 |---|---|
 | NPU cosim | ln、ew、fc、mat、attn、copy 六組，和 C 模型逐位元比對 |
+| 單元測試 | D-cache walker（`tools/walker_tb`）、除法器對 C 參考 300 萬筆（`tools/div_tb`） |
 | 網表回放 | 合成後的網表重跑 cosim |
 | SoC 模擬 | 兩筆完整推論，比對輸出 |
-| 板上 | 5 筆 public test |
+| 板上 | 5 筆 public test；每個節點的輸出 checksum 和 host 參考比對 |
 | 乾淨 clone | 從 GitHub clone，`make prog && make run` |

@@ -8,13 +8,13 @@ Measured on the board (`make prog && make run`, key `t`).
 
 | Item    | Value                                     |
 |---------|-------------------------------------------|
-| Clock   | 85 MHz                                    |
-| Latency | **113.8 ms** per sample (9.67 M cycles)   |
-| Tests   | 5 / 5 PASS, 569 ms for the 5 samples      |
-| Timing  | WNS +0.013 ns, WHS +0.006 ns              |
-| Area    | 54.7 k LUT, 54.3 k FF, 111 BRAM, 240 DSP  |
+| Clock   | 90 MHz                                    |
+| Latency | **107 ms** per sample (9.69 M cycles)     |
+| Tests   | 5 / 5 PASS, 539 ms for the 5 samples      |
+| Timing  | WNS +0.088 ns, WHS +0.009 ns              |
+| Area    | 50.8 k LUT, 51.1 k FF, 111 BRAM, 240 DSP  |
 
-Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 7100 times faster.
+Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 7500 times faster.
 
 ## Run
 
@@ -38,8 +38,9 @@ make run    # then press t
 **CPU** (`Platform/hw/srcs/sources_1/imports/`)
 
 - 64 KB I-cache.
-- Shorter critical paths (for example the forwarding select is registered one cycle early), so the SoC runs at 85 MHz.
-- Vivado strategy `Performance_NetDelay_high` for `impl_1` (`Platform/hw/build_SoC.tcl`).
+- Shorter critical paths, so the SoC runs at 90 MHz: the forwarding select and the D-cache set index are computed one cycle early and kept in registers.
+- A small iterative divider replaces the unrolled one (4 k LUTs less, which leaves room for routing).
+- `Platform/hw/build_SoC.tcl` and the `.xdc` are the template files.
 
 **Software** (`Platform/sw/project/`, `Platform/sw/tflm_patches/`)
 
@@ -50,7 +51,7 @@ make run    # then press t
 
 ## Additional Comment
 
-- The clock is 85 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 90 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - The model is not changed. The memory layout of the model and the data is not changed. `linker.ld` gets `.sdata`, `.sbss` and an include of `hot_text.ld`, which only orders code inside `.text`.
 - `Platform/sw/project.mk` is committed: model, profile, 8 MB arena. A clean clone builds as is.
 - The AXI interface is not changed. The block design only adds D-cache coherence ports between the NPU and the CPU.
@@ -62,7 +63,7 @@ make run    # then press t
 
 - [HISTORY.md](HISTORY.md): every optimization step with its board result.
 - [docs/PROFILING.md](docs/PROFILING.md): full profiling of the team version (step 24) and the final version, side by side, with the roofline and time-breakdown charts.
-- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 32 changed, and in which files.
+- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 34 changed, and in which files.
 - `Platform/sw/host/`: host tools (golden model, NPU co-simulation).
-- `Platform/tools/`: SoC simulation, netlist replay, board traces (`profiles/`).
+- `Platform/tools/`: SoC simulation, netlist replay, D-cache walker and divider testbenches, board traces (`profiles/`), `board_run.py` (program and run the test without a keyboard).
 - `Platform/tools/op_trace.patch`: per-node trace on the board, for debugging only.
