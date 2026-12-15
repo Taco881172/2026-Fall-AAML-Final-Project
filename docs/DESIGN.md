@@ -2,20 +2,20 @@
 
 **目標｜在隊友的第 24 步（137 ms）之上，再快 17%（113.8 ms）。**
 
-為什麼選這些項目見 [ANALYSIS.md](ANALYSIS.md)；每步的板上數字見 [HISTORY.md](../HISTORY.md)。
+profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板上數字見 [HISTORY.md](../HISTORY.md)。
 
 ## 總覽
 
-| 步 | 改什麼 | 種類 | 效果 |
+| 步 | 看到的問題 | 改什麼 | 效果 |
 |---|---|---|---|
-| 25 | CPU 時序，80 → 85 MHz | CPU | 頻率 +6.25% |
-| 26 | I-cache 32 → 64 KB | CPU | −4.3% cycles |
-| 27 | SQDIFF 一拍 2 個元素 | NPU + 韌體 | −0.47 M |
-| 28 | 合併 25–27、換 Vivado 策略 | 建置 | 板上 122 ms |
-| 29 | LN 尾段一拍 2 個元素 | NPU + 韌體 | −0.49 M |
-| 30 | forwarding 提前一拍 | CPU | 修回時序，板上 116 ms |
-| 31 | 熱函式排 I-cache 位置 | 韌體連結 | 板上 114.8 ms |
-| 32 | LN 尾段 ADD、MEAN 照紀錄重做 | 韌體 | 板上 113.8 ms |
+| 25 | FC 已把 AXI 頻寬用完，只能靠頻率；85 MHz 失敗的終點幾乎都在 CPU | 修 CPU 四類路徑，80 → 85 MHz | 頻率 +6.25% |
+| 26 | CPU 等快取（10.3%）比 CPU 執行（7.2%）還多；程式 51 KB > 32 KB I-cache | I-cache 32 → 64 KB | −4.3% cycles |
+| 27 | LN 有 42% 時間「資料到了卻收不下」；SQDIFF 只要列總和、有一個 requant 閒著 | SQDIFF 一拍 2 個元素 | −0.47 M |
+| 28 | 25–27 合在一起要重新收斂時序 | 合併、換 Vivado 策略 | 板上 122 ms |
+| 29 | 收不下的時間一半在 LN 尾段，要 5 個新 requant，DSP 已滿 | 4 組 MAC 改用 LUT 讓出 DSP，LN 尾段一拍 2 個元素 | −0.49 M |
+| 30 | 第 29 步後 WNS −0.127，最差在 CPU forwarding | forwarding 選擇訊號提前一拍 | 修回時序，板上 116 ms |
+| 31 | 64 KB 還在 miss：程式放得下，但 220 組分到 3–5 行 | 用 profile 排熱函式在 I-cache 的位置 | 板上 114.8 ms |
+| 32 | LN 佔 CPU 43%，大多是 TFLM 每次重做的參數準備 | LN 尾段 ADD、MEAN 照紀錄重做 | 板上 113.8 ms |
 
 ## 第 25 步：85 MHz
 

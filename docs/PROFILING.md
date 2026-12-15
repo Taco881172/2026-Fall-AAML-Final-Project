@@ -2,7 +2,18 @@
 
 **目標｜把隊友版本（第 24 步）和最終版（第 32 步）用同一套方法量過一遍，說明哪些數字讓我們決定繼續優化、做完以後變成怎樣。**
 
-精簡版見 [ANALYSIS.md](ANALYSIS.md)；改了什麼見 [DESIGN.md](DESIGN.md)。標（*）的列用第 25 步（理由見下方「資料來源」）。
+改了什麼見 [DESIGN.md](DESIGN.md)。標（*）的列用第 25 步（理由見下方「資料來源」）。
+
+## 怎麼量
+
+| 工具 | 回答什麼 | 在哪 |
+|---|---|---|
+| 板上 per-node trace | 每個節點幾個 cycle | `Platform/tools/op_trace.patch` |
+| SoC 模擬時間分類 | 每個 cycle 在做什麼（CPU 執行／等快取／NPU 傳輸／NPU 收不下…） | `analysis/sim/run_breakdown.sh` |
+| PC profile | CPU 時間花在哪個函式 | 模擬時設 `SOC_PROF` |
+
+- 時間照 **工作群組** 算（QK 投影、attention、FC、LN…）。延後執行的 FC 歸回它自己的群組，不算在 ADD 上。
+- 模擬的 DDR 延遲設 74 cycles，和板上差 1% 以內。
 
 ## 資料來源
 
@@ -215,4 +226,11 @@ NPU 的上限：MAC 500 個/拍；AXI 讀、寫各 4 B/拍；requant 1 個/拍�
 3. **CPU**：12%，分散在 358 個節點，每個幾千 cycles，沒有熱點。
 4. **時序**：餘裕只剩 0.013 ns，要再加頻率得先解決繞線問題。
 
-剩下每一項的收益和風險見 [ANALYSIS.md](ANALYSIS.md)「沒做的與原因」。
+### 沒做的與原因
+
+| 項目 | 可省 | 為什麼不做 |
+|---|---:|---|
+| FC 寫回和讀取重疊 | 約 5 ms | 要改 NPU 主要資料路徑，時序只剩 0.013 ns |
+| LN 四條 lane | 3–6 ms | 要更多 DSP，已用滿 |
+| 90 MHz | 約 7 ms | 剩下的是繞線問題，晶片太滿很難穩定修 |
+| SQDIFF 照紀錄重做、ε + RSQRT 合表 | 各 < 1 ms | 收益小 |
