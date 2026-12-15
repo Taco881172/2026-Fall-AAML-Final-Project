@@ -397,6 +397,31 @@ inline bool Run(const gplan::LnChain& c, int rows,
   return false;
 }
 
+// n5 的整段（add.cc 的正常路徑與 fast_node.cc 的 kLnTail 紀錄共用）：
+// 算 Y 的前 rows 列到 out，並登記 Y 現在在哪裡（DDR、X store、NPU 的列總和）。
+// full：rows 是全部的列；mean_use：Y 之後有 MEAN 要用列總和。
+inline void Finish(const gplan::LnChain& c, int rows, bool full, bool mean_use,
+                   const tflite::ArithmeticParams& add_params, int out_index,
+                   int8_t* out) {
+  gplan::ClearRowSums(out_index);
+  gplan::SetPeriod(out_index, 0);
+  NpuPromiseScope promises;
+  if (gplan::InDdr(c.x)) npu_promise_in_ddr(RecordedX());
+  // Y also into the X store, for the FULLY_CONNECTED layers that read it,
+  // unless the store holds something still to be used.
+  bool x_unused = false;
+  bool to_x = gplan::XStoreTensor() < 0 &&
+              gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr;
+  if (Run(c, rows, add_params, out, &to_x)) {
+    if (full) gplan::SetInDdr(out_index);
+    if (to_x) gplan::SetXCopy(out_index, rows, c.cols, NPU_LN_X_BASE);
+    if (mean_use && rows <= gplan::kMaxRowSums) {
+      // the NPU summed every output row on the side
+      gplan::SetRowSumsInNpu(out_index, rows, c.cols);
+    }
+  }
+}
+
 }  // namespace lnchain
 
 #endif  // GRAPH_OPT_ENABLE && NPU_ENABLE && NPU_REV >= 3

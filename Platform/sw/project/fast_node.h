@@ -19,7 +19,9 @@
 //                per element (fast_kernel.h, RunBinary),
 //   kUniform     MUL / ADD / SOFTMAX whose output is one value repeated (the
 //                attention of the layers where it is uniform),
-//   kRsqrt       int8 RSQRT: one table lookup per element.
+//   kRsqrt       int8 RSQRT: one table lookup per element,
+//   kLnTail      ADD n5 of a LayerNorm tail: the whole tail on the NPU
+//                (ln_chain.h, Finish) without the rest of EvalAddQuantized.
 //
 // Most recordings are made at Prepare, from the model alone (Plan*): the
 // tables with the same routines the normal path uses, the values each node
@@ -79,6 +81,9 @@ void PlanAttnSoftmax(TfLiteContext* context, const TfLiteNode* node,
 // its Eval would build them.
 void PlanLn(TfLiteContext* context, const TfLiteNode* node, bool is_sub,
             const tflite::ArithmeticParams& params);
+// ADD with two full operands, with its parameters as its Eval would build
+// them: if the finished plan makes it n5 of a LayerNorm tail, kLnTail.
+void PlanLnTail(const TfLiteNode* node, const tflite::ArithmeticParams& params);
 // ADD of input `x_var` (full, expected plain) and a constant single value:
 // out = lut[var] over rows x cols, rows cut to the needed prefix later.
 void PlanScalarLut(TfLiteContext* context, const TfLiteNode* node, int x_var,

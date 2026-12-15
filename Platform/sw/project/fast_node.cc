@@ -39,6 +39,7 @@ enum Kind : uint8_t {
   kScalarLut,
   kUniform,
   kRsqrt,
+  kLnTail,
   kKinds
 };
 
@@ -110,6 +111,29 @@ struct RsqrtRec {
   const TfLiteNode* node;
 };
 
+// kLnTail：rows / full / mean_use 是 add.cc 在 LayerNorm 路徑上用 context
+// 查的值，計畫完成後就不會變，所以在 PlanFinished 一次算好。
+struct LnTailRec {
+  gplan::LnChain chain;
+  tflite::ArithmeticParams params;
+  const TfLiteNode* node;
+  const TfLiteEvalTensor* e_out;
+  int rows;
+  bool full;
+  bool mean_use;
+};
+// PlanLnTail 收的候選（Prepare 時還不知道誰是 n5）
+struct LnTailCand {
+  const TfLiteNode* node;
+  tflite::ArithmeticParams params;
+};
+
+const int kLnTailPool = 32;
+const int kLnTailCands = 96;
+LnTailRec ln_tail_pool[kLnTailPool];
+LnTailCand ln_tail_cand[kLnTailCands];
+int ln_tail_used = 0, ln_tail_cands = 0;
+
 const int kLnPool = 128;
 const int kStepPool = 64;
 const int kSoftmaxPool = 32;
@@ -145,7 +169,7 @@ struct Report {
     if (getenv("FAST_NODE_STATS") == nullptr) return;
     static const char* const names[kKinds] = {"-",       "ln",  "step",
                                               "softmax", "lut", "uniform",
-                                              "rsqrt"};
+                                              "rsqrt",   "lntail"};
     fprintf(stderr, "[fastnode] kind: planned/on, recorded at Invoke, used\n");
     for (int k = 1; k < kKinds; ++k) {
       fprintf(stderr, "[fastnode] %-8s %3lu/%3lu %4lu %6lu\n", names[k],
@@ -245,6 +269,21 @@ bool Run(const TfLiteNode* node) {
       lnchain::DeferData(r.role, r.chain, r.params, r.e1->data.int8,
                          r.e2->data.int8);
       FAST_NODE_COUNT(hits, kLn);
+      return true;
+    }
+    case kLnTail: {
+      const LnTailRec& r = ln_tail_pool[slot];
+      if (!lnchain::Pending(r.chain) ||
+          attn::Pending(r.node->inputs->data[0]) ||
+          attn::Pending(r.node->inputs->data[1])) {
+        return false;
+      }
+      // what EvalAddQuantized does before its LayerNorm path
+      gplan::ResetForm(out);
+      attn::MarkVirtual(out, false);
+      lnchain::Finish(r.chain, r.rows, r.full, r.mean_use, r.params, out,
+                      r.e_out->data.int8);
+      FAST_NODE_COUNT(hits, kLnTail);
       return true;
     }
 #endif
@@ -426,6 +465,39 @@ void PlanFinished(TfLiteContext* context) {
       FAST_NODE_COUNT(turned_on, slot_kind[t]);
     }
   }
+
+#if FAST_NODE_LN
+  // LayerNorm 尾巴的 n5：候選裡輸出被計畫判成 role 5、形狀也跟 add.cc 的
+  // 檢查一致的，換成 kLnTail（蓋掉 Prepare 時的其他紀錄：那些紀錄碰到
+  // role 5 本來就不會被打開）。
+  for (int i = 0; i < ln_tail_cands; ++i) {
+    const TfLiteNode* node = ln_tail_cand[i].node;
+    const int t = node->outputs->data[0];
+    gplan::LnChain chain;
+    if (!InRange(t) || gplan::LnRoleOf(context, t, &chain) != 5) continue;
+    const TfLiteEvalTensor* e_out = Eval(context, t);
+    fastops::Geometry g;
+    if (e_out->type != kTfLiteInt8 ||
+        !fastkernel::BinarySupported(Eval(context, node->inputs->data[0]),
+                                     Eval(context, node->inputs->data[1]),
+                                     e_out, &g) ||
+        g.cols != chain.cols || g.rows != chain.rows) {
+      continue;
+    }
+    LnTailRec* r = Slot(t, kLnTail, ln_tail_pool, kLnTailPool, &ln_tail_used);
+    if (r == nullptr) break;
+    r->chain = chain;
+    r->params = ln_tail_cand[i].params;
+    r->node = node;
+    r->e_out = e_out;
+    r->rows = fastops::RowsForPrefix(g, gplan::NeededPrefix(context, node));
+    r->full = r->rows == g.rows;
+    r->mean_use = gplan::MeanUse(context, t) != 0;
+    kind_of[t] = kLnTail;
+    FAST_NODE_COUNT(turned_on, kLnTail);
+  }
+  ln_tail_cands = 0;
+#endif
 }
 
 void Reset() {
@@ -437,6 +509,7 @@ void Reset() {
   memset(expect_uniform, 0, sizeof(expect_uniform));
   ln_used = step_used = softmax_used = lut_used = 0;
   uniform_used = rsqrt_used = 0;
+  ln_tail_used = ln_tail_cands = 0;
 }
 
 // ---- Prepare ------------------------------------------------------------------
@@ -543,6 +616,19 @@ void PlanLn(TfLiteContext* context, const TfLiteNode* node, bool is_sub,
   Planned(out, kLn);
 #else
   (void)context, (void)node, (void)is_sub, (void)params;
+#endif
+}
+
+void PlanLnTail(const TfLiteNode* node,
+                const tflite::ArithmeticParams& params) {
+#if FAST_NODE_LN
+  gplan::NotePrepare();
+  if (ln_tail_cands >= kLnTailCands) return;
+  ln_tail_cand[ln_tail_cands].node = node;
+  ln_tail_cand[ln_tail_cands].params = params;
+  ++ln_tail_cands;
+#else
+  (void)node, (void)params;
 #endif
 }
 

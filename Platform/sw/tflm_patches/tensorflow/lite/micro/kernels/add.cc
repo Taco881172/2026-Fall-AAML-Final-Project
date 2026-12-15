@@ -309,25 +309,9 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
                          g.cols == chain.cols && g.rows == chain.rows);
       const int rows =
           fastops::RowsForPrefix(g, gplan::NeededPrefix(context, node));
-      gplan::ClearRowSums(out_index);
-      gplan::SetPeriod(out_index, 0);
-      NpuPromiseScope promises;
-      if (gplan::InDdr(chain.x)) npu_promise_in_ddr(lnchain::RecordedX());
-      // Y also into the X store, for the FULLY_CONNECTED layers that read
-      // it, unless the store holds something still to be used.
-      bool x_unused = false;
-      const bool x_free = gplan::XStoreTensor() < 0 &&
-                          gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr;
-      bool to_x = x_free;
-      if (lnchain::Run(chain, rows, op_params, output->data.int8, &to_x)) {
-        if (rows == g.rows) gplan::SetInDdr(out_index);
-        if (to_x) gplan::SetXCopy(out_index, rows, g.cols, NPU_LN_X_BASE);
-        if (gplan::MeanUse(context, out_index) != 0 &&
-            rows <= gplan::kMaxRowSums) {
-          // the NPU summed every output row on the side
-          gplan::SetRowSumsInNpu(out_index, rows, g.cols);
-        }
-      }
+      lnchain::Finish(chain, rows, rows == g.rows,
+                      gplan::MeanUse(context, out_index) != 0, op_params,
+                      out_index, output->data.int8);
       return kTfLiteOk;
     }
   }
@@ -597,6 +581,9 @@ TfLiteStatus AddPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
         if (lut == scratch_lut) lut = nullptr;  // not kept: no recording
       }
       PlanFastAdd(context, node, scalar1, scalar2, lut);
+      // two full operands: may be the end of a LayerNorm tail (decided when
+      // the plan is finished)
+      if (!scalar1 && !scalar2) fastnode::PlanLnTail(node, op_params);
     }
     if (in1 != nullptr) mc->DeallocateTempTfLiteTensor(in1);
     if (in2 != nullptr) mc->DeallocateTempTfLiteTensor(in2);

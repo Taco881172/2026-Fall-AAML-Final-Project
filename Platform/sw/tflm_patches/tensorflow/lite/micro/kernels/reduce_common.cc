@@ -167,6 +167,10 @@ struct MeanTable {
   // threshold[] has been written back to DDR since it was built (the NPU
   // reads it there, npu_mean_run); the CPU never writes it again.
   bool in_ddr;
+  // EvalMeanHelper 走過「NPU 收尾」那條路之後記下的列數與輸出位置
+  // （fast_rows 0 = 還沒有紀錄），下次由 MeanFast 直接重做。
+  int fast_rows;
+  int8_t* fast_out;
 };
 
 inline uint32_t FloatBits(float f) {
@@ -227,6 +231,29 @@ const MeanTable* FindMeanTable(int out_tensor, const OpDataReduce* op,
   return t;
 }
 
+#if NPU_ENABLE
+// EvalMeanHelper 一開始：這個 MEAN 上次走了 NPU 收尾的路，而輸入的列總和
+// 這次也還在 NPU（同樣的列數）時，照紀錄再做一次。表格只在 Prepare 重建
+// （會清掉紀錄），列數、輸出位置、npu_mean_supported 的結果都不會變。
+bool MeanFast(const TfLiteNode* node) {
+  const int out_tensor = node->outputs->data[0];
+  if (out_tensor < 0 || out_tensor >= kMeanMaxTensors ||
+      mean_slot_plus1[out_tensor] == 0) {
+    return false;
+  }
+  MeanTable* t = &mean_pool[mean_slot_plus1[out_tensor] - 1];
+  if (t->fast_rows == 0 || t->tensor != out_tensor ||
+      !gplan::RowSumsInNpu(node->inputs->data[0], t->fast_rows, t->cols)) {
+    return false;
+  }
+  NpuPromiseScope promises;
+  npu_promise_in_ddr(t->threshold);
+  npu_mean_run(t->threshold, t->fast_rows, t->fast_out);
+  gplan::SetPeriod(out_tensor, 0);
+  return true;
+}
+#endif
+
 void BuildMeanTable(int out_tensor, const OpDataReduce* op, int cols) {
   if (out_tensor < 0 || out_tensor >= kMeanMaxTensors || cols <= 0 ||
       cols > 65536) {
@@ -241,6 +268,7 @@ void BuildMeanTable(int out_tensor, const OpDataReduce* op, int cols) {
   }
   MeanTable* t = &mean_pool[mean_slot_plus1[out_tensor] - 1];
   t->tensor = -1;  // not usable until complete
+  t->fast_rows = 0;
   const size_t n = static_cast<size_t>(cols);
   const int32_t lo = -128 * cols, hi = 127 * cols;
   const int32_t out_zp = op->output_zp;
@@ -460,6 +488,9 @@ TfLiteStatus EvalIntegerMean(TfLiteContext* context, TfLiteNode* node,
 
 TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
                             OpDataReduce* op_data) {
+#if GRAPH_OPT_ENABLE && NPU_ENABLE
+  if (MeanFast(node)) return kTfLiteOk;  // 上次的 NPU 收尾，照紀錄再做
+#endif
   const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
   const TfLiteEvalTensor* axis = tflite::micro::GetEvalInput(context, node, 1);
   TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
@@ -547,6 +578,8 @@ TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
             npu_promise_in_ddr(t->threshold);
             npu_mean_run(t->threshold, rows, out);
             gplan::SetPeriod(node->outputs->data[0], 0);
+            t->fast_rows = rows;  // 下次給 MeanFast
+            t->fast_out = out;
             break;
           }
           {
