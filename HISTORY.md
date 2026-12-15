@@ -33,14 +33,24 @@ Every step was measured on the board.
 | 22   | `6448383` | Attention-out FC and its residual ADD in one pass                       | 70 MHz | 10.99 M  | 157.1 ms  |
 | 23   | `a3b1577` | CPU timing fixes, MEAN two rows at a time                               | 75 MHz | 10.99 M  | 146.6 ms  |
 | 24   | `b62e5a1` | CPU timing fixes                                                        | 80 MHz | 11.07 M  | 138.3 ms  |
+| 25   | `381333a` | CPU timing fixes                                                        | 85 MHz | 11.25 M  | sim       |
+| 26   | `a2686bb` | 64 KB I-cache                                                           | 85 MHz | 10.91 M  | sim       |
+| 27   | `af3f282` | NPU: LayerNorm variance at two elements per cycle                       | 85 MHz | 10.44 M  | sim       |
+| 28   | `d7933e7` | Steps 25 to 27 together, Vivado strategy for `impl_1`                   | 85 MHz | 10.37 M  | 122.0 ms  |
+| 29   | `661d976` | NPU: LayerNorm tail at two elements per cycle                           | 85 MHz | 9.73 M   | sim       |
+| 30   | `9a019ad` | CPU: forwarding select registered one cycle early                       | 85 MHz | 9.88 M   | 116.2 ms  |
+| 31   | `4c08ac4` | Hot functions placed in distinct I-cache sets                           | 85 MHz | 9.76 M   | 114.8 ms  |
+| 32   | `6fecb93` | LayerNorm tail ADD and MEAN replayed from a recording                   | 85 MHz | 9.67 M   | 113.8 ms  |
 
 ## Final
 
-The submitted build has no tracer: **11.03 M cycles, 137 ms** per sample at 80 MHz.
+The submitted build has no tracer: **9.67 M cycles, 113.8 ms** per sample at 85 MHz (569 ms for the 5 samples).
 
 ## Notes
 
 - Step 11: the clock goes down to 60 MHz. The larger NPU makes the CPU timing worse.
 - Step 20: CPU changes bring the clock back up.
 - Steps 23 and 24: the cycle count does not go down. The gain is the clock.
-- Total: about 810 s to 137 ms, about 5900 times faster.
+- Steps 25 to 32: board rows are `make run` without the tracer (mean of the 5 samples). Rows marked sim were measured only in the SoC simulation.
+- Step 29 alone fails timing (WNS -0.127 ns). Step 30 fixes it and uses the `Performance_NetDelay_high` strategy.
+- Total: about 810 s to 113.8 ms, about 7100 times faster.
