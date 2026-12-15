@@ -62,6 +62,7 @@ make run    # then press t
 
 - [HISTORY.md](HISTORY.md): every optimization step with its board result.
 - [docs/ANALYSIS.md](docs/ANALYSIS.md): profiling at step 24 and at the final version, and what each round decided.
+- [docs/PROFILING.md](docs/PROFILING.md): full profiling of the team version (step 24) and the final version, side by side, with the roofline and time-breakdown charts.
 - [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 32 changed, and in which files.
 - `Platform/sw/host/`: host tools (golden model, NPU co-simulation).
 - `Platform/tools/`: SoC simulation, netlist replay, board traces (`profiles/`).
