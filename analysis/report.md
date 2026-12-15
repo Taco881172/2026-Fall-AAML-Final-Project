@@ -20,15 +20,6 @@
 - node 加總 11.07 M 與無 tracer 的 Invoke 總時間 11.03 M 只差 0.4%，node 之間的 interpreter 開銷可忽略。
 - 5 筆樣本差 < 0.2%（s0 暖機多 1.5 萬 cycles），平均即可。
 
-**`profiling/` 舊腳本的問題（結論要修正）：**
-
-| 腳本 | 判斷 | 問題 |
-|---|---|---|
-| `model_analysis.py` | 對 | dense MAC 與 shape 正確。但沒考慮「均勻 attention 層」Q/K 根本不算 |
-| `software_profile.py` | **歸屬錯** | 照 node 歸類。隊友的軟體會把 FC **延後**到下一個 ADD 一起跑（`SetYStoreDeferred` → `npu_fc_run_resadd`），attention 也是整條鏈在 attn·V 那個 BATCH_MATMUL 才執行。所以 FFN2（≈2.5 M）被算進 Residual+LN，FC 只剩 4 千 cycles。照 op 分類會得到「ADD 佔 41.6%」這種誤導結果 |
-| `roofline_analysis.py` | 單位對、少一條上限 | 500 MAC/cycle、4 B/cycle 正確。但沒有 requant 每 cycle 一個輸出的上限，所以 attention、LayerNorm 看起來離上限很遠，實際上它們是被 requant 卡住 |
-| `hardware/counters.h` + `soc_probe.patch` | 方法可以 | Verilator 整顆 SoC，DDR 延遲是假設值（20/40/80），要拿板上 trace 校正（舊腳本有做）。結果檔已經不在了，要重跑 |
-
 本報告改用「**工作群組**」歸屬：每層 42 個 node 依位置分 8 段，延後執行的工作留在同一段內：
 
 | 群組 | 每層 node（j） | 內容 |
