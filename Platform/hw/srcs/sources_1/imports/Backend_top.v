@@ -630,6 +630,8 @@ MUL_DIV_top m_MUL_DIV_top(
 // is the whole memory subsystem interface -- one request in, one completion out.
 wire        mem_hit;
 wire [31:0] mem_dcache_daddr, mem_dcache_data;
+wire        mem_dcache_sel_mmu_n;
+wire [31:0] mem_dcache_mmu_addr_n;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
@@ -672,6 +674,7 @@ MEM m_MEM (
     .mem_confirmed_hit_o (mem_confirmed_hit),
 
     .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
+    .dcache_sel_mmu_n_o  (mem_dcache_sel_mmu_n), .dcache_mmu_addr_n_o (mem_dcache_mmu_addr_n),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
@@ -756,6 +759,18 @@ wire        d_cache_writeback  = ( mem_dcache_writeback | npu_dcache_wb_r );
 wire        d_cache_invalidate = ( mem_dcache_invalidate | npu_dcache_invalidate_r );
 wire        d_cache_flush      = ( mem_dcache_flush | npu_dcache_flush_r );
 
+// The set index the D-cache will see on the NEXT cycle (dcache_pro keeps it in
+// registers in front of its arrays): the same mux as d_cache_daddr, on what
+// each of its registers samples at this clock edge. EX_MEM_Reg's address is
+// mirrored as PipelineRegister does it: en ? (clear ? 0 : d) : q.
+wire [31:0] ex_mem_addr_n      = MEM_en ? (MEM_clear ? 32'd0
+                                          : buffer_valid ? pending_mem_addr : EX_mem_addr_out)
+                                        : MEM_mem_addr;
+wire        npu_dcache_sel_n   = npu_dcache_wb_i | npu_dcache_invalidate_i | npu_dcache_flush_i;
+wire [31:0] d_cache_daddr_n    = npu_dcache_sel_n     ? npu_dcache_addr_i
+                               : mem_dcache_sel_mmu_n ? mem_dcache_mmu_addr_n
+                               : ex_mem_addr_n;
+
 // handshake between npu and dcache
 wire dcache_rdy;
 assign npu_dcache_idle_o = dcache_rdy & ~mem_pending_now_or_soon;
@@ -765,6 +780,7 @@ dcache_pro m_dcache (
     .clk               (clk), 
     .rst_n             (rst_n), 
     .cpu_daddr_i       (d_cache_daddr),
+    .idx_live_n_i      (d_cache_daddr_n[13:5]),
     .cpu_data_i        (mem_dcache_data), 
     .mask_i            (mem_dcache_mask), 
     .cpu_req_wr        (mem_dcache_req_wr),

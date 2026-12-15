@@ -5,6 +5,7 @@ module tb_top (
     input          rst_n,
     // CPU side (only while the NPU is idle)
     input  [31:0]  cpu_addr,
+    input  [8:0]   cpu_idx_n,   // set index cpu_addr will have on the next cycle
     input  [31:0]  cpu_data,
     input          cpu_rd,
     input          cpu_wr,
@@ -60,6 +61,7 @@ module tb_top (
     dcache_pro u_dc (
         .clk(clk), .rst_n(rst_n),
         .cpu_daddr_i(n_sel ? n_addr_r : cpu_addr), .cpu_data_i(cpu_data),
+        .idx_live_n_i((n_wb | n_inv | n_flush) ? n_addr[13:5] : cpu_idx_n),
         .mask_i(4'hF), .cpu_req_wr(cpu_wr), .cpu_req_rd(cpu_rd),
         .cpu_data_o(cpu_q), .dcache_rdy_o(dc_rdy), .dcache_data_vld_o(dc_vld),
         .d_exception(d_exc), .hit_o(hit),

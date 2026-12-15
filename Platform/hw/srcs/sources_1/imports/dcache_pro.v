@@ -26,6 +26,7 @@ module dcache_pro(
     
 	// cpu interface //
 	input [31:0] cpu_daddr_i,
+	input [8:0]  idx_live_n_i,   // set index of cpu_daddr_i on the next cycle (Backend_top)
     input [31:0]cpu_data_i,
     input [3:0]mask_i,
     input cpu_req_wr,
@@ -485,11 +486,45 @@ module dcache_pro(
             else                                             idx_of = 9'd0;
         end
     endfunction
-    (* dont_touch = "true" *) wire [8:0] idx_t0 = idx_of(cs, idx_i, hold_idx_i, walk_idx);
-    (* dont_touch = "true" *) wire [8:0] idx_t1 = idx_of(cs, idx_i, hold_idx_i, walk_idx);
-    (* dont_touch = "true" *) wire [8:0] idx_d0 = idx_of(cs, idx_i, hold_idx_i, walk_idx);
-    (* dont_touch = "true" *) wire [8:0] idx_d1 = idx_of(cs, idx_i, hold_idx_i, walk_idx);
-    (* dont_touch = "true" *) wire [8:0] idx_l  = idx_of(cs, idx_i, hold_idx_i, walk_idx);
+    // The index is kept in registers (90 MHz): select -> index mux -> the
+    // arrays' address pins took about 4 ns of the cycle before the tags were
+    // even read. idx_n is what idx_of() will give on the next cycle:
+    //   next state IDLE         the next live index (idx_live_n_i)
+    //   next state WM .. RECOMP the index of the access being served: the
+    //                           current one (IDLE captures it into hold_idx_i,
+    //                           the other states already use hold_idx_i)
+    //   next state CL_*         the walk index after this edge
+    //   otherwise               0
+    // Five copies, one per group of arrays, as before. A simulation-only
+    // check compares them with idx_of() every cycle.
+    wire [8:0] walk_idx_n = (cs == IDLE) ? 9'd0
+                          : (cs == CL_SCAN && !(walk_dty0 | walk_dty1)) ? walk_idx + 9'd1
+                          : walk_idx;
+    (* dont_touch = "true" *) reg [8:0] idx_t0, idx_t1, idx_d0, idx_d1, idx_l;
+    wire [8:0] idx_n = (ns == IDLE) ? idx_live_n_i
+                     : (ns == CL_SCAN || ns == CL_WM || ns == CL_WMEND) ? walk_idx_n
+                     : (ns == WM || ns == WMEND || ns == RM || ns == RMEND || ns == RECOMP) ? idx_l
+                     : 9'd0;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            idx_t0 <= 9'd0; idx_t1 <= 9'd0; idx_d0 <= 9'd0; idx_d1 <= 9'd0; idx_l <= 9'd0;
+        end else begin
+            idx_t0 <= idx_n; idx_t1 <= idx_n; idx_d0 <= idx_n; idx_d1 <= idx_n; idx_l <= idx_n;
+        end
+    end
+// synthesis translate_off
+`ifndef SYNTHESIS
+    wire [8:0] idx_ref = idx_of(cs, idx_i, hold_idx_i, walk_idx);
+    always @(posedge clk) begin
+        if (rst_n && (idx_t0 !== idx_ref || idx_t1 !== idx_ref || idx_d0 !== idx_ref ||
+                      idx_d1 !== idx_ref || idx_l !== idx_ref)) begin
+            $display("dcache_pro: registered index %0d differs from %0d (cs %0d) at %0t",
+                     idx_l, idx_ref, cs, $time);
+            $fatal;
+        end
+    end
+`endif
+// synthesis translate_on
     lru_1b lru_arr(clk, do_lru, idx_l, lru);
 	
     way_32Bx512 way0(

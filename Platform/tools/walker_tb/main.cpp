@@ -69,6 +69,8 @@ static void Fail(const char* what, uint32_t a, uint32_t want, uint32_t got) {
 static uint32_t Cpu(bool wr, uint32_t a, uint32_t d) {
   int g = 0;
   while (!t->dc_rdy) { Tick(); if (++g > 10000) Fail("cache never ready", a, 0, 0); }
+  // the D-cache keeps its set index in registers: it is told one cycle ahead
+  t->cpu_idx_n = (a >> 5) & 511; Tick();
   t->cpu_addr = a; t->cpu_data = d; t->cpu_rd = !wr; t->cpu_wr = wr;
   Tick();
   t->cpu_rd = 0; t->cpu_wr = 0;
@@ -89,7 +91,9 @@ static uint64_t b2b_hits = 0;
 static void CpuBackToBack(uint32_t a, uint32_t d, uint32_t a2, bool wr2, uint32_t d2) {
   int g = 0;
   while (!t->dc_rdy) { Tick(); if (++g > 10000) Fail("cache never ready", a, 0, 0); }
+  t->cpu_idx_n = (a >> 5) & 511; Tick();
   t->cpu_addr = a; t->cpu_data = d; t->cpu_rd = 0; t->cpu_wr = 1;
+  t->cpu_idx_n = (a2 >> 5) & 511;   // the second access follows at once
   Tick();
   t->cpu_rd = 0; t->cpu_wr = 0;
   g = 0;

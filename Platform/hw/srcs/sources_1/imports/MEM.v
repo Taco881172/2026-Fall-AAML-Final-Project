@@ -80,6 +80,10 @@ module MEM
 
     // ---- dcache_pro.v -----------------------------------------------------
     ,output  [31:0]  dcache_daddr_o
+    // what the address source select and the slow path's address register
+    // will hold after this clock edge (dcache_pro's registered set index)
+    ,output          dcache_sel_mmu_n_o
+    ,output  [31:0]  dcache_mmu_addr_n_o
     ,output  [31:0]  dcache_data_o
     ,output  [ 3:0]  dcache_mask_o
     ,output          dcache_req_rd_o
@@ -259,7 +263,39 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // EX_MEM_Reg for the whole window, so no separate latch is needed here the
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
 wire mem_fast_hold = dispatch_is_fast | mem_fast_active;
-assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
+// The address goes to the D-cache from EX_MEM_Reg unless the slow path (LSU +
+// MMU) owns the access in flight. sel_mmu is a register: 0 on the dispatch
+// cycle (req_p; a fast access needs EX_MEM_Reg's address right then, a slow
+// one reaches the D-cache a cycle later at the earliest), then "the access
+// went to the LSU" until the next dispatch. On cycles with no access in
+// flight the address is not used (no request, the hold registers are only
+// read after a request), so this select and the older
+// (dispatch_is_fast | mem_fast_active) one differ only there. Being a
+// register with an early input, its next value is known a cycle ahead, which
+// is what dcache_pro's registered set index needs (90 MHz).
+reg sel_mmu;
+wire sel_mmu_n = req_i ? 1'b0 : req_p ? ~dispatch_is_fast : sel_mmu;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) sel_mmu <= 1'b0;
+    else        sel_mmu <= sel_mmu_n;
+end
+assign dcache_sel_mmu_n_o  = sel_mmu_n;
+assign dcache_mmu_addr_n_o = lsu_mmu_addr;   // mmu_cache_ctrl registers it every cycle
+assign dcache_daddr_o  = sel_mmu ? mmu_dcache_addr : reg_mem_addr_i;
+// synthesis translate_off
+`ifndef SYNTHESIS
+// simulation only: a fast access must find EX_MEM_Reg's address selected, a
+// slow-path request to the D-cache the MMU's
+wire slow_req_w = mmu_dcache_rd | mmu_dcache_wr | dcache_flush_o | dcache_invalidate_o |
+                  dcache_writeback_o;
+always @(posedge clk_i) begin
+    if (rst_i && ((mem_fast_hold && sel_mmu) || (slow_req_w && !sel_mmu))) begin
+        $display("MEM: D-cache address select mismatch at %0t", $time);
+        $fatal;
+    end
+end
+`endif
+// synthesis translate_on
 assign dcache_data_o   = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
 assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;
