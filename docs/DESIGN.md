@@ -1,0 +1,90 @@
+# 設計：第 25–32 步改了什麼
+
+**目標｜在隊友的第 24 步（137 ms）之上，再快 17%（113.8 ms）。**
+
+為什麼選這些項目見 [ANALYSIS.md](ANALYSIS.md)；每步的板上數字見 [HISTORY.md](../HISTORY.md)。
+
+## 總覽
+
+| 步 | 改什麼 | 種類 | 效果 |
+|---|---|---|---|
+| 25 | CPU 時序，80 → 85 MHz | CPU | 頻率 +6.25% |
+| 26 | I-cache 32 → 64 KB | CPU | −4.3% cycles |
+| 27 | SQDIFF 一拍 2 個元素 | NPU + 韌體 | −0.47 M |
+| 28 | 合併 25–27、換 Vivado 策略 | 建置 | 板上 122 ms |
+| 29 | LN 尾段一拍 2 個元素 | NPU + 韌體 | −0.49 M |
+| 30 | forwarding 提前一拍 | CPU | 修回時序，板上 116 ms |
+| 31 | 熱函式排 I-cache 位置 | 韌體連結 | 板上 114.8 ms |
+| 32 | LN 尾段 ADD、MEAN 照紀錄重做 | 韌體 | 板上 113.8 ms |
+
+## 第 25 步：85 MHz
+
+把 CPU 的四類長路徑切短。代價是每個 load 多 1 拍（+0.93% cycles），換 +6.25% 頻率。
+
+| 路徑 | 改法 | 檔案 |
+|---|---|---|
+| load-use 判斷 → RAS | RAS 每拍都寫（寫錯會被下一次蓋掉） | `RAS.v` |
+| 位址比較 → D-cache | 判斷提前到 EX，存進 EX_MEM | `Exec.v`、`EX_MEM_Reg.v`、`MEM.v` |
+| 分支比較 → 指令佇列 | redirect 那拍照常取指令，之後沖掉 | `PipelineCtrl.v` |
+| D-cache 命中 → 寫回 | 資料先存一拍再對齊 | `MEM.v` |
+
+另外 `SRTDivider.v` 的運算元先存一拍，`platform_config.h` 改成 85 MHz。
+
+## 第 26 步：64 KB I-cache
+
+- 2-way 不變，組數 512 → 1024。
+- `icache_plus.v`、`icache_way_32Bx1024.v`、`fifo_block1bx1024.v`。
+
+## 第 27 步：SQDIFF 兩條 lane（NPU rev 9）
+
+- SQDIFF 只用來算列總和、結果不寫回；這個模式下 L4 requant 閒著。
+- 新旗標 `sq2`：第二個元素走一份複製的查表和平方器，借 L4 requant，只累加列總和。**不用新 DSP**。
+- `npu_fc.v`；韌體判斷何時打開：`npu_api.h`。
+
+## 第 28 步：合併與 Vivado 策略
+
+- 合併第 25–27 步；`build_SoC.tcl` 的 `impl_1` 改用 `Performance_ExplorePostRoutePhysOpt`，WNS +0.128。
+
+## 第 29 步：LN 尾段兩條 lane（NPU rev 10）
+
+- 尾段（MUL×3、SUB、ADD）整套 stage 複製一份給奇數 column，要多 5 個 requant。
+- DSP 已滿：`LUT_PAIRS` 8 → 12，把 4 組 MAC 改用 LUT，讓出 DSP。LUT 76% → 86%。
+- 韌體在 column 數為偶數時打開 `NPU_FLAG_TWO`。
+- **踩到的 bug**：FC 寫 X store 時也走到雙 lane 寫入，奇數 byte 被蓋掉。FC cosim 抓到，已修。
+- `npu_fc.v`、`npu_api.h`。
+
+## 第 30 步：forwarding 提前一拍
+
+- 第 29 步後 WNS −0.127，最差路徑：MEM_WB.rd → forwarding 比較 → ALU。
+- 改用 pipeline 暫存器「下一拍的值」比較，選擇訊號先存起來，EX 只剩 mux。
+- 模擬時每拍和舊算法對照，不一致就停（`ForwardUnit.v` 內）。
+- 策略改 `Performance_NetDelay_high`，WNS +0.013。
+- `ForwardUnit.v`、`Exec.v`、`Backend_top.v`、`build_SoC.tcl`。
+
+## 第 31 步：熱函式排 I-cache 位置
+
+- 64 KB 放得下推論用到的程式，但照預設連結順序，有些組分到 3–5 行，互相踢掉。
+- `tools/hot_text.py` 讀模擬的 PC profile，從最熱的函式開始，選讓衝突最少的起點，輸出 `sw/runtime/hot_text.ld`。
+- `linker.ld` 引入它，`sw/Makefile` 加上相依。
+- 超出 2 way 的行 315 → 28。
+- **注意**：改了韌體，函式位置就會變，要重跑 profile 和 `hot_text.py`。
+
+## 第 32 步：LN 尾段 ADD、MEAN 照紀錄重做
+
+- 這兩種節點每次都重做結果相同的參數準備和形狀檢查。
+- LN 尾段：`fast_node` 新增 `kLnTail`，計畫完成時認出 LN 尾段，之後直接呼叫 `lnchain::Finish`（從 `add.cc` 抽出的共用函式）。
+- MEAN：第一次走 NPU 後記下列數和輸出位置（`MeanFast`），之後列總和還在 NPU 就直接做。
+- 條件不成立（例如輸入還沒算好）就走原本的路徑。
+- `fast_node.cc/.h`、`ln_chain.h`、`tflm_patches/.../add.cc`、`reduce_common.cc`、`hot_text.ld`。
+
+## 驗證
+
+每個改動都跑：
+
+| 層級 | 做什麼 |
+|---|---|
+| NPU cosim | ln、ew、fc、mat、attn、copy 六組，和 C 模型逐位元比對 |
+| 網表回放 | 合成後的網表重跑 cosim |
+| SoC 模擬 | 兩筆完整推論，比對輸出 |
+| 板上 | 5 筆 public test |
+| 乾淨 clone | 從 GitHub clone，`make prog && make run` |

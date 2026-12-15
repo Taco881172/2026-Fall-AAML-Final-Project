@@ -61,6 +61,8 @@ make run    # then press t
 ## More
 
 - [HISTORY.md](HISTORY.md): every optimization step with its board result.
+- [docs/ANALYSIS.md](docs/ANALYSIS.md): profiling at step 24 and at the final version, and what each round decided.
+- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 32 changed, and in which files.
 - `Platform/sw/host/`: host tools (golden model, NPU co-simulation).
 - `Platform/tools/`: SoC simulation, netlist replay, board traces (`profiles/`).
 - `Platform/tools/op_trace.patch`: per-node trace on the board, for debugging only.
