@@ -88,9 +88,6 @@ add_files -norecurse [make_wrapper -files [get_files MMIO.bd] -top]
 
 set_property top SoC [current_fileset]
 update_compile_order -fileset sources_1
-# 85 MHz：forwarding 選擇改成先存一拍後，最差的是 D-cache 路徑，slack 隨擺放上下約 0.3 ns；
-# 試過的策略只有 NetDelay_high 過（ExplorePostRoutePhysOpt -0.149、ExtraTimingOpt -0.283）
-set_property strategy Performance_NetDelay_high [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs 8
 wait_on_run impl_1
 
