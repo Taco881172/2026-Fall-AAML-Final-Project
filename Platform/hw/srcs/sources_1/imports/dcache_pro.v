@@ -136,6 +136,14 @@ module dcache_pro(
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
+	// Two cycles between IDLE and WM / RM. In IDLE the set index registers
+	// (idx_*, below) always move on to the next address, so that they do not
+	// depend on this cycle's tag compare; when the access turns out to need the
+	// memory, MW1 puts the index back (hold_idx_i) and MW2 gives the data RAM
+	// a read cycle at it, as WM expects.
+	parameter MW1 = 11;
+	parameter MW2 = 12;
+	reg miss_wm;                // WM (1) or RM (0) after the two cycles
 
     reg [3:0]cs, ns;
 
@@ -196,6 +204,10 @@ module dcache_pro(
             hold_match1      <= match1;end
     end
     
+    always@(posedge clk)begin
+        if(cs == IDLE) miss_wm <= (flush_i | writeback_i) | is_dty;
+    end
+
     // state control //
     always@(posedge clk or negedge rst_n)begin //state update
         if(!rst_n)
@@ -211,15 +223,15 @@ module dcache_pro(
 			IDLE :  if(clean_all_i)
 						ns = CL_SCAN;
 					else if(flush_i | writeback_i)begin
-						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
+						ns = (match1 & dty_1 | match0 & dty_0) ? MW1 : IDLE;
 					end
 					else if(invalidate_i | hit | !comp_mode ) begin
 						ns = IDLE;
 					end
-					else if(is_dty)
-						ns = WM;
 					else
-						ns = RM;
+						ns = MW1;     // then WM if the victim is dirty, else RM
+			MW1 :	ns = MW2;
+			MW2 :	ns = miss_wm ? WM : RM;
 			WM : 	if(wm_rdy)
 						ns = WMEND;
 					else
@@ -340,7 +352,7 @@ module dcache_pro(
 			cache_mask = mask_i;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = cpu_data_i;end
-		else if(cs == WM)begin //RO cache, tag & data
+		else if(cs == WM || cs == MW1 || cs == MW2)begin //RO cache, tag & data
 			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
@@ -481,30 +493,38 @@ module dcache_pro(
         begin
             if (st == IDLE)                                  idx_of = i_live;
             else if (st == CL_SCAN || st == CL_WM || st == CL_WMEND) idx_of = i_walk;
-            else if (st == WM || st == WMEND || st == RM || st == RMEND || st == RECOMP)
-                                                             idx_of = i_hold;
+            else if (st == WM || st == WMEND || st == RM || st == RMEND || st == RECOMP ||
+                     st == MW2)                              idx_of = i_hold;
             else                                             idx_of = 9'd0;
         end
     endfunction
     // The index is kept in registers (90 MHz): select -> index mux -> the
     // arrays' address pins took about 4 ns of the cycle before the tags were
-    // even read. idx_n is what idx_of() will give on the next cycle:
-    //   next state IDLE         the next live index (idx_live_n_i)
-    //   next state WM .. RECOMP the index of the access being served: the
-    //                           current one (IDLE captures it into hold_idx_i,
-    //                           the other states already use hold_idx_i)
-    //   next state CL_*         the walk index after this edge
-    //   otherwise               0
+    // even read. idx_n is what the arrays must see on the next cycle:
+    //   from IDLE               the next live index (idx_live_n_i), whatever
+    //                           this cycle's compare says (see MW1); 0 when a
+    //                           fence.i walk starts
+    //   MW1, MW2                the index of the access being served
+    //   WM .. RECOMP            that index, or the next live one when the
+    //                           access ends (next state IDLE)
+    //   CL_*                    the walk index after this edge
     // Five copies, one per group of arrays, as before. A simulation-only
-    // check compares them with idx_of() every cycle.
+    // check compares them with idx_of() every cycle but MW1, where the arrays
+    // are not used.
     wire [8:0] walk_idx_n = (cs == IDLE) ? 9'd0
                           : (cs == CL_SCAN && !(walk_dty0 | walk_dty1)) ? walk_idx + 9'd1
                           : walk_idx;
     (* dont_touch = "true" *) reg [8:0] idx_t0, idx_t1, idx_d0, idx_d1, idx_l;
-    wire [8:0] idx_n = (ns == IDLE) ? idx_live_n_i
-                     : (ns == CL_SCAN || ns == CL_WM || ns == CL_WMEND) ? walk_idx_n
-                     : (ns == WM || ns == WMEND || ns == RM || ns == RMEND || ns == RECOMP) ? idx_l
-                     : 9'd0;
+    reg [8:0] idx_n;
+    always @(*) begin
+        if (cs == IDLE)                     idx_n = clean_all_i ? 9'd0 : idx_live_n_i;
+        else if (cs == MW1 || cs == MW2)    idx_n = hold_idx_i;
+        else if (ns == IDLE)                idx_n = idx_live_n_i;
+        else if (ns == CL_SCAN || ns == CL_WM || ns == CL_WMEND) idx_n = walk_idx_n;
+        else if (ns == WM || ns == WMEND || ns == RM || ns == RMEND || ns == RECOMP)
+                                            idx_n = hold_idx_i;
+        else                                idx_n = 9'd0;
+    end
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             idx_t0 <= 9'd0; idx_t1 <= 9'd0; idx_d0 <= 9'd0; idx_d1 <= 9'd0; idx_l <= 9'd0;
@@ -516,7 +536,7 @@ module dcache_pro(
 `ifndef SYNTHESIS
     wire [8:0] idx_ref = idx_of(cs, idx_i, hold_idx_i, walk_idx);
     always @(posedge clk) begin
-        if (rst_n && (idx_t0 !== idx_ref || idx_t1 !== idx_ref || idx_d0 !== idx_ref ||
+        if (rst_n && cs != MW1 && (idx_t0 !== idx_ref || idx_t1 !== idx_ref || idx_d0 !== idx_ref ||
                       idx_d1 !== idx_ref || idx_l !== idx_ref)) begin
             $display("dcache_pro: registered index %0d differs from %0d (cs %0d) at %0t",
                      idx_l, idx_ref, cs, $time);
