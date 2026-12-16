@@ -67,6 +67,8 @@
 //   16 + EW_RBASE row offset so gathered Embedding ADD accumulates all rows
 //        directly into Y store + rsum (feeding Emb-LN on-chip), and OP_CSREQ
 //        on-chip (colsum[c] + v_term) * p_term requantization for uniform BMM
+//   17 + 4-lane parallel Canonical Huffman lossless FC weight stream decoder
+//        (FLAGS.wcomp, VEC 10 codebook, 64-word elastic read FIFO)
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -77,7 +79,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 16
+#define NPU_REV 17
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -160,6 +162,7 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_TWO 1024u        // SQDIFF (row sums only, rev 9) / LNTAIL (rev 10): two elements per cycle
 #define NPU_FLAG_YSRC 2048u       // SQDIFF (row sums only, rev 12): keep the STORE operand, write it back
 #define NPU_FLAG_TBL 4096u        // with YSRC and TWO (rev 13): per-row result table, rows summed at write-back
+#define NPU_FLAG_WCOMP 8192u      // FC (rev 17): 4-lane Canonical Huffman compressed weight stream
 
 // OP_MODE values.
 enum {
@@ -182,7 +185,13 @@ enum {
   NPU_SRC_COL = 3,     // one value per column
 };
 // Small memories written with the VEC instruction.
-enum { NPU_VEC_ROW = 0, NPU_VEC_COL = 1, NPU_VEC_TAB1 = 2, NPU_VEC_TAB2 = 3 };
+enum {
+  NPU_VEC_ROW = 0,
+  NPU_VEC_COL = 1,
+  NPU_VEC_TAB1 = 2,
+  NPU_VEC_TAB2 = 3,
+  NPU_VEC_WCOMP = 10,
+};
 
 #define NPU_EW_MAX_ROWS 125
 #define NPU_EW_MAX_COLS 512
@@ -355,6 +364,298 @@ static inline void npu_prepare_output(const void* ptr, size_t bytes) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Lossless 4-lane Canonical Huffman FC weight slice registry (rev 17)
+// ---------------------------------------------------------------------------
+struct NpuWcompSlot {
+  const int8_t* raw_ptr;
+  uint32_t raw_bytes;
+  const uint32_t* comp_ptr;
+  uint32_t comp_beats;
+};
+enum { NPU_WCOMP_SLOTS = 256 };  // power of 2
+
+inline NpuWcompSlot* npu_wcomp_slots(void) {
+  static NpuWcompSlot slots[NPU_WCOMP_SLOTS] = {};
+  return slots;
+}
+inline bool* npu_wcomp_enabled(void) {
+  static bool en = false;
+  return &en;
+}
+static inline uint32_t npu_wcomp_hash(const int8_t* p, uint32_t bytes) {
+  uintptr_t u = (uintptr_t)p;
+  uint32_t h = (uint32_t)((u >> 4) ^ (u >> 13) ^ (u >> 21)) ^ (bytes >> 2);
+  return (h * 2654435761u) & (NPU_WCOMP_SLOTS - 1);
+}
+static inline void npu_wcomp_reset(void) {
+  NpuWcompSlot* s = npu_wcomp_slots();
+  for (int i = 0; i < NPU_WCOMP_SLOTS; ++i) s[i].raw_ptr = nullptr;
+  *npu_wcomp_enabled() = false;
+}
+static inline bool npu_wcomp_add(const int8_t* raw_ptr, uint32_t raw_bytes,
+                                 const uint32_t* comp_ptr,
+                                 uint32_t comp_beats) {
+  NpuWcompSlot* s = npu_wcomp_slots();
+  uint32_t idx = npu_wcomp_hash(raw_ptr, raw_bytes);
+  for (int step = 0; step < NPU_WCOMP_SLOTS; ++step) {
+    NpuWcompSlot& e = s[(idx + (uint32_t)step) & (NPU_WCOMP_SLOTS - 1)];
+    if (e.raw_ptr == nullptr ||
+        (e.raw_ptr == raw_ptr && e.raw_bytes == raw_bytes)) {
+      e.raw_ptr = raw_ptr;
+      e.raw_bytes = raw_bytes;
+      e.comp_ptr = comp_ptr;
+      e.comp_beats = comp_beats;
+      return true;
+    }
+  }
+  return false;
+}
+static inline bool npu_wcomp_lookup(const int8_t* raw_ptr, uint32_t raw_bytes,
+                                    const void** w_ptr, uint32_t* w_beats) {
+#if NPU_REV >= 17
+  if (*npu_wcomp_enabled()) {
+    const NpuWcompSlot* s = npu_wcomp_slots();
+    uint32_t idx = npu_wcomp_hash(raw_ptr, raw_bytes);
+    for (int step = 0; step < NPU_WCOMP_SLOTS; ++step) {
+      const NpuWcompSlot& e = s[(idx + (uint32_t)step) & (NPU_WCOMP_SLOTS - 1)];
+      if (e.raw_ptr == nullptr) break;
+      if (e.raw_ptr == raw_ptr && e.raw_bytes == raw_bytes) {
+        *w_ptr = e.comp_ptr;
+        *w_beats = e.comp_beats;
+        return true;
+      }
+    }
+  }
+#endif
+  *w_ptr = raw_ptr;
+  *w_beats = raw_bytes / 4u;
+  return false;
+}
+
+// Builds a complete max-11-bit Canonical Huffman codebook (Kraft sum == 2048)
+// from a 256-entry byte histogram:
+//   hw_words[0..63] : 256-byte sym_lut packed 4 bytes/word (little-endian)
+//   hw_words[64..74]: {8'd0, sym_bias[k], 4'd0, first_code[k][11:0]} for k=1..11
+//   pack_lut[s]     : (code_bits << 4) | code_len  for s = 0..255
+static inline void npu_wcomp_build_codebook(const uint32_t hist[256],
+                                            uint32_t hw_words[75],
+                                            uint16_t pack_lut[256]) {
+  uint64_t freq[511];
+  int16_t parent[511];
+  uint8_t active[511];
+  for (int i = 0; i < 256; ++i) {
+    freq[i] = hist[i] != 0u ? (uint64_t)hist[i] : 1ull;
+    parent[i] = -1;
+    active[i] = 1;
+  }
+  int n_nodes = 256;
+  for (int step = 0; step < 255; ++step) {
+    int m1 = -1, m2 = -1;
+    for (int i = 0; i < n_nodes; ++i) {
+      if (!active[i]) continue;
+      if (m1 < 0 || freq[i] < freq[m1]) {
+        m2 = m1;
+        m1 = i;
+      } else if (m2 < 0 || freq[i] < freq[m2]) {
+        m2 = i;
+      }
+    }
+    active[m1] = 0;
+    active[m2] = 0;
+    parent[m1] = (int16_t)n_nodes;
+    parent[m2] = (int16_t)n_nodes;
+    freq[n_nodes] = freq[m1] + freq[m2];
+    parent[n_nodes] = -1;
+    active[n_nodes] = 1;
+    ++n_nodes;
+  }
+  uint8_t lens[256];
+  uint32_t kraft = 0;
+  for (int s = 0; s < 256; ++s) {
+    int d = 0, cur = s;
+    while (parent[cur] >= 0) {
+      ++d;
+      cur = parent[cur];
+    }
+    if (d < 1) d = 1;
+    if (d > 11) d = 11;
+    lens[s] = (uint8_t)d;
+    kraft += 1u << (11 - d);
+  }
+  // Order symbols by (freq[s] ascending, lens[s] descending) for Kraft repair.
+  uint8_t ord[256];
+  for (int i = 0; i < 256; ++i) ord[i] = (uint8_t)i;
+  for (int i = 1; i < 256; ++i) {
+    uint8_t key = ord[i];
+    int j = i - 1;
+    while (j >= 0 && (freq[ord[j]] > freq[key] ||
+                      (freq[ord[j]] == freq[key] && lens[ord[j]] < lens[key]))) {
+      ord[j + 1] = ord[j];
+      --j;
+    }
+    ord[j + 1] = key;
+  }
+  while (kraft > 2048u) {
+    for (int i = 0; i < 256; ++i) {
+      uint8_t s = ord[i];
+      if (lens[s] < 11) {
+        uint8_t l = lens[s];
+        kraft -= (1u << (11 - l)) - (1u << (10 - l));
+        lens[s] = l + 1;
+        if (kraft <= 2048u) break;
+      }
+    }
+  }
+  while (kraft < 2048u) {
+    bool changed = false;
+    for (int i = 255; i >= 0; --i) {
+      uint8_t s = ord[i];
+      uint8_t l = lens[s];
+      if (l > 1) {
+        uint32_t need = (1u << (12 - l)) - (1u << (11 - l));
+        if (kraft + need <= 2048u) {
+          lens[s] = l - 1;
+          kraft += need;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Canonical symbol table sorted by (lens[s], s).
+  uint8_t sym_lut[256];
+  uint32_t counts[12] = {};
+  for (int s = 0; s < 256; ++s) ++counts[lens[s]];
+  uint32_t offsets[12] = {};
+  uint32_t pos = 0;
+  for (int k = 1; k <= 11; ++k) {
+    offsets[k] = pos;
+    pos += counts[k];
+  }
+  uint32_t cur_off[12];
+  for (int k = 1; k <= 11; ++k) cur_off[k] = offsets[k];
+  for (int s = 0; s < 256; ++s) {
+    sym_lut[cur_off[lens[s]]++] = (uint8_t)s;
+  }
+  for (int i = 0; i < 64; ++i) {
+    hw_words[i] = (uint32_t)sym_lut[4 * i] |
+                  ((uint32_t)sym_lut[4 * i + 1] << 8) |
+                  ((uint32_t)sym_lut[4 * i + 2] << 16) |
+                  ((uint32_t)sym_lut[4 * i + 3] << 24);
+  }
+  uint32_t first_code[12] = {};
+  uint32_t code = 0;
+  for (int k = 1; k <= 11; ++k) {
+    first_code[k] = code;
+    uint32_t bias_k = (offsets[k] - (code >> (11 - k))) & 0xFFu;
+    hw_words[63 + k] = (code & 0xFFFu) | (bias_k << 16);
+    code += counts[k] << (11 - k);
+  }
+  for (uint32_t idx = 0; idx < 256; ++idx) {
+    uint8_t s = sym_lut[idx];
+    uint8_t k = lens[s];
+    uint32_t c = (first_code[k] >> (11 - k)) + (idx - offsets[k]);
+    pack_lut[s] = (uint16_t)((c << 4) | k);
+  }
+}
+
+// Single-pass 32-bit MSB-first 4-lane streaming encoder matching npu_fc.v's
+// exact 2-word-prefill (credit = 64) request FIFO schedule. Returns the number
+// of 32-bit words written to `dst`, or 0 if `dst_cap_words` is insufficient.
+static __attribute__((noinline, unused)) uint32_t npu_wcomp_encode_slice(
+    const int8_t* raw, uint32_t raw_bytes, const uint16_t pack_lut[256],
+    uint32_t* dst, uint32_t dst_cap_words) {
+  if (raw_bytes < 4 || (raw_bytes & 3u) != 0 || ((uintptr_t)raw & 3u) != 0) {
+    return 0;
+  }
+  const uint32_t n_tup = raw_bytes >> 2;
+  const uint32_t* src = (const uint32_t*)raw;
+  if (n_tup == 1u) {
+    if (dst_cap_words < 8u) return 0;
+    const uint32_t w4 = src[0];
+    for (int L = 0; L < 4; ++L) {
+      const uint32_t e = pack_lut[(w4 >> (8 * L)) & 0xFFu];
+      dst[L] = (e >> 4) << (32 - (int)(e & 15u));
+      dst[4 + L] = 0u;
+    }
+    return 8u;
+  }
+  if (dst_cap_words < 12u) return 0;
+
+  // Direct destination-slot scheduling: each lane starts with 3 pre-assigned
+  // word slots (2 prefill words + 1 requested at t = 0) and claims `r_tl++`
+  // each time a 32-bit word fills up during t = 1 .. n_tup - 2.
+  uint32_t s[12] = {0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11};
+  uint32_t r_tl = 12u;
+  const uint32_t w0 = src[0];
+  const uint32_t i0 = pack_lut[w0 & 0xFFu], i1 = pack_lut[(w0 >> 8) & 0xFFu],
+                 i2 = pack_lut[(w0 >> 16) & 0xFFu], i3 = pack_lut[w0 >> 24];
+  int fb0 = 32 - (int)(i0 & 15u), fb1 = 32 - (int)(i1 & 15u),
+      fb2 = 32 - (int)(i2 & 15u), fb3 = 32 - (int)(i3 & 15u);
+  uint32_t acc0 = (i0 >> 4) << fb0, acc1 = (i1 >> 4) << fb1,
+           acc2 = (i2 >> 4) << fb2, acc3 = (i3 >> 4) << fb3;
+
+#define NPU_WC_FPACK(BASE, ACC, FB, E)                           \
+  do {                                                           \
+    int _k = (int)((E) & 15u);                                   \
+    uint32_t _c = (uint32_t)((E) >> 4);                          \
+    if (__builtin_expect(_k < (FB), 1)) {                        \
+      (FB) -= _k;                                                \
+      (ACC) |= _c << (FB);                                       \
+    } else {                                                     \
+      if (__builtin_expect(r_tl >= dst_cap_words, 0)) return 0;  \
+      int _rem = _k - (FB);                                      \
+      dst[s[BASE]] = (ACC) | (_c >> _rem);                       \
+      s[BASE] = s[(BASE) + 1];                                   \
+      s[(BASE) + 1] = s[(BASE) + 2];                             \
+      s[(BASE) + 2] = r_tl++;                                    \
+      (FB) = 32 - _rem;                                          \
+      (ACC) = _rem ? (_c << (FB)) : 0u;                          \
+    }                                                            \
+  } while (0)
+
+  const uint32_t n_mid = n_tup - 1u;
+  for (uint32_t t = 1u; t < n_mid; ++t) {
+    const uint32_t w4 = src[t];
+    NPU_WC_FPACK(0, acc0, fb0, pack_lut[w4 & 0xFFu]);
+    NPU_WC_FPACK(3, acc1, fb1, pack_lut[(w4 >> 8) & 0xFFu]);
+    NPU_WC_FPACK(6, acc2, fb2, pack_lut[(w4 >> 16) & 0xFFu]);
+    NPU_WC_FPACK(9, acc3, fb3, pack_lut[w4 >> 24]);
+  }
+#undef NPU_WC_FPACK
+
+  const uint32_t wl = src[n_mid];
+  const uint32_t el[4] = {pack_lut[wl & 0xFFu], pack_lut[(wl >> 8) & 0xFFu],
+                          pack_lut[(wl >> 16) & 0xFFu], pack_lut[wl >> 24]};
+  uint32_t acc[4] = {acc0, acc1, acc2, acc3};
+  int fb[4] = {fb0, fb1, fb2, fb3};
+  for (int L = 0; L < 4; ++L) {
+    const int b = 3 * L;
+    const int k = (int)(el[L] & 15u);
+    const uint32_t c = el[L] >> 4;
+    if (k < fb[L]) {
+      fb[L] -= k;
+      acc[L] |= c << fb[L];
+    } else {
+      const int rem = k - fb[L];
+      dst[s[b]] = acc[L] | (c >> rem);
+      s[b] = s[b + 1];
+      s[b + 1] = s[b + 2];
+      s[b + 2] = ~0u;
+      fb[L] = 32 - rem;
+      acc[L] = rem ? (c << fb[L]) : 0u;
+    }
+    int p = 0;
+    if (fb[L] < 32) dst[s[b + p++]] = acc[L];
+    for (; p < 3; ++p) {
+      if (s[b + p] != ~0u) dst[s[b + p]] = 0u;
+    }
+  }
+  return r_tl;
+}
+
 // One int8 FULLY_CONNECTED, in the terms of the TFLM reference kernel:
 //   output[r][c] = clamp(MultiplyByQuantizedMultiplier(
 //       bias[c] + sum_d filter[c][d] * (input[r][d] + input_offset),
@@ -417,9 +718,11 @@ static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false,
   }
   if (!keep_y) npu_prepare_output(j.output, (size_t)j.rows * j.out_depth);
 
+  const uint32_t base_flags =
+      (keep_y ? NPU_FLAG_KEEP_Y : 0u) | npu_fc_x_flags(j);
+  uint32_t cur_flags = base_flags;
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
-  cfu_op5(0, NPU_FC_FLAGS,
-          (keep_y ? NPU_FLAG_KEEP_Y : 0) | npu_fc_x_flags(j));
+  cfu_op5(0, NPU_FC_FLAGS, cur_flags);
   cfu_op5(0, NPU_FC_W_OFF, 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
@@ -438,15 +741,25 @@ static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false,
   for (int c0 = 0; c0 < j.out_depth; c0 += NPU_FC_MAX_OUTC) {
     const int outc = j.out_depth - c0 < NPU_FC_MAX_OUTC ? j.out_depth - c0
                                                         : NPU_FC_MAX_OUTC;
-    cfu_op5(0, NPU_FC_W_PTR, j.filter + (size_t)c0 * j.accum_depth);
+    const int8_t* raw_w = j.filter + (size_t)c0 * j.accum_depth;
+    const void* w_ptr = nullptr;
+    uint32_t w_beats = 0;
+    const bool wc = npu_wcomp_lookup(
+        raw_w, (uint32_t)(outc * j.accum_depth), &w_ptr, &w_beats);
+    const uint32_t want_flags = base_flags | (wc ? NPU_FLAG_WCOMP : 0u);
+    if (want_flags != cur_flags) {
+      cfu_op5(0, NPU_FC_FLAGS, want_flags);
+      cur_flags = want_flags;
+    }
+    cfu_op5(0, NPU_FC_W_PTR, w_ptr);
     cfu_op5(0, NPU_FC_B_PTR, bias + (j.bias != nullptr ? c0 : 0));
     cfu_op5(0, NPU_FC_Y_PTR, j.output + c0);
     cfu_op5(0, NPU_FC_OUTC, outc);
-    cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
+    cfu_op5(0, NPU_FC_W_BEATS, w_beats);
     if (c0 == 0 && x_base != 0) cfu_op5(0, NPU_FC_X_BASE, (uint32_t)x_base);
     npu_go((c0 == 0 && !x_in_store) ? 1 : 0);
   }
-  if (keep_y || j.x_broadcast) cfu_op5(0, NPU_FC_FLAGS, 0);
+  if (cur_flags != 0u) cfu_op5(0, NPU_FC_FLAGS, 0);
   if (x_base != 0) cfu_op5(0, NPU_FC_X_BASE, 0);
   *npu_last_fc_output() = keep_y ? nullptr : j.output;
 }
@@ -500,14 +813,20 @@ static inline void npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false) {
     const int c0 = b * NPU_FC_MAX_OUTC;
     const int outc = j.out_depth - c0 < NPU_FC_MAX_OUTC ? j.out_depth - c0
                                                         : NPU_FC_MAX_OUTC;
-    cfu_op5(0, NPU_FC_FLAGS, b + 1 < blocks
-                                 ? NPU_FLAG_TO_X | NPU_FLAG_XBLK(b)
-                                 : NPU_FLAG_KEEP_Y);
-    cfu_op5(0, NPU_FC_W_PTR, j.filter + (size_t)c0 * j.accum_depth);
+    const int8_t* raw_w = j.filter + (size_t)c0 * j.accum_depth;
+    const void* w_ptr = nullptr;
+    uint32_t w_beats = 0;
+    const bool wc = npu_wcomp_lookup(
+        raw_w, (uint32_t)(outc * j.accum_depth), &w_ptr, &w_beats);
+    cfu_op5(0, NPU_FC_FLAGS,
+            (b + 1 < blocks ? NPU_FLAG_TO_X | NPU_FLAG_XBLK(b)
+                            : NPU_FLAG_KEEP_Y) |
+                (wc ? NPU_FLAG_WCOMP : 0u));
+    cfu_op5(0, NPU_FC_W_PTR, w_ptr);
     cfu_op5(0, NPU_FC_B_PTR, bias + (j.bias != nullptr ? c0 : 0));
     cfu_op5(0, NPU_FC_Y_PTR, j.output + c0);   // (not written)
     cfu_op5(0, NPU_FC_OUTC, outc);
-    cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(outc * j.accum_depth) / 4u);
+    cfu_op5(0, NPU_FC_W_BEATS, w_beats);
     npu_go(b == 0 && !x_in_store ? 1 : 0);
     last_outc = outc;
   }
@@ -590,8 +909,12 @@ static inline void npu_fc_run_colsums(const NpuFcJob& j, int32_t* sums,
   if (j.bias == nullptr) {
     npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
   }
+  const void* w_ptr = nullptr;
+  uint32_t w_beats = 0;
+  const bool wc = npu_wcomp_lookup(
+      j.filter, (uint32_t)(j.out_depth * j.accum_depth), &w_ptr, &w_beats);
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
-  cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
+  cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y | (wc ? NPU_FLAG_WCOMP : 0u));
   cfu_op5(0, NPU_FC_W_OFF, 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
@@ -604,10 +927,10 @@ static inline void npu_fc_run_colsums(const NpuFcJob& j, int32_t* sums,
   cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
   cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
-  cfu_op5(0, NPU_FC_W_PTR, j.filter);
+  cfu_op5(0, NPU_FC_W_PTR, w_ptr);
   cfu_op5(0, NPU_FC_B_PTR, bias);
   cfu_op5(0, NPU_FC_OUTC, j.out_depth);
-  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(j.out_depth * j.accum_depth) / 4u);
+  cfu_op5(0, NPU_FC_W_BEATS, w_beats);
   if (x_base > 0) cfu_op5(0, NPU_FC_X_BASE, (uint32_t)x_base);
   npu_go(x_base < 0 ? 1 : 0);
   cfu_op5(0, NPU_FC_FLAGS, 0);
@@ -639,8 +962,10 @@ static inline void npu_fc_run_split(const NpuFcJob& j, int heads, int depth,
   }
   npu_prepare_output(dst, (size_t)j.rows * j.out_depth);
 
+  const uint32_t base_flags = transposed ? NPU_FLAG_FLAT : 0u;
+  uint32_t cur_flags = base_flags;
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
-  cfu_op5(0, NPU_FC_FLAGS, transposed ? NPU_FLAG_FLAT : 0);
+  cfu_op5(0, NPU_FC_FLAGS, cur_flags);
   cfu_op5(0, NPU_FC_W_OFF, 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
@@ -655,15 +980,43 @@ static inline void npu_fc_run_split(const NpuFcJob& j, int heads, int depth,
   cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
   cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
   cfu_op5(0, NPU_FC_OUTC, depth);
-  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(depth * j.accum_depth) / 4u);
   if (x_base > 0) cfu_op5(0, NPU_FC_X_BASE, (uint32_t)x_base);
-  for (int h = 0; h < heads; ++h) {
-    cfu_op5(0, NPU_FC_W_PTR, j.filter + (size_t)h * depth * j.accum_depth);
-    cfu_op5(0, NPU_FC_B_PTR, bias + (j.bias != nullptr ? h * depth : 0));
-    cfu_op5(0, NPU_FC_Y_PTR, dst + (size_t)h * j.rows * depth);
-    npu_go(h == 0 && x_base < 0 ? 1 : 0);
+  if (transposed && j.out_depth <= NPU_FC_MAX_OUTC) {
+    const void* w_ptr = nullptr;
+    uint32_t w_beats = 0;
+    const bool wc = npu_wcomp_lookup(
+        j.filter, (uint32_t)(j.out_depth * j.accum_depth), &w_ptr, &w_beats);
+    const uint32_t want_flags = base_flags | (wc ? NPU_FLAG_WCOMP : 0u);
+    if (want_flags != cur_flags) {
+      cfu_op5(0, NPU_FC_FLAGS, want_flags);
+      cur_flags = want_flags;
+    }
+    cfu_op5(0, NPU_FC_OUTC, j.out_depth);
+    cfu_op5(0, NPU_FC_W_PTR, w_ptr);
+    cfu_op5(0, NPU_FC_W_BEATS, w_beats);
+    cfu_op5(0, NPU_FC_B_PTR, bias);
+    cfu_op5(0, NPU_FC_Y_PTR, dst);
+    npu_go(x_base < 0 ? 1 : 0);
+  } else {
+    for (int h = 0; h < heads; ++h) {
+      const int8_t* raw_w = j.filter + (size_t)h * depth * j.accum_depth;
+      const void* w_ptr = nullptr;
+      uint32_t w_beats = 0;
+      const bool wc = npu_wcomp_lookup(
+          raw_w, (uint32_t)(depth * j.accum_depth), &w_ptr, &w_beats);
+      const uint32_t want_flags = base_flags | (wc ? NPU_FLAG_WCOMP : 0u);
+      if (want_flags != cur_flags) {
+        cfu_op5(0, NPU_FC_FLAGS, want_flags);
+        cur_flags = want_flags;
+      }
+      cfu_op5(0, NPU_FC_W_PTR, w_ptr);
+      cfu_op5(0, NPU_FC_W_BEATS, w_beats);
+      cfu_op5(0, NPU_FC_B_PTR, bias + (j.bias != nullptr ? h * depth : 0));
+      cfu_op5(0, NPU_FC_Y_PTR, dst + (size_t)h * j.rows * depth);
+      npu_go(h == 0 && x_base < 0 ? 1 : 0);
+    }
   }
-  cfu_op5(0, NPU_FC_FLAGS, 0);
+  if (cur_flags != 0u) cfu_op5(0, NPU_FC_FLAGS, 0);
   if (x_base > 0) cfu_op5(0, NPU_FC_X_BASE, 0);
 }
 
@@ -980,14 +1333,16 @@ static inline void npu_ew_rerun(const NpuEwJob& j) {
   const bool full1 = j.kind1 == 1, full2 = j.kind2 == 1;
   // (FLAGS is 0 after npu_ew_run: no overlap for the reruns, which are
   // single rows)
-  if (full1 && full2) {
+  if (full1 && full2 && j.store_operand == 0) {
     cfu_op5(0, NPU_FC_X_PTR, j.in1);
     cfu_op5(0, NPU_FC_W_PTR, j.in2);
+  } else if (j.store_operand != 0) {
+    cfu_op5(0, NPU_FC_W_PTR, j.store_operand == 1 ? j.in2 : j.in1);
   } else {
     cfu_op5(0, NPU_FC_W_PTR, full1 ? j.in1 : j.in2);
   }
   cfu_op5(0, NPU_FC_Y_PTR, j.out);
-  npu_go(full1 && full2 ? 1 : 0);
+  npu_go(full1 && full2 && j.store_operand == 0 ? 1 : 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,9 +1627,14 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
   npu_stage_cfg(NPU_FC_L4, add);
 
   // 3. the FC, with the ADD in its epilogue
+  const void* w_ptr = nullptr;
+  uint32_t w_beats = 0;
+  const bool wc = npu_wcomp_lookup(
+      j.filter, (uint32_t)(j.out_depth * j.accum_depth), &w_ptr, &w_beats);
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
   cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_RES_ADD |
                                (sums_only ? NPU_FLAG_KEEP_Y : 0) |
+                               (wc ? NPU_FLAG_WCOMP : 0u) |
                                npu_fc_x_flags(j));
   cfu_op5(0, NPU_FC_W_OFF, 0);
   cfu_op5(0, NPU_FC_X_PTR, j.input);
@@ -1287,11 +1647,11 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
   cfu_op5(0, NPU_FC_ACT_MIN, j.activation_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
   cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)npu_fc_x_bytes(j) / 4u);
-  cfu_op5(0, NPU_FC_W_PTR, j.filter);
+  cfu_op5(0, NPU_FC_W_PTR, w_ptr);
   cfu_op5(0, NPU_FC_B_PTR, bias);
   cfu_op5(0, NPU_FC_Y_PTR, out);
   cfu_op5(0, NPU_FC_OUTC, j.out_depth);
-  cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(j.out_depth * j.accum_depth) / 4u);
+  cfu_op5(0, NPU_FC_W_BEATS, w_beats);
   if (x_in_store && x_base != 0) cfu_op5(0, NPU_FC_X_BASE, (uint32_t)x_base);
   npu_go(x_in_store ? 0 : 1);
   cfu_op5(0, NPU_FC_FLAGS, 0);

@@ -603,17 +603,25 @@ TfLiteStatus PrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
       node, kFullyConnectedWeightsTensor);
   TfLiteTensor* output = micro_context->AllocateTempOutputTensor(
       node, kFullyConnectedOutputTensor);
+  const auto* data = static_cast<const OpDataFullyConnected*>(node->user_data);
   if (input != nullptr && filter != nullptr && output != nullptr &&
       input->type == kTfLiteInt8 && filter->type == kTfLiteInt8 &&
       output->type == kTfLiteInt8 && filter->dims->size >= 1 &&
       output->dims->size >= 1) {
     // Each output row (one batch entry) only depends on the same input row,
     // and Eval stops after the rows that are needed.
+    const int out_index = node->outputs->data[kFullyConnectedOutputTensor];
+    const int out_depth = output->dims->data[output->dims->size - 1];
+    const int accum_depth = filter->dims->data[filter->dims->size - 1];
     gplan::DeclareRowLocal(
-        node->outputs->data[kFullyConnectedOutputTensor],
-        static_cast<uint32_t>(output->dims->data[output->dims->size - 1]),
+        out_index, static_cast<uint32_t>(out_depth),
         node->inputs->data[kFullyConnectedInputTensor],
-        static_cast<uint32_t>(filter->dims->data[filter->dims->size - 1]));
+        static_cast<uint32_t>(accum_depth));
+    if (filter->allocation_type == kTfLiteMmapRo && data != nullptr &&
+        data->filter_zero_point == 0 && filter->data.int8 != nullptr) {
+      gplan::RegisterFcWeights(out_index, filter->data.int8, out_depth,
+                               accum_depth);
+    }
   }
   if (input != nullptr) micro_context->DeallocateTempTfLiteTensor(input);
   if (filter != nullptr) micro_context->DeallocateTempTfLiteTensor(filter);

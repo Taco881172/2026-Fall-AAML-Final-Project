@@ -456,8 +456,8 @@ module npu_fc #(
     reg signed [8:0] mul_off1, mul_off2;
     reg signed [8:0] w_off;          // 加到每個串流進來的權重 byte 上
     reg [1:0]  x_skip;               // x stream 開頭要丟掉的 byte 數
-    reg [12:0] flags;                // {sq2, x_bcast, res_add, wb_overlap, xblk[1:0], to_x, flat,
-                                     //  結果留在 store, 追蹤列最大值, postlut}
+    reg [13:0] flags;                // {wcomp, tbl, ysrc, sq2, x_bcast, res_add, wb_overlap,
+                                     //  xblk[1:0], to_x, flat, 結果留在 store, 追蹤列最大值, postlut}
     wire       f_postlut  = flags[0];
     wire       f_maxtrack = flags[1];
     wire       f_keep_y   = flags[2];
@@ -495,6 +495,8 @@ module npu_fc #(
     // rev 15：一般 FC（非 flat、非 res_add）一次排空兩個 token（偶數走主 requant，
     // 奇數走閒置的 u_rq5）
     wire       f_fc2      = (op_mode == OP_FC) && !f_flat && !f_resadd;
+    // rev 17：四路並行 Canonical Huffman 無損權重串流解碼
+    wire       f_wcomp    = flags[13] && (op_mode == OP_FC);
     reg  [8:0] x_base;
     reg  [8:0] xw_base;
     reg  [6:0] ew_rbase;
@@ -551,7 +553,7 @@ module npu_fc #(
                 CFG_MUL_OFF2: mul_off2 <= cfg_data[8:0];
                 CFG_W_OFF:    w_off    <= cfg_data[8:0];
                 CFG_X_SKIP:   x_skip   <= cfg_data[1:0];
-                CFG_FLAGS:    flags    <= cfg_data[12:0];
+                CFG_FLAGS:    flags    <= cfg_data[13:0];
                 CFG_YSTRIDE: y_stride   <= cfg_data;
                 CFG_IN_OFF:  in_off     <= cfg_data[8:0];
                 CFG_MULT:    out_mult   <= cfg_data;
@@ -680,7 +682,10 @@ module npu_fc #(
     wire        bs_valid  = (bcnt != 4'd0);
     wire [7:0]  bs_data   = hold[7:0];
     wire [2:0]  bs_n;                 // 目前使用端要取的 byte 數（0..4）
-    wire        ser_phase = (state == S_XLOAD) || (state == S_WSTREAM) ||
+    wire        wc_phase  = (state == S_WSTREAM) && f_wcomp;
+    reg  [4:0]  wc_req_cnt;
+    wire        ser_phase = (state == S_XLOAD) ||
+                            ((state == S_WSTREAM) && !f_wcomp) ||
                             (state == S_EW);
     wire [3:0]  bcnt_after = bcnt - {1'b0, bs_n};
     wire [63:0] hold_after = (bs_n == 3'd0) ? hold
@@ -694,6 +699,7 @@ module npu_fc #(
                             : (bcnt_after == 4'd3) ? {8'd0, rf_data, 24'd0}
                             :                        {rf_data, 32'd0};
     assign beat_ready = (state == S_BIAS || state == S_VLOAD) ? 1'b1
+                      : wc_phase  ? (wc_req_cnt != 5'd0)
                       : ser_phase ? (bcnt_after <= 4'd4)
                       : 1'b0;
 
@@ -871,6 +877,152 @@ module npu_fc #(
     reg  [11:0] w_rem;                    // 該列剩餘的權重 byte 數
     wire        w_last = (w_rem <= 12'd4);                  // 這次取完該列就結束
     wire [2:0]  w_n    = w_last ? w_rem[2:0] : 3'd4;
+    // ------------------------------------------------------------------
+    // rev 17：四路並行 Canonical Huffman 無損權重串流解碼器
+    //   R1 -> R2：單一共享 32->96 右移器填入選中的 lane（切斷 rf_mem -> wc_buf）
+    //   D1 -> D2：thermometer 長度解碼 + D2 更新 credit / req_fifo 與查表輸出
+    // ------------------------------------------------------------------
+    (* ram_style = "distributed" *) reg [31:0] wc_sym0 [0:63];
+    (* ram_style = "distributed" *) reg [31:0] wc_sym1 [0:63];
+    (* ram_style = "distributed" *) reg [31:0] wc_sym2 [0:63];
+    (* ram_style = "distributed" *) reg [31:0] wc_sym3 [0:63];
+    reg  [11:0] wc_first  [1:11];
+    reg  [7:0]  wc_bias   [1:11];
+    reg  [95:0] wc_buf    [0:3];
+    reg  [6:0]  wc_cnt    [0:3];
+    reg  [3:0]  wc_has11;
+    reg  [6:0]  wc_credit [0:3];
+    reg  [1:0]  wc_req_mem [0:15];
+    reg  [3:0]  wc_req_rd, wc_req_wr;
+    reg         wc_r1_v;
+    reg  [1:0]  wc_r1_lane;
+    reg  [31:0] wc_r1_data;
+    (* max_fanout = 16 *) reg [6:0] wc_r1_sh;
+    reg  [11:0] wc_d_rem;
+    reg  [9:0]  wc_oc;
+    reg         wc_done;
+    reg         wc_d1_v;
+    reg         wc_d1_more;
+    reg  [7:0]  wc_d1_i0, wc_d1_i1, wc_d1_i2, wc_d1_i3;
+    reg  [3:0]  wc_d1_l [0:3];
+    reg  [31:0] wc_ob0, wc_ob1, wc_ob2;
+    reg  [1:0]  wc_ocnt;
+
+    (* dont_touch = "true" *) wire wc_beat_fire = wc_phase && rf_valid && (wc_req_cnt != 5'd0);
+    wire [1:0]  wc_ref_lane  = wc_req_mem[wc_req_rd];
+    wire [3:0]  wc_len       [0:3];
+    wire [7:0]  wc_sidx      [0:3];
+    wire [95:0] wc_next_buf  [0:3];
+    wire [6:0]  wc_cnt_next  [0:3];
+    wire [6:0]  wc_cred_sub  [0:3];
+    wire        wc_dec_fire  = wc_phase && !wc_done && (&wc_has11) &&
+                               !wc_ocnt[1] && (wc_req_cnt <= 5'd8);
+    wire        wc_d_last     = (wc_d_rem <= 12'd4);
+    wire        wc_oc_last    = (wc_oc == outc_m1);
+    wire        wc_slice_last = wc_d_last && wc_oc_last;
+
+    // 單一共享 32->96 右移器（R2：輸入皆為已暫存 FF wc_r1_data 與低扇出 wc_r1_sh）
+    wire [34:0] wc_rsh1 = wc_r1_sh[1]
+                        ? (wc_r1_sh[0] ? {3'd0, wc_r1_data}       : {2'd0, wc_r1_data, 1'b0})
+                        : (wc_r1_sh[0] ? {1'b0, wc_r1_data, 2'd0} : {wc_r1_data, 3'd0});
+    wire [46:0] wc_rsh2 = wc_r1_sh[3]
+                        ? (wc_r1_sh[2] ? {12'd0, wc_rsh1}       : {8'd0, wc_rsh1, 4'd0})
+                        : (wc_r1_sh[2] ? {4'd0, wc_rsh1, 8'd0}  : {wc_rsh1, 12'd0});
+    wire [95:0] wc_r1_shifted = wc_r1_sh[6] ? {64'd0, wc_rsh2[46:15]}
+                              : (wc_r1_sh[5:4] == 2'd3) ? {48'd0, wc_rsh2, 1'b0}
+                              : (wc_r1_sh[5:4] == 2'd2) ? {32'd0, wc_rsh2, 17'd0}
+                              : (wc_r1_sh[5:4] == 2'd1) ? {16'd0, wc_rsh2, 33'd0}
+                              :                           {wc_rsh2, 49'd0};
+
+    genvar wgi;
+    generate
+        for (wgi = 0; wgi < 4; wgi = wgi + 1) begin : wc_ln
+            wire [10:0] top11 = wc_buf[wgi][95:85];
+            wire ge2  = ({1'b0, top11} >= wc_first[2]);
+            wire ge3  = ({1'b0, top11} >= wc_first[3]);
+            wire ge4  = ({1'b0, top11} >= wc_first[4]);
+            wire ge5  = ({1'b0, top11} >= wc_first[5]);
+            wire ge6  = ({1'b0, top11} >= wc_first[6]);
+            wire ge7  = ({1'b0, top11} >= wc_first[7]);
+            wire ge8  = ({1'b0, top11} >= wc_first[8]);
+            wire ge9  = ({1'b0, top11} >= wc_first[9]);
+            wire ge10 = ({1'b0, top11} >= wc_first[10]);
+            wire ge11 = ({1'b0, top11} >= wc_first[11]);
+            // Canonical Huffman 單調性：ge2 >= ge3 >= ... >= ge11（thermometer 編碼）
+            wire kl3 = ge8;
+            wire kl2 = ge4 && !ge8;
+            wire kl1 = (ge2 && !ge4) || (ge6 && !ge8) || ge10;
+            wire kl0 = (!ge2) || (ge3 && !ge4) || (ge5 && !ge6) ||
+                       (ge7 && !ge8) || (ge9 && !ge10) || ge11;
+            wire [3:0] kl = {kl3, kl2, kl1, kl0};
+            (* dont_touch = "true" *) wire [3:0] ulen_a = wc_dec_fire ? kl : 4'd0;
+            (* dont_touch = "true" *) wire [3:0] ulen_b = wc_dec_fire ? kl : 4'd0;
+            (* dont_touch = "true" *) wire [3:0] ulen_c = wc_dec_fire ? kl : 4'd0;
+            (* dont_touch = "true" *) wire [3:0] ulen_d = wc_dec_fire ? kl : 4'd0;
+            wire [7:0] tsh = (kl == 4'd11) ? top11[7:0]
+                           : (kl == 4'd10) ? top11[8:1]
+                           : (kl == 4'd9)  ? top11[9:2]
+                           : (kl == 4'd8)  ? top11[10:3]
+                           : (kl == 4'd7)  ? {1'b0, top11[10:4]}
+                           : (kl == 4'd6)  ? {2'd0, top11[10:5]}
+                           : (kl == 4'd5)  ? {3'd0, top11[10:6]}
+                           : (kl == 4'd4)  ? {4'd0, top11[10:7]}
+                           : (kl == 4'd3)  ? {5'd0, top11[10:8]}
+                           : (kl == 4'd2)  ? {6'd0, top11[10:9]}
+                           :                 {7'd0, top11[10]};
+            assign wc_len[wgi]      = kl;
+            assign wc_sidx[wgi]     = tsh + wc_bias[kl];
+            assign wc_cred_sub[wgi] = wc_credit[wgi] - {3'd0, wc_d1_l[wgi]};
+
+            wire r2_hit = wc_r1_v && (wc_r1_lane == wgi[1:0]);
+            wire [95:0] merged = r2_hit ? (wc_buf[wgi] | wc_r1_shifted) : wc_buf[wgi];
+            wire [95:0] m_s0 = merged;
+            wire [95:0] m_s1 = {merged[94:0], 1'b0};
+            wire [95:0] m_s2 = {merged[93:0], 2'd0};
+            wire [95:0] m_s3 = {merged[92:0], 3'd0};
+            wire [95:0] sh1;
+            assign sh1[23:0]  = ulen_a[1] ? (ulen_a[0] ? m_s3[23:0]  : m_s2[23:0])
+                                          : (ulen_a[0] ? m_s1[23:0]  : m_s0[23:0]);
+            assign sh1[47:24] = ulen_b[1] ? (ulen_b[0] ? m_s3[47:24] : m_s2[47:24])
+                                          : (ulen_b[0] ? m_s1[47:24] : m_s0[47:24]);
+            assign sh1[71:48] = ulen_c[1] ? (ulen_c[0] ? m_s3[71:48] : m_s2[71:48])
+                                          : (ulen_c[0] ? m_s1[71:48] : m_s0[71:48]);
+            assign sh1[95:72] = ulen_d[1] ? (ulen_d[0] ? m_s3[95:72] : m_s2[95:72])
+                                          : (ulen_d[0] ? m_s1[95:72] : m_s0[95:72]);
+            wire [95:0] h_s4 = {sh1[91:0], 4'd0};
+            wire [95:0] h_s8 = {sh1[87:0], 8'd0};
+            assign wc_next_buf[wgi][23:0]  = ulen_a[3] ? h_s8[23:0]  : ulen_a[2] ? h_s4[23:0]  : sh1[23:0];
+            assign wc_next_buf[wgi][47:24] = ulen_b[3] ? h_s8[47:24] : ulen_b[2] ? h_s4[47:24] : sh1[47:24];
+            assign wc_next_buf[wgi][71:48] = ulen_c[3] ? h_s8[71:48] : ulen_c[2] ? h_s4[71:48] : sh1[71:48];
+            assign wc_next_buf[wgi][95:72] = ulen_d[3] ? h_s8[95:72] : ulen_d[2] ? h_s4[95:72] : sh1[95:72];
+
+            assign wc_cnt_next[wgi] = wc_cnt[wgi] - {3'd0, ulen_a} + (r2_hit ? 7'd32 : 7'd0);
+        end
+    endgenerate
+
+    wire [3:0] wc_need = wc_d1_more
+                       ? {(wc_cred_sub[3] <= 7'd64), (wc_cred_sub[2] <= 7'd64),
+                          (wc_cred_sub[1] <= 7'd64), (wc_cred_sub[0] <= 7'd64)}
+                       : 4'b0000;
+    wire [2:0] wc_n_push = {2'd0, wc_need[0]} + {2'd0, wc_need[1]} +
+                           {2'd0, wc_need[2]} + {2'd0, wc_need[3]};
+    wire [1:0] wc_p0 = wc_need[0] ? 2'd0 : wc_need[1] ? 2'd1 : wc_need[2] ? 2'd2 : 2'd3;
+    wire [1:0] wc_p1 = (wc_need[0] && wc_need[1]) ? 2'd1
+                     : ((wc_need[0] || wc_need[1]) && wc_need[2]) ? 2'd2 : 2'd3;
+    wire [1:0] wc_p2 = (wc_need[0] && wc_need[1] && wc_need[2]) ? 2'd2 : 2'd3;
+    wire [3:0] wc_wr1 = wc_req_wr + 4'd1;
+    wire [3:0] wc_wr2 = wc_req_wr + 4'd2;
+    wire [3:0] wc_wr3 = wc_req_wr + 4'd3;
+
+    wire [31:0] wc_sw0 = wc_sym0[wc_d1_i0[7:2]];
+    wire [31:0] wc_sw1 = wc_sym1[wc_d1_i1[7:2]];
+    wire [31:0] wc_sw2 = wc_sym2[wc_d1_i2[7:2]];
+    wire [31:0] wc_sw3 = wc_sym3[wc_d1_i3[7:2]];
+    wire [31:0] wc_d2_word = {wc_sw3[8 * wc_d1_i3[1:0] +: 8],
+                              wc_sw2[8 * wc_d1_i2[1:0] +: 8],
+                              wc_sw1[8 * wc_d1_i1[1:0] +: 8],
+                              wc_sw0[8 * wc_d1_i0[1:0] +: 8]};
+
     // 等待 requantize 的列（其總和）數：0、1，或（短暫地）2。
     // 只有在前一列的總和會在這些 byte 抵達之前離開 shadow 暫存器時，
     // 才可以取這一列的最後幾個 byte。
@@ -878,8 +1030,122 @@ module npu_fc #(
     reg         ser_near_end;             // 最多只剩四個 token 待序列化
     wire        fin_pending = (fin_cnt != 2'd0);
     wire        w_fin_ok = (fin_cnt == 2'd0) || (fin_cnt == 2'd1 && ser_near_end);
-    wire        w_take = (state == S_WSTREAM) && (bcnt >= {1'b0, w_n}) &&
+    wire        w_src_ok = f_wcomp ? (wc_ocnt != 2'd0) : (bcnt >= {1'b0, w_n});
+    wire        w_take = (state == S_WSTREAM) && w_src_ok &&
                          !(w_last && !w_fin_ok);
+    wire        wc_pop = w_take && f_wcomp;
+
+    integer wk;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wc_req_cnt <= 5'd0;
+            wc_r1_v    <= 1'b0;
+            wc_done    <= 1'b0;
+            wc_d1_v    <= 1'b0;
+            wc_d1_more <= 1'b0;
+            wc_ocnt    <= 2'd0;
+        end else if (!wc_phase) begin
+            wc_req_cnt <= 5'd8;
+            wc_r1_v    <= 1'b0;
+            wc_done    <= 1'b0;
+            wc_d1_v    <= 1'b0;
+            wc_d1_more <= 1'b0;
+            wc_ocnt    <= 2'd0;
+        end else begin
+            wc_req_cnt <= wc_req_cnt + {2'd0, wc_n_push} - {4'd0, wc_beat_fire};
+            wc_r1_v    <= wc_beat_fire;
+            if (wc_dec_fire && wc_slice_last) wc_done <= 1'b1;
+            wc_d1_v    <= wc_dec_fire;
+            wc_d1_more <= wc_dec_fire && !wc_slice_last;
+            wc_ocnt    <= wc_ocnt + {1'b0, wc_d1_v} - {1'b0, wc_pop};
+        end
+    end
+
+    always @(posedge clk) begin
+        if (!wc_phase) begin
+            wc_req_rd <= 4'd0;
+            wc_req_wr <= 4'd8;
+            wc_d_rem  <= accum;
+            wc_oc     <= 10'd0;
+            wc_has11  <= 4'b0000;
+            wc_r1_sh  <= 7'd0;
+            for (wk = 0; wk < 4; wk = wk + 1) begin
+                wc_buf[wk]       <= 96'd0;
+                wc_cnt[wk]       <= 7'd0;
+                wc_credit[wk]    <= 7'd64;
+                wc_req_mem[wk]   <= wk[1:0];
+                wc_req_mem[wk+4] <= wk[1:0];
+            end
+        end else begin
+            if (wc_beat_fire) begin
+                wc_req_rd  <= wc_req_rd + 4'd1;
+                wc_r1_lane <= wc_ref_lane;
+                wc_r1_data <= rf_data;
+                wc_r1_sh   <= wc_cnt_next[wc_ref_lane];
+            end
+            if (wc_n_push >= 3'd1) wc_req_mem[wc_req_wr] <= wc_p0;
+            if (wc_n_push >= 3'd2) wc_req_mem[wc_wr1]    <= wc_p1;
+            if (wc_n_push >= 3'd3) wc_req_mem[wc_wr2]    <= wc_p2;
+            if (wc_n_push == 3'd4) wc_req_mem[wc_wr3]    <= 2'd3;
+            wc_req_wr <= wc_req_wr + {1'b0, wc_n_push};
+
+            for (wk = 0; wk < 4; wk = wk + 1) begin
+                wc_buf[wk]   <= wc_next_buf[wk];
+                wc_cnt[wk]   <= wc_cnt_next[wk];
+                wc_has11[wk] <= (wc_cnt_next[wk] >= 7'd11);
+                if (wc_d1_more) begin
+                    wc_credit[wk] <= (wc_cred_sub[wk] <= 7'd64)
+                                   ? (wc_cred_sub[wk] + 7'd32) : wc_cred_sub[wk];
+                end
+            end
+
+            if (wc_dec_fire) begin
+                wc_d1_i0   <= wc_sidx[0];
+                wc_d1_i1   <= wc_sidx[1];
+                wc_d1_i2   <= wc_sidx[2];
+                wc_d1_i3   <= wc_sidx[3];
+                wc_d1_l[0] <= wc_len[0];
+                wc_d1_l[1] <= wc_len[1];
+                wc_d1_l[2] <= wc_len[2];
+                wc_d1_l[3] <= wc_len[3];
+                if (!wc_slice_last) begin
+                    if (wc_d_last) begin
+                        wc_d_rem <= accum;
+                        wc_oc    <= wc_oc + 10'd1;
+                    end else begin
+                        wc_d_rem <= wc_d_rem - 12'd4;
+                    end
+                end
+            end
+
+            if (wc_d1_v && !wc_pop) begin
+                if (wc_ocnt == 2'd0) wc_ob0 <= wc_d2_word;
+                if (wc_ocnt == 2'd1) wc_ob1 <= wc_d2_word;
+                if (wc_ocnt == 2'd2) wc_ob2 <= wc_d2_word;
+            end else if (!wc_d1_v && wc_pop) begin
+                wc_ob0 <= wc_ob1;
+                wc_ob1 <= wc_ob2;
+            end else if (wc_d1_v && wc_pop) begin
+                wc_ob0 <= (wc_ocnt == 2'd1) ? wc_d2_word : wc_ob1;
+                wc_ob1 <= (wc_ocnt == 2'd2) ? wc_d2_word : wc_ob2;
+            end
+        end
+    end
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && wc_phase) begin
+            if (wc_r1_v && (wc_r1_sh !== wc_cnt[wc_r1_lane] || wc_r1_sh > 7'd64)) begin
+                $display("npu_fc: wc_r1_sh mismatch/overflow lane %0d (sh=%0d cnt=%0d)",
+                         wc_r1_lane, wc_r1_sh, wc_cnt[wc_r1_lane]);
+                $fatal;
+            end
+            if (wc_req_cnt > 5'd16) begin
+                $display("npu_fc: wc_req_cnt overflow (%0d)", wc_req_cnt);
+                $fatal;
+            end
+        end
+    end
+`endif
     // 逐元素模式的發送（在此宣告，定義在下方）
     wire        ew_mode   = (op_mode != OP_FC);
     wire        ew_stream = !sm_mode && (op_mode != OP_CSREQ) &&
@@ -894,7 +1160,7 @@ module npu_fc #(
     reg         tbl_room;
     wire        e_take = (state == S_EW) && e_active && tbl_room &&
                          (!ew_stream || (f_2x ? bcnt >= 4'd2 : bs_valid));
-    assign bs_n = x_take ? x_n : w_take ? w_n
+    assign bs_n = x_take ? x_n : (w_take && !f_wcomp) ? w_n
                 : (e_take && ew_stream) ? (f_2x ? 3'd2 : 3'd1) : 3'd0;
 
     // p0：已取 byte；p1：X store 輸出有效，權重加上 offset；
@@ -937,9 +1203,10 @@ module npu_fc #(
             p6_cap <= p5_v && p5_last;
         end
     end
+    wire [31:0] w_word = f_wcomp ? wc_ob0 : hold[31:0];
     always @(posedge clk) begin
-        p0_w0 <= hold[7:0];    p0_w1 <= hold[15:8];
-        p0_w2 <= hold[23:16];  p0_w3 <= hold[31:24];
+        p0_w0 <= w_word[7:0];   p0_w1 <= w_word[15:8];
+        p0_w2 <= w_word[23:16]; p0_w3 <= w_word[31:24];
         p0_n  <= w_n;
         p0_d  <= wd[10:2] + x_base;  p0_first <= (wd == 11'd0);  p0_last <= w_last;
         p1_r0 <= p0_w0;
@@ -1135,6 +1402,17 @@ module npu_fc #(
         if (vw_we && vw_sel == 4'd5) rshiftm[vw_idx[6:0]] <= vw_data[4:0];
         if (vw_we && vw_sel == 4'd6) postlut[vw_idx[5:0]] <= vw_data;
         if (vw_we && vw_sel == 4'd7) rowvec2[vw_idx[4:0]] <= vw_data;
+        if (vw_we && vw_sel == 4'd10) begin
+            if (vw_idx[9:6] == 4'd0) begin
+                wc_sym0[vw_idx[5:0]] <= vw_data;
+                wc_sym1[vw_idx[5:0]] <= vw_data;
+                wc_sym2[vw_idx[5:0]] <= vw_data;
+                wc_sym3[vw_idx[5:0]] <= vw_data;
+            end else if (vw_idx[9:6] == 4'd1 && vw_idx[3:0] <= 4'd10) begin
+                wc_first[vw_idx[3:0] + 4'd1] <= vw_data[11:0];
+                wc_bias[vw_idx[3:0] + 4'd1]  <= vw_data[23:16];
+            end
+        end
     end
 
     // ------------------------------------------------------------------
@@ -2289,7 +2567,9 @@ module npu_fc #(
                     drain <= 5'd24;
                     state <= S_WFIN;
                 end
-                S_WSTREAM: if (rd_idle && !bs_valid) begin
+                S_WSTREAM: if (rd_idle && (f_wcomp ? (wc_done && !wc_r1_v && !wc_d1_v &&
+                                                      !wc_d1_more && wc_ocnt == 2'd0)
+                                                   : !bs_valid)) begin
                     drain <= 5'd24;
                     state <= S_WFIN;
                 end

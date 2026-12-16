@@ -22,7 +22,8 @@
 //   funct3 = 7  VEC           funct7[0] = 0：寫入小記憶體，
 //                               rs1[13:10] = 0 rowvec, 1 colvec, 2 tab1, 3 tab2,
 //                                            4 rmult, 5 rshift, 6 postlut,
-//                                            7 rowvec2, 8 colw, 9 tab3
+//                                            7 rowvec2, 8 colw, 9 tab3,
+//                                            10 wcomp (Huffman codebook)
 //                               rs1[9:0] = word 索引，rs2 = 資料
 //                             funct7[0] = 1：回傳順帶算好的總和，
 //                               rs1[10] = 0 列總和 rs1[6:0]

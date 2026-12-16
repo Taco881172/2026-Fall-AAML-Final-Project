@@ -2,7 +2,7 @@
 
 **目標｜把隊友版本（第 24 步）和最終版（第 32 步）用同一套方法量過一遍，說明哪些數字讓我們決定繼續優化、做完以後變成怎樣。**
 
-> 這份文件量的「最終版」是第 32 步（85 MHz，`build_SoC.tcl` 裡設了實作策略）。之後的第 33–40 步換回範本的 `build_SoC.tcl`、一路推進到 105 MHz 與 NPU rev 16 晶片內閉環、板上每筆 76–77 ms（5 筆合計 382 ms），見 [DESIGN.md](DESIGN.md) 與 [HISTORY.md](../HISTORY.md)。
+> 這份文件量的「最終版」是第 32 步（85 MHz，`build_SoC.tcl` 裡設了實作策略）。之後的第 33–41 步換回範本的 `build_SoC.tcl`、一路推進到 105 MHz、NPU rev 17 晶片內閉環與 `.noinit` 4 路 Canonical Huffman 無損權重熵編碼（DDR3 AXI 讀取再減 10.39 MB/筆）、板上 5 筆全數穩定 76 ms（合計 382 ms / `40,156,195` cycles），見 [DESIGN.md](DESIGN.md) 與 [HISTORY.md](../HISTORY.md)。
 
 改了什麼見 [DESIGN.md](DESIGN.md)。標（*）的列用第 25 步（理由見下方「資料來源」）。
 

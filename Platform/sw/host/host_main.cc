@@ -317,7 +317,15 @@ int NpuFcSelfTest(int count) {
         memcpy(x + r * j.accum_depth, x, (size_t)j.accum_depth);
       }
     }
-    for (int i = 0; i < j.out_depth * j.accum_depth; ++i) w[i] = (int8_t)Rng();
+    for (int i = 0; i < j.out_depth * j.accum_depth; ++i) {
+      if ((t & 3) == 1) {
+        // Skewed small-magnitude weights (~5.2 bits/weight)
+        w[i] = (int8_t)((int32_t)(Rng() & 15u) +
+                        (int32_t)((Rng() >> 4) & 15u) - 15);
+      } else {
+        w[i] = (int8_t)Rng();
+      }
+    }
     for (int i = 0; i < j.out_depth; ++i) {
       b[i] = (int32_t)(Rng() % 2000001u) - 1000000;
     }
@@ -326,6 +334,61 @@ int NpuFcSelfTest(int count) {
     j.filter = w;
     j.bias = (Rng() & 3u) == 0 ? nullptr : b;
     j.output = y;
+#if NPU_REV >= 17
+    npu_wcomp_reset();
+    if ((t & 1) == 1) {
+      alignas(32) static uint32_t pool_wc[256 * 1024];
+      const uint32_t total_wb = (uint32_t)(j.out_depth * j.accum_depth);
+      uint32_t hist[256] = {};
+      for (uint32_t i = 0; i < total_wb; ++i) ++hist[(uint8_t)w[i]];
+      uint32_t hw_words[75];
+      uint16_t pack_lut[256];
+      npu_wcomp_build_codebook(hist, hw_words, pack_lut);
+      for (int i = 0; i < 75; ++i) {
+        npu_vec_write(NPU_VEC_WCOMP, (uint32_t)i, hw_words[i]);
+      }
+      uint32_t wc_used = 0;
+      auto reg_slice = [&](const int8_t* sp, uint32_t sb) {
+        const void* dummy_p = nullptr;
+        uint32_t dummy_b = 0;
+        *npu_wcomp_enabled() = true;
+        if (npu_wcomp_lookup(sp, sb, &dummy_p, &dummy_b)) return;
+        const uint32_t beats = npu_wcomp_encode_slice(
+            sp, sb, pack_lut, pool_wc + wc_used,
+            (uint32_t)(sizeof(pool_wc) / sizeof(pool_wc[0])) - wc_used);
+        if (beats > 0 && npu_wcomp_add(sp, sb, pool_wc + wc_used, beats)) {
+          wc_used += beats;
+        }
+      };
+      for (int c0 = 0; c0 < j.out_depth; c0 += NPU_FC_MAX_OUTC) {
+        const int outc = j.out_depth - c0 < NPU_FC_MAX_OUTC
+                             ? j.out_depth - c0
+                             : NPU_FC_MAX_OUTC;
+        reg_slice(w + (size_t)c0 * j.accum_depth,
+                  (uint32_t)(outc * j.accum_depth));
+      }
+      static const int kSplitH[] = {8, 4, 2, 1};
+      for (int k = 0; k < 4; ++k) {
+        const int heads = kSplitH[(k + t) & 3];
+        const int depth = j.out_depth / heads;
+        if (j.out_depth % heads != 0 ||
+            !npu_fc_split_supported(j, heads, depth, y)) {
+          continue;
+        }
+        const uint32_t sb = (uint32_t)(depth * j.accum_depth);
+        for (int h = 0; h < heads; ++h) {
+          reg_slice(w + (size_t)h * sb, sb);
+        }
+        break;
+      }
+      if (wc_used > 0) {
+        npu_clean_range_force(pool_wc, (size_t)wc_used * sizeof(uint32_t));
+        *npu_wcomp_enabled() = true;
+      } else {
+        npu_wcomp_reset();
+      }
+    }
+#endif
     j.input_offset = (int32_t)(Rng() % 257u) - 128;
     j.output_multiplier = (Rng() & 1u) ? (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu)
                                        : (int32_t)(Rng() % 0x7FFFFFFFu);
@@ -722,6 +785,9 @@ int NpuFcSelfTest(int count) {
     }
 #endif  // NPU_REV >= 2
   }
+#if NPU_REV >= 17
+  npu_wcomp_reset();
+#endif
   printf("[cosim] selftest-fc: %d jobs, %s (%llu NPU cycles, %llu write beats)\n",
          count, fail == 0 ? "ALL PASS" : "FAIL",
          (unsigned long long)npu_cosim_cycles(),

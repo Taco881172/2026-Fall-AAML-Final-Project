@@ -133,6 +133,25 @@ void* transposed_ptr[kMaxTensors];
 uint32_t transposed_bytes[kMaxTensors];
 uint8_t transposed_ready[kMaxTensors];
 
+struct FcWeightCand {
+  int out_tensor;
+  const int8_t* filter;
+  int out_depth;
+  int accum_depth;
+};
+const int kMaxFcCands = 96;
+FcWeightCand fc_cands[kMaxFcCands];
+int n_fc_cands = 0;
+
+#if NPU_ENABLE && NPU_REV >= 17
+const uint32_t kWcompPoolWords = 5373952u;  // 20.5 MB (.noinit NOLOAD on RISC-V)
+#if defined(__riscv)
+__attribute__((section(".noinit"), aligned(32))) uint32_t wcomp_pool[kWcompPoolWords];
+#else
+alignas(32) uint32_t wcomp_pool[kWcompPoolWords];
+#endif
+#endif
+
 bool InRange(int tensor) { return tensor >= 0 && tensor < kMaxTensors; }
 
 size_t BytesOf(const TfLiteEvalTensor* eval) {
@@ -192,6 +211,10 @@ void Reset() {
   xstore_tensor = -1;
   xcopy_tensor = -1;
   rescopy_tensor = -1;
+  n_fc_cands = 0;
+#if NPU_ENABLE
+  npu_wcomp_reset();
+#endif
   fastnode::Reset();
 }
 
@@ -1069,6 +1092,114 @@ void Finalize(TfLiteContext* context) {
   }
 
   usable = true;
+#if NPU_ENABLE && NPU_REV >= 17
+  {
+    npu_wcomp_reset();
+    struct Slice {
+      const int8_t* ptr;
+      uint32_t bytes;
+    };
+    const int kMaxSlices = 240;
+    Slice slices[kMaxSlices];
+    int n_slices = 0;
+    auto add_slice = [&](const int8_t* p, uint32_t b) {
+      if (b < 4 || (b & 3u) != 0 || ((uintptr_t)p & 3u) != 0) return;
+      for (int i = 0; i < n_slices; ++i) {
+        if (slices[i].ptr == p && slices[i].bytes == b) return;
+      }
+      if (n_slices < kMaxSlices) {
+        slices[n_slices].ptr = p;
+        slices[n_slices].bytes = b;
+        ++n_slices;
+      }
+    };
+    for (int i = 0; i < n_fc_cands; ++i) {
+      const FcWeightCand& c = fc_cands[i];
+      if (!InRange(c.out_tensor) || dead[c.out_tensor] != 0) continue;
+      if (c.out_depth < 4 || (c.out_depth & 3) != 0 || c.accum_depth < 4 ||
+          c.accum_depth > NPU_FC_MAX_ACCUM || (c.accum_depth & 3) != 0 ||
+          ((uintptr_t)c.filter & 3u) != 0) {
+        continue;
+      }
+      const Split& sp = split_role[c.out_tensor];
+      const bool has_split =
+          sp.end_plus1 > 0 &&
+          static_cast<int>(sp.heads) * static_cast<int>(sp.depth) ==
+              c.out_depth &&
+          sp.depth >= 4 && (sp.depth & 3u) == 0 &&
+          sp.depth <= NPU_FC_MAX_OUTC;
+      const bool is_colsum =
+          has_split && sp.bmm_operand == 1 && !sp.bmm_adj_x && !sp.bmm_adj_y &&
+          InRange(sp.bmm_lhs) && uniform_set[sp.bmm_lhs] != 0 &&
+          InRange(sp.bmm_out) && merge_end_plus1[sp.bmm_out] > 0 &&
+          c.out_depth <= gplan::kMaxColumnSums;
+      const int end_t = sp.end_plus1 - 1;
+      const bool is_flat_one =
+          has_split && !is_colsum && NPU_REV >= 2 && sp.bmm_operand == 1 &&
+          !sp.bmm_adj_y && c.out_depth <= NPU_FC_MAX_OUTC && InRange(end_t) &&
+          transposed_ptr[end_t] != nullptr;
+      if (has_split && !is_colsum && !is_flat_one) {
+        const uint32_t sb =
+            static_cast<uint32_t>(sp.depth) * static_cast<uint32_t>(c.accum_depth);
+        for (uint16_t h = 0; h < sp.heads; ++h) {
+          add_slice(c.filter + static_cast<size_t>(h) * sb, sb);
+        }
+      } else {
+        for (int c0 = 0; c0 < c.out_depth; c0 += NPU_FC_MAX_OUTC) {
+          const int outc = c.out_depth - c0 < NPU_FC_MAX_OUTC
+                               ? c.out_depth - c0
+                               : NPU_FC_MAX_OUTC;
+          add_slice(c.filter + static_cast<size_t>(c0) * c.accum_depth,
+                    static_cast<uint32_t>(outc * c.accum_depth));
+        }
+      }
+    }
+    if (n_slices > 0) {
+      uint32_t hist[256] = {};
+      for (int i = 0; i < n_slices; ++i) {
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(slices[i].ptr);
+        const uint32_t nw = slices[i].bytes >> 2;
+        const uint32_t step = nw >= 1024u ? 16u : 1u;
+        for (uint32_t k = 0; k < nw; k += step) {
+          const uint32_t v = w[k];
+          ++hist[v & 0xFFu];
+          ++hist[(v >> 8) & 0xFFu];
+          ++hist[(v >> 16) & 0xFFu];
+          ++hist[v >> 24];
+        }
+      }
+      uint32_t hw_words[75];
+      uint16_t pack_lut[256];
+      npu_wcomp_build_codebook(hist, hw_words, pack_lut);
+      for (int i = 0; i < 75; ++i) {
+        npu_vec_write(NPU_VEC_WCOMP, static_cast<uint32_t>(i), hw_words[i]);
+      }
+      uint32_t pool_used = 0;
+      int encoded = 0;
+      for (int i = 0; i < n_slices; ++i) {
+#ifdef NPU_WCOMP_MAX_SLICES
+        if (encoded >= (NPU_WCOMP_MAX_SLICES)) break;
+#endif
+        if (pool_used >= kWcompPoolWords) break;
+        const uint32_t beats = npu_wcomp_encode_slice(
+            slices[i].ptr, slices[i].bytes, pack_lut, wcomp_pool + pool_used,
+            kWcompPoolWords - pool_used);
+        if (beats > 0 && beats < (slices[i].bytes >> 2)) {
+          if (npu_wcomp_add(slices[i].ptr, slices[i].bytes,
+                            wcomp_pool + pool_used, beats)) {
+            pool_used += beats;
+            ++encoded;
+          }
+        }
+      }
+      if (encoded > 0) {
+        npu_clean_range_force(wcomp_pool,
+                              static_cast<size_t>(pool_used) * sizeof(uint32_t));
+        *npu_wcomp_enabled() = true;
+      }
+    }
+  }
+#endif
   // the recordings made at Prepare can be completed now (fast_node.h)
   fastnode::PlanFinished(context);
 }
@@ -1078,6 +1209,27 @@ void Finalize(TfLiteContext* context) {
 namespace gplan {
 
 void NotePrepare() { BeginDeclaration(); }
+
+void RegisterFcWeights(int output_tensor, const int8_t* filter, int out_depth,
+                       int accum_depth) {
+  BeginDeclaration();
+  if (!InRange(output_tensor) || filter == nullptr) return;
+  for (int i = 0; i < n_fc_cands; ++i) {
+    if (fc_cands[i].out_tensor == output_tensor) {
+      fc_cands[i].filter = filter;
+      fc_cands[i].out_depth = out_depth;
+      fc_cands[i].accum_depth = accum_depth;
+      return;
+    }
+  }
+  if (n_fc_cands < kMaxFcCands) {
+    fc_cands[n_fc_cands].out_tensor = output_tensor;
+    fc_cands[n_fc_cands].filter = filter;
+    fc_cands[n_fc_cands].out_depth = out_depth;
+    fc_cands[n_fc_cands].accum_depth = accum_depth;
+    ++n_fc_cands;
+  }
+}
 
 void MarkUniformOutput(int output_tensor, int ignored_input_tensor,
                        int8_t value) {

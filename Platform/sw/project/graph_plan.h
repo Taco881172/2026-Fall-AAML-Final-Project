@@ -67,6 +67,10 @@ void DeclareReadsPrefix(int output_tensor, int input_tensor, uint32_t bytes);
 // and its Eval honours NeededPrefix(). Up to two inputs per output.
 void DeclareRowLocal(int output_tensor, uint32_t out_cols, int input_tensor,
                      uint32_t in_cols);
+// Registers a constant int8 FULLY_CONNECTED weight tensor (filter_zero_point == 0)
+// for Prepare-time lossless 4-lane Canonical Huffman compression (rev 17).
+void RegisterFcWeights(int output_tensor, const int8_t* filter, int out_depth,
+                       int accum_depth);
 
 // Call at the end of Prepare: works the plan out as soon as every node that
 // can declare something has done so (otherwise the first Invoke does it).
@@ -369,6 +373,7 @@ inline bool IsDead(TfLiteContext*, const TfLiteNode*) { return false; }
 inline bool IsDeadTensor(int) { return false; }
 inline void DeclareReadsPrefix(int, int, uint32_t) {}
 inline void DeclareRowLocal(int, uint32_t, int, uint32_t) {}
+inline void RegisterFcWeights(int, const int8_t*, int, int) {}
 inline void PrepareDone(TfLiteContext*, const TfLiteNode*) {}
 inline uint32_t NeededPrefix(TfLiteContext*, const TfLiteNode*) { return 0; }
 inline uint32_t NeededPrefixOfTensor(int) { return 0; }

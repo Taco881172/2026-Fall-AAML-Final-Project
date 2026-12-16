@@ -394,26 +394,91 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
     npu_promise_in_ddr(other);
   }
   npu_promise_in_ddr(row0);
-  for (int r = 0; r < rows; ++r) {
-    const int8_t* row = src->table + static_cast<size_t>(src->index[r]) * cols;
-    const int8_t* other_row = other_full ? other + static_cast<size_t>(r) * cols
-                                         : other;
-    job.in1 = s1 != nullptr ? row : other_row;
-    job.in2 = s1 != nullptr ? other_row : row;
-    job.out = out + static_cast<size_t>(r) * cols;
-    if (r == 0) {
-      if (keep_y) cfu_op5(0, NPU_FC_EW_RBASE, 0);
-      npu_ew_run(job);
-      if (keep_y && rows > 1) cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
-    } else {
-      if (keep_y) cfu_op5(0, NPU_FC_EW_RBASE, (uint32_t)r);
-      npu_ew_rerun(job);
+  if (keep_y && other_full && rows > 1) {
+    cfu_op5(0, NPU_FC_EW_RBASE, 0);
+    cfu_op5(0, NPU_FC_X_SKIP, 0);
+    cfu_op5(0, NPU_FC_ROWS, rows);
+    cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YLOAD);
+    cfu_op5(0, NPU_FC_FLAGS, 0);
+    cfu_op5(0, NPU_FC_ACCUM, g.cols);
+    cfu_op5(0, NPU_FC_X_PTR, other);
+    cfu_op5(0, NPU_FC_X_BEATS,
+            static_cast<uint32_t>(cols * static_cast<size_t>(rows)) / 4u);
+    npu_go(1);
+    gplan::SetResCopy(t_other, rows, g.cols);
+    job.store_operand = s1 != nullptr ? 2 : 1;
+
+    int cur_rows = 0;
+    bool cur_col = false;
+    for (int r = 0; r < rows;) {
+      int run = 1;
+      while (r + run < rows && src->index[r + run] == src->index[r]) ++run;
+      const int8_t* row =
+          src->table + static_cast<size_t>(src->index[r]) * cols;
+      const bool want_col = run > 1;
+      if (r == 0) {
+        job.rows = run;
+        job.in1 = s1 != nullptr ? row : other;
+        job.in2 = s1 != nullptr ? other : row;
+        job.kind1 = s1 != nullptr ? (want_col ? 3 : 1) : 1;
+        job.kind2 = s1 != nullptr ? 1 : (want_col ? 3 : 1);
+        job.out = out;
+        cfu_op5(0, NPU_FC_EW_RBASE, 0);
+        npu_ew_run(job);
+        cur_rows = run;
+        cur_col = want_col;
+        if (run < rows) {
+          cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
+          cfu_op5(0, NPU_FC_W_BEATS, static_cast<uint32_t>(cols / 4u));
+        }
+      } else {
+        if (want_col) {
+          npu_clear_promises();
+          npu_promise_in_ddr(row);
+          npu_vec_load_bytes(NPU_VEC_COL, row, g.cols);
+        }
+        cfu_op5(0, NPU_FC_EW_RBASE, static_cast<uint32_t>(r));
+        if (run != cur_rows) {
+          cfu_op5(0, NPU_FC_ROWS, static_cast<uint32_t>(run));
+          cur_rows = run;
+        }
+        if (want_col != cur_col) {
+          cfu_op5(0, s1 != nullptr ? NPU_FC_SEL_A : NPU_FC_SEL_B,
+                  want_col ? NPU_SRC_COL : NPU_SRC_STREAM);
+          cur_col = want_col;
+        }
+        if (!want_col) cfu_op5(0, NPU_FC_W_PTR, row);
+        npu_go(0);
+      }
+      r += run;
     }
-    if (sums && !keep_y) npu_read_rowsums(1, row_sums + r);
+    cfu_op5(0, NPU_FC_FLAGS, 0);
+    cfu_op5(0, NPU_FC_EW_RBASE, 0);
+  } else {
+    for (int r = 0; r < rows; ++r) {
+      const int8_t* row =
+          src->table + static_cast<size_t>(src->index[r]) * cols;
+      const int8_t* other_row =
+          other_full ? other + static_cast<size_t>(r) * cols : other;
+      job.in1 = s1 != nullptr ? row : other_row;
+      job.in2 = s1 != nullptr ? other_row : row;
+      job.out = out + static_cast<size_t>(r) * cols;
+      if (r == 0) {
+        if (keep_y) cfu_op5(0, NPU_FC_EW_RBASE, 0);
+        npu_ew_run(job);
+        if (keep_y && rows > 1) cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
+      } else {
+        if (keep_y) cfu_op5(0, NPU_FC_EW_RBASE, (uint32_t)r);
+        npu_ew_rerun(job);
+      }
+      if (sums && !keep_y) npu_read_rowsums(1, row_sums + r);
+    }
+    if (keep_y) {
+      if (rows > 1) cfu_op5(0, NPU_FC_FLAGS, 0);
+      cfu_op5(0, NPU_FC_EW_RBASE, 0);
+    }
   }
   if (keep_y) {
-    if (rows > 1) cfu_op5(0, NPU_FC_FLAGS, 0);
-    cfu_op5(0, NPU_FC_EW_RBASE, 0);
     gplan::SetRowSumsInNpu(out_index, rows, g.cols);
     gplan::SetVirtual(out_index);
     gplan::SetYStoreShared(out_index, rows, g.cols);

@@ -1,6 +1,6 @@
-# 設計：第 25–40 步改了什麼
+# 設計：第 25–41 步改了什麼
 
-**目標｜在第 24 步（137 ms）之上，一路推進到 105 MHz 與全晶片內資料閉環（板上每筆 76–77 ms，5 筆合計 382 ms）。**
+**目標｜在第 24 步（137 ms）之上，一路推進到 105 MHz、全晶片內資料閉環與無損硬體權重熵編碼（板上 5 筆全數穩定 76 ms，合計 382 ms / `40,156,195` cycles）。**
 
 profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板上數字見 [HISTORY.md](../HISTORY.md)。
 
@@ -23,7 +23,8 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 | 37 | 3 個非 Y store 的 LN 沒融合；最後一層單列運算與死節點進 kernel 開銷大 | 17/17 LN 全部融合、單列 NPU FC/LN、零拷貝 `STRIDED_SLICE`、`InvokeSubgraph` 快速跳過 | 95 MHz，板上 93 ms（5 筆 465 ms） |
 | 38 | I-cache LUT 壅塞卡住 100 MHz；多列寫回每列重發 AXI burst | I-cache tag/valid 進 BRAM；NPU `y_contig` 合併連續寫回；DDR residency 免掃 D-cache | 100 MHz，WNS +0.136，板上 86 ms（5 筆 434 ms） |
 | 39 | 105 MHz 卡在分支 flush、D-cache 位址 mux、DSP 乘法器與 barrel shifter | 複製單 LUT6 `redirect_flush`、提前暫存 D-cache 位址、原生 `DSP48E1` 管線、radix-4 shifter | 105 MHz，WNS +0.054，板上 82–83 ms（5 筆 414 ms） |
-| 40 | LN、Attention `Q·K^T`/`P·V`、Uniform `BMM` 與 Embedding 仍有晶片外往返與單列 drain 瓶頸 | NPU rev 16：16 個全寬 LN 晶片內閉環、FC 每拍 2 token drain、`P·V` 直寫 `X store`、`OP_CSREQ` 與 `CFG_EW_RBASE` | 105 MHz，WNS +0.140，板上 **76–77 ms**（5 筆 **382 ms**） |
+| 40 | LN、Attention `Q·K^T`/`P·V`、Uniform `BMM` 與 Embedding 仍有晶片外往返與單列 drain 瓶頸 | NPU rev 16：16 個全寬 LN 晶片內閉環、FC 每拍 2 token drain、`P·V` 直寫 `X store`、`OP_CSREQ` 與 `CFG_EW_RBASE` | 105 MHz，WNS +0.140，板上 76–77 ms（5 筆 382 ms） |
+| 41 | FC 權重仍以原始 8-bit 讀取 DDR3（約 21.2 MB/筆）；Embedding 重複 `[PAD]` 列逐列重讀 DDR3 | NPU rev 17：`.noinit` 4 路並行 Canonical Huffman 硬體串流解碼（`FLAGS.wcomp`、`VEC 10`）、Embedding `OP_YLOAD` + `NPU_VEC_COL` 批次化、轉置 `K` 單趟 `START` | 105 MHz，WNS +0.002，DDR3 讀 −10.39 MB/筆，板上 **5 筆全 76 ms**（合計 **382 ms** / `40,156,195` cycles） |
 
 ## 第 25 步：85 MHz
 
@@ -157,6 +158,13 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 - **Uniform `BMM` `OP_CSREQ` 與 Embedding `CFG_EW_RBASE`（rev 16）**：新增 `OP_CSREQ` 在晶片內直接把 `colsum` 重新量化廣播至 `Y store` / `X store`，並新增 `CFG_EW_RBASE` 讓兩段式 gathered embedding `ADD` 直接在 `Y store` 累加並計算列總和餵進 `Emb-LN`。
 - **結果**：105 MHz 時序一次全過（**WNS +0.140 ns、WHS +0.007 ns、WPWS +0.206 ns**，48.1 k LUT / 48.1 k FF / 129.5 BRAM / 240 DSP），合成網表回放 5 組全數 `mismatching_cycles=0`。
 - **板上實測**：5 / 5 PASS，5 筆合計 **382 ms**（`40,212,586` cycles；第 0 筆 **77 ms**，第 1–4 筆穩定 **76 ms**，逐節點 checksum `32_105mhz_rev16.trace` 與 host 參考 0 mismatch）。
+
+## 第 41 步：NPU rev 17 無損 4 路 Canonical Huffman 權重熵編碼與 Embedding 批次化（板上全 76 ms）
+
+- **硬體 4 路並行 Canonical Huffman 權重串流解碼器（rev 17）**：在不更動 `bert_medium_int8.tflite`、不增加 `main.bin` 任何一個 byte 的前提下，於 `linker.ld` 新增 `.noinit (NOLOAD)` 區段（20.5 MB），在 `AllocateTensors()` 結束（`Finalize`）時掃描 55 個活的 FC 權重 slice（共 21.23 MB，跳過 16 個死節點 Q/K FC），建立單一最大 11-bit（Kraft sum = 2048）Canonical Huffman 碼表寫入 `VEC 10`（`NPU_VEC_WCOMP`，75 words），並以直接目標槽排程編碼成 4 路交錯 MSB-first 32-bit 位元流。`npu_fc.v` 透過 2-word 預填（`credit = 64`）之 16 項 `wc_req_mem` 請求佇列、雙級管線共用 32-to-96 位移補充器、單調溫度計碼長解碼與 3 項輸出緩衝佇列，每拍無損還原 4 個 INT8 權重（單筆 DDR3 讀取減少 `2.60 M` AXI beats / `10.39 MB`）。
+- **Embedding 重複 Token 批次化與轉置 `K` 單趟 `START`**：`TryNpuGathered` 先以單發 `OP_YLOAD` 預載 `other` 至 `Y store`，再把連續相同 token ID（如尾端約 100 列 `[PAD]`）改用單次 `NPU_VEC_COL` + `CFG_EW_RBASE` 多列批次完成（`node 6 + 7` 省 3.56 萬 cycles/筆）；Layer 1 & 4 轉置 `K` 投影（`FC 59 & 185`）合併為單趟 `OUTC=512` `FLAGS.flat` 壓縮權重執行，並重新產生零衝突 `hot_text.ld`。
+- **結果**：105 MHz 時序一次收斂（**WNS +0.002 ns、WHS +0.006 ns、WPWS +0.206 ns**，51.5 k LUT / 49.7 k FF / 129 BRAM / 240 DSP），門級網表回放 5 組全數 `mismatching_cycles=0`。
+- **板上實測**：5 / 5 PASS，5 筆合計 **382 ms**（`40,156,195` cycles；`public_test_0` 至 `public_test_4` **全部 5 筆皆穩定 76 ms**，單筆純節點總和降至 `7.99 M` cycles，逐節點 checksum `33_105mhz_rev17_wcomp.trace` 與 host 參考 0 mismatch）。
 
 ## 驗證
 

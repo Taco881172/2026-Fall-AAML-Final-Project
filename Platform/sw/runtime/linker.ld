@@ -51,6 +51,12 @@ SECTIONS
         __bss_end = .;
     } > DDR3_RAM
 
+    .noinit (NOLOAD) : {
+        . = ALIGN(32);
+        *(.noinit .noinit.*)
+        . = ALIGN(32);
+    } > DDR3_RAM
+
     .heap (NOLOAD) : {
         . = ALIGN(16);
         _heap_start = .;
