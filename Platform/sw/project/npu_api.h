@@ -57,6 +57,16 @@
 //        (the other operand is one value per row) and sums the row by
 //        looking the bytes up as they are written back (FLAGS.tbl): 256
 //        requantizations per row instead of one per element
+//   14 + LayerNorm on-chip closed loop: SQDIFF with YSRC and KEEP_Y sums the
+//        Y store on-chip (table or direct) without writing X to DDR; OP_LNTAIL
+//        with YSRC reads X straight from the Y store, and with KEEP_Y leaves Y
+//        solely in the X store + residual store without writing Y to DDR
+//   15 + 2-token/cycle FC drain reusing u_rq5 + parity-swizzled Y store, and
+//        XW_BASE word offset for FLAGS.to_x so multi-head P.V writes directly
+//        into X store block 1 (words 128..255) for AttnOut + ResAdd
+//   16 + EW_RBASE row offset so gathered Embedding ADD accumulates all rows
+//        directly into Y store + rsum (feeding Emb-LN on-chip), and OP_CSREQ
+//        on-chip (colsum[c] + v_term) * p_term requantization for uniform BMM
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -67,7 +77,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 13
+#define NPU_REV 16
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -129,6 +139,10 @@ enum {
 #endif
 #define NPU_FC_RD_MODE 36
 #define NPU_FC_X_BASE 37   // word offset of x in the X store (rev 5; 0 = normal)
+#define NPU_FC_XW_BASE 38  // word offset when FLAGS.to_x writes X store (rev 15)
+#define NPU_FC_EW_RBASE 39 // row offset in Y store / rsum for EW jobs (rev 16)
+#define NPU_FC_CS_VTERM 40 // signed 20-bit v_term for OP_CSREQ (rev 16)
+#define NPU_FC_CS_PTERM 41 // signed 10-bit p_term for OP_CSREQ (rev 16)
 static inline void npu_set_read_ahead(bool on) {
   cfu_op5(0, NPU_FC_RD_MODE, on ? 1u : 0u);
 }
@@ -158,6 +172,7 @@ enum {
   NPU_OP_YTOX = 9,    // Y store -> X store (rev 5)
   NPU_OP_YLOAD = 10,  // rows x cols bytes from X_PTR into the Y store (rev 6)
   NPU_OP_MEAN = 12,   // thresholds (tab3) over the row sums (rev 6)
+  NPU_OP_CSREQ = 13,  // requantize (colsum[c] + v_term) * p_term (rev 16)
 };
 // Where an element-wise operand comes from (SEL_A / SEL_B).
 enum {
@@ -521,6 +536,45 @@ static inline void npu_read_colsums(int count, int32_t* sums) {
   }
 }
 
+// rev 16: out[c] = clamp(MultiplyByQuantizedMultiplier(
+//   (colsum[c] + v_term) * p_term, mult, shift) + offset), for c < count,
+// computed directly from the column sums still in the NPU.
+static inline bool npu_csreq_supported(int count, int32_t p_term,
+                                       int32_t v_term,
+                                       int32_t output_multiplier,
+                                       int output_shift, int32_t output_offset,
+                                       int32_t activation_min,
+                                       int32_t activation_max,
+                                       const void* out) {
+  return NPU_REV >= 16 && count >= 4 && count <= NPU_FC_MAX_OUTC &&
+         (count & 3) == 0 && ((uintptr_t)out & 3u) == 0 && p_term >= -512 &&
+         p_term <= 511 && v_term >= -524288 && v_term <= 524287 &&
+         output_multiplier >= 0 && output_shift <= 0 && output_shift >= -31 &&
+         output_offset >= -256 && output_offset <= 255 &&
+         activation_min >= -128 && activation_max <= 127 &&
+         activation_min <= activation_max;
+}
+static inline void npu_csreq_run(int count, int32_t p_term, int32_t v_term,
+                                 int32_t output_multiplier, int output_shift,
+                                 int32_t output_offset, int32_t activation_min,
+                                 int32_t activation_max, int8_t* out) {
+  npu_prepare_output(out, (size_t)count);
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_CSREQ);
+  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_ROWS, 1);
+  cfu_op5(0, NPU_FC_OUTC, count);
+  cfu_op5(0, NPU_FC_YSTRIDE, count);
+  cfu_op5(0, NPU_FC_Y_PTR, out);
+  cfu_op5(0, NPU_FC_CS_VTERM, (uint32_t)v_term);
+  cfu_op5(0, NPU_FC_CS_PTERM, (uint32_t)p_term);
+  cfu_op5(0, NPU_FC_MULT, output_multiplier);
+  cfu_op5(0, NPU_FC_RSHIFT, -output_shift);
+  cfu_op5(0, NPU_FC_OUT_OFF, output_offset);
+  cfu_op5(0, NPU_FC_ACT_MIN, activation_min);
+  cfu_op5(0, NPU_FC_ACT_MAX, activation_max);
+  npu_go(0);
+}
+
 // The same FULLY_CONNECTED, but only sums[c] = sum over the rows of
 // output[r][c] is wanted: the output itself is not written anywhere.
 // j.output is not used (npu_fc_supported() wants any aligned pointer).
@@ -791,6 +845,10 @@ struct NpuEwJob {
   // is not overwritten, and the NPU writes it to `out` (its own tensor)
   // while it computes.
   bool store_writeback = false;
+  // rev 14, with sums_only and store_operand, SQDIFF only: keep the store
+  // operand untouched in the Y store and do not write it to DDR at all.
+  bool store_keep = false;
+  bool force_tbl = false;
 };
 
 static inline bool npu_ew_supported(const NpuEwJob& j) {
@@ -880,8 +938,13 @@ static inline void npu_ew_run(const NpuEwJob& j) {
   // rev 9: the variance SQDIFF of a LayerNorm (row sums only, one operand
   // streamed, the other one value per row) takes two elements per cycle.
   // rev 12: the same with the tensor in the Y store (store_writeback).
-  const bool ysrc = NPU_REV >= 12 && j.store_writeback && j.sums_only &&
-                    j.op == NPU_OP_SQDIFF && j.store_operand != 0;
+  // rev 14: store_keep leaves the tensor in the Y store without writing DDR.
+  const bool ykeep = NPU_REV >= 14 && j.store_keep && !j.store_writeback &&
+                     j.sums_only && j.op == NPU_OP_SQDIFF &&
+                     j.store_operand != 0;
+  const bool ysrc = ((NPU_REV >= 12 && j.store_writeback) || ykeep) &&
+                    j.sums_only && j.op == NPU_OP_SQDIFF &&
+                    j.store_operand != 0;
   const bool two = NPU_REV >= 9 && j.op == NPU_OP_SQDIFF && j.sums_only &&
                    j.cols % 2 == 0 &&
                    ((sel[0] == NPU_SRC_STREAM && sel[1] == NPU_SRC_ROW) ||
@@ -889,21 +952,24 @@ static inline void npu_ew_run(const NpuEwJob& j) {
                     (ysrc && ((sel[0] == NPU_SRC_STORE && sel[1] == NPU_SRC_ROW) ||
                               (sel[0] == NPU_SRC_ROW && sel[1] == NPU_SRC_STORE))));
   // rev 13: worth it when a row has more elements than the table has entries
-  const bool tbl = NPU_REV >= 13 && ysrc && two && j.cols > 256;
-  cfu_op5(0, NPU_FC_FLAGS,
-          ysrc ? NPU_FLAG_YSRC | NPU_FLAG_WB_OVERLAP | (two ? NPU_FLAG_TWO : 0) |
-                     (tbl ? NPU_FLAG_TBL : 0)
-          : j.sums_only ? NPU_FLAG_KEEP_Y | (two ? NPU_FLAG_TWO : 0)
-          : overlap     ? NPU_FLAG_WB_OVERLAP : 0);
+  const bool tbl = NPU_REV >= 13 && ysrc && two && (j.cols > 256 || j.force_tbl);
+  const uint32_t flags =
+      ykeep ? (NPU_FLAG_YSRC | NPU_FLAG_KEEP_Y | (two ? NPU_FLAG_TWO : 0) |
+               (tbl ? NPU_FLAG_TBL : 0))
+      : ysrc ? (NPU_FLAG_YSRC | NPU_FLAG_WB_OVERLAP | (two ? NPU_FLAG_TWO : 0) |
+                (tbl ? NPU_FLAG_TBL : 0))
+      : j.sums_only ? (NPU_FLAG_KEEP_Y | (two ? NPU_FLAG_TWO : 0))
+      : overlap     ? NPU_FLAG_WB_OVERLAP : 0u;
+  cfu_op5(0, NPU_FC_FLAGS, flags);
 
   if (j.op != NPU_OP_MUL) {
     npu_vec_load_words(NPU_VEC_TAB1, j.table1, 256);
     npu_vec_load_words(NPU_VEC_TAB2, j.table2, 256);
   }
 
-  if (!j.sums_only || ysrc) npu_prepare_output(j.out, bytes);
+  if ((!j.sums_only || ysrc) && !ykeep) npu_prepare_output(j.out, bytes);
   npu_go(load_store ? 1 : 0);
-  if (j.sums_only || overlap) cfu_op5(0, NPU_FC_FLAGS, 0);
+  if (flags != 0u) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
 // The job npu_ew_run() has just done, again on other data: only the addresses
@@ -1082,15 +1148,26 @@ static inline void npu_stage_cfg(uint32_t base, const NpuStage& s) {
 static inline bool npu_lntail_to_x_supported(const NpuLnTailJob& j) {
   return NPU_REV >= 7 && j.cols <= NPU_FC_MAX_OUTC;
 }
-static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false) {
+static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false,
+                                  bool x_in_ystore = false,
+                                  bool keep_y_out = false) {
+  if (NPU_REV < 14) {
+    x_in_ystore = false;
+    keep_y_out = false;
+  }
   const size_t bytes = (size_t)j.rows * j.cols;
-  npu_clean_range(j.x, bytes);
-  const bool overlap = npu_wb_overlap_ok(j.out, j.x, bytes);
+  if (!x_in_ystore) npu_clean_range(j.x, bytes);
+  const bool overlap =
+      !keep_y_out &&
+      (x_in_ystore ? NPU_WB_OVERLAP : npu_wb_overlap_ok(j.out, j.x, bytes));
   const bool two = NPU_REV >= 10 && j.cols % 2 == 0;   // rev 10: two elements per cycle
+  const uint32_t flags =
+      (overlap ? NPU_FLAG_WB_OVERLAP : 0) |
+      (keep_y_out ? NPU_FLAG_KEEP_Y : 0) |
+      (x_in_ystore ? NPU_FLAG_YSRC : 0) | (two ? NPU_FLAG_TWO : 0) |
+      (to_x ? NPU_FLAG_TO_X | NPU_FLAG_XBLK(NPU_LN_X_BLOCK) : 0);
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_LNTAIL);
-  cfu_op5(0, NPU_FC_FLAGS,
-          (overlap ? NPU_FLAG_WB_OVERLAP : 0) | (two ? NPU_FLAG_TWO : 0) |
-              (to_x ? NPU_FLAG_TO_X | NPU_FLAG_XBLK(NPU_LN_X_BLOCK) : 0));
+  cfu_op5(0, NPU_FC_FLAGS, flags);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_ROWS, j.rows);
   cfu_op5(0, NPU_FC_OUTC, j.cols);
@@ -1114,9 +1191,9 @@ static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false) {
   npu_vec_load_words(NPU_VEC_TAB3, j.sub_table2, 256);
   npu_vec_load_words(NPU_VEC_TAB1, j.add_table_a, 256);
   npu_vec_load_words(NPU_VEC_TAB2, j.add_table_d, 256);
-  npu_prepare_output(j.out, bytes);
+  if (!keep_y_out) npu_prepare_output(j.out, bytes);
   npu_go(0);
-  if (overlap || two || to_x) cfu_op5(0, NPU_FC_FLAGS, 0);
+  if (flags != 0u) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
 static inline bool npu_rowsum_supported(const int8_t* in, int rows, int cols) {
@@ -1164,7 +1241,8 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
                                      const int8_t* res, const int32_t* t_y,
                                      const int32_t* t_res, const NpuStage& add,
                                      int8_t* out, bool sums_only,
-                                     bool res_in_store = false) {
+                                     bool res_in_store = false,
+                                     int x_base = 0) {
   if (NPU_REV < 11) res_in_store = false;
   const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
   const size_t out_bytes = (size_t)j.rows * j.out_depth;
@@ -1214,8 +1292,10 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
   cfu_op5(0, NPU_FC_Y_PTR, out);
   cfu_op5(0, NPU_FC_OUTC, j.out_depth);
   cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)(j.out_depth * j.accum_depth) / 4u);
+  if (x_in_store && x_base != 0) cfu_op5(0, NPU_FC_X_BASE, (uint32_t)x_base);
   npu_go(x_in_store ? 0 : 1);
   cfu_op5(0, NPU_FC_FLAGS, 0);
+  if (x_in_store && x_base != 0) cfu_op5(0, NPU_FC_X_BASE, 0);
   *npu_last_fc_output() = nullptr;
 }
 

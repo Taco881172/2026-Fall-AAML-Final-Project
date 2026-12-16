@@ -205,9 +205,10 @@ void YStoreWritten(int tensor);
 // gets the layer computed into the tensor (as for SetYStore). The tensor
 // counts as YStoreTensor() with the shape of the job.
 void SetYStoreDeferred(int tensor, const ::NpuFcJob& job, bool x_in_store,
-                       bool input_in_ddr);
+                       bool input_in_ddr, int x_base = 0);
 // The deferred job of YStoreTensor(), or nullptr (the store holds the result).
-const ::NpuFcJob* YStoreDeferred(bool* x_in_store, bool* input_in_ddr);
+const ::NpuFcJob* YStoreDeferred(bool* x_in_store, bool* input_in_ddr,
+                                 int* x_base = nullptr);
 // Run the deferred job now, leaving its result in the Y store (then the store
 // holds the result as after SetYStore).
 void RunYStoreDeferred();
@@ -270,6 +271,9 @@ struct SplitRole {
 bool SplitRoleOf(TfLiteContext* context, int fc_output, SplitRole* role);
 // The tensor at the end of the merge chain starting at `bmm_output`, or -1.
 int MergeEndOf(TfLiteContext* context, int bmm_output);
+// rev 15: `merge_end` is read only by the next FULLY_CONNECTED, which can
+// consume it straight from the X store (attn::kAttnXStoreBase) without DDR.
+bool MergeToXStoreCandidate(TfLiteContext* context, int merge_end);
 // For the output of a RESHAPE / TRANSPOSE inside such a chain: the tensor at
 // the end of the chain, or -1. When that tensor has been provided by the
 // head of the chain this Invoke, the node has nothing to do.
@@ -320,6 +324,13 @@ int LnRoleOf(TfLiteContext* context, int tensor, LnChain* chain);
 //   n+4  RSQRT(n+3)           n+5 .. n+9  the tail n1..n5 with this R, Mean, X
 // and the tensors in between are read by nothing outside these nodes.
 bool LnGroupStart(TfLiteContext* context, int mean_tensor);
+// rev 14: true when a LayerNorm group's input X has no readers outside the
+// group itself (so X need not be written out of the Y store to DDR).
+bool LnXOnlyInGroup(TfLiteContext* context, int mean_tensor);
+// rev 14: true when every live consumer of LayerNorm output `y_tensor` reads
+// it strictly from the NPU's X store (XCopy) or residual store (ResCopy), so
+// Y need not be written out to DDR.
+bool LnYOnChipOnly(TfLiteContext* context, int y_tensor);
 
 // The transposed copy of its rhs that a BATCH_MATMUL keeps (registered at
 // Prepare). The FULLY_CONNECTED at the head of the split chain may fill it
@@ -394,6 +405,8 @@ inline bool InDdrPrefix(int, size_t) { return false; }
 struct LnChain {};
 inline int LnRoleOf(TfLiteContext*, int, LnChain*) { return 0; }
 inline bool LnGroupStart(TfLiteContext*, int) { return false; }
+inline bool LnXOnlyInGroup(TfLiteContext*, int) { return false; }
+inline bool LnYOnChipOnly(TfLiteContext*, int) { return false; }
 inline int MeanUse(TfLiteContext*, int) { return 0; }
 inline int32_t* RowSumBuffer() { return nullptr; }
 inline void SetRowSums(int, int, int) {}

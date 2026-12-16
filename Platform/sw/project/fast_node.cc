@@ -209,6 +209,7 @@ struct LnGroup {
   gplan::LnChain chain;
   NpuLnTailJob tail;
   bool full, mean_use;
+  bool x_local, y_onchip;
 };
 struct MeanCand {
   const TfLiteNode* node;
@@ -721,6 +722,8 @@ void PlanFinished(TfLiteContext* context) {
     g.tail = tail_job;
     g.full = tr.full;
     g.mean_use = tr.mean_use;
+    g.x_local = gplan::LnXOnlyInGroup(context, ch.mean);
+    g.y_onchip = gplan::LnYOnChipOnly(context, out);
   }
   mean_cands = sq_cands = 0;
 #endif
@@ -783,6 +786,8 @@ void GroupMean(TfLiteContext* context, int in, int out,
   g.thr1 = thresholds;
   g.rows1 = rows;
   g.out1 = out_data;
+  g.x_local = gplan::LnXOnlyInGroup(context, out);
+  g.y_onchip = false;
   group_open = group_of[out] - 1;
 }
 
@@ -806,7 +811,7 @@ void GroupSqKept(int out, bool kept) {
   if (g.stage == 2 && g.sq == out) g.sq_kept = kept;
 }
 
-void GroupTail(TfLiteContext*, const gplan::LnChain& chain,
+void GroupTail(TfLiteContext* context, const gplan::LnChain& chain,
                const NpuLnTailJob& job, int out, bool full, bool mean_use) {
   if (group_open < 0) return;
   LnGroup& g = group_pool[group_open];
@@ -846,6 +851,7 @@ void GroupTail(TfLiteContext*, const gplan::LnChain& chain,
   g.tail = job;
   g.full = full;
   g.mean_use = mean_use;
+  if (context != nullptr) g.y_onchip = gplan::LnYOnChipOnly(context, out);
   g.bound = true;
   g.stage = 4;
 }
@@ -907,6 +913,7 @@ bool GroupRun(const TfLiteNode* node) {
   }
   group_open = -1;
 
+  const bool keep_x_onchip = (NPU_REV >= 14) && from_ystore && g.x_local;
   if (from_ystore) {
     // 1. MEAN(X): the NPU, from the row sums (reduce_common.cc, MeanFast)
     {
@@ -917,18 +924,25 @@ bool GroupRun(const TfLiteNode* node) {
       gplan::SetPeriod(g.mean, 0);
       gplan::SetInDdrPrefix(g.mean, static_cast<uint32_t>(g.rows1));
     }
-    // 2. SQUARED_DIFFERENCE(X, mean): X in the Y store, written to memory by
-    //    this job; only its row sums are kept.
+    // 2. SQUARED_DIFFERENCE(X, mean): X in the Y store; rev 14 sums it on-chip
+    //    without writing X to DDR when X has no readers outside this group.
     gplan::ResetForm(g.sq);
     gplan::SetPeriod(g.sq, 0);
-    {
+    if (keep_x_onchip) {
+      NpuEwJob sq = g.sqjob;
+      sq.store_writeback = false;
+      sq.store_keep = true;
+      NpuPromiseScope promises;
+      npu_promise_in_ddr(g.out1);
+      npu_ew_run(sq);
+    } else {
       NpuPromiseScope promises;
       npu_promise_in_ddr(g.out1);
       npu_ew_run(g.sqjob);
+      gplan::YStoreWritten(g.x);
     }
     gplan::SetRowSumsInNpu(g.sq, g.sqjob.rows, g.cols);
     gplan::SetVirtual(g.sq);
-    gplan::YStoreWritten(g.x);
     absorbed[g.sq] = 1;
   } else {
     // 1. MEAN(X) from the CPU row-sum buffer (exact 8-step binary search).
@@ -1003,7 +1017,15 @@ bool GroupRun(const TfLiteNode* node) {
   absorbed[g.chain.d] = 1;
   gplan::ResetForm(g.y);
   attn::MarkVirtual(g.y, false);
-  lnchain::FinishJob(g.chain, g.tail, g.full, g.mean_use, g.y);
+  if (keep_x_onchip) {
+    gplan::ConsumeYStore(g.x);
+  }
+  const bool keep_y_onchip =
+      (NPU_REV >= 14) && g.y_onchip &&
+      fastkernel::ForcedResAddFallback() == 0 &&
+      attn::ForcedFallback() == 0;
+  lnchain::FinishJob(g.chain, g.tail, g.full, g.mean_use, g.y, keep_x_onchip,
+                     keep_y_onchip);
   absorbed[g.y] = 1;
   FAST_NODE_COUNT(hits, kLnTail);
   return true;

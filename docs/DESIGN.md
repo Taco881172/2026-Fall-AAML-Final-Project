@@ -1,6 +1,6 @@
-# 設計：第 25–39 步改了什麼
+# 設計：第 25–40 步改了什麼
 
-**目標｜在第 24 步（137 ms）之上，再快 40%（板上每筆 82–83 ms，5 筆合計 414 ms）。**
+**目標｜在第 24 步（137 ms）之上，一路推進到 105 MHz 與全晶片內資料閉環（板上每筆 76–77 ms，5 筆合計 382 ms）。**
 
 profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板上數字見 [HISTORY.md](../HISTORY.md)。
 
@@ -22,7 +22,8 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 | 36 | LN 變異數計算與寫回搶 Y store；首次推論 LN 錄製較慢 | NPU rev 13 寫回順便查表加總（`FLAGS.tbl`）；`Prepare` 完成時預組 `LnGroup` | 95 MHz，板上 94 ms（5 筆 470 ms） |
 | 37 | 3 個非 Y store 的 LN 沒融合；最後一層單列運算與死節點進 kernel 開銷大 | 17/17 LN 全部融合、單列 NPU FC/LN、零拷貝 `STRIDED_SLICE`、`InvokeSubgraph` 快速跳過 | 95 MHz，板上 93 ms（5 筆 465 ms） |
 | 38 | I-cache LUT 壅塞卡住 100 MHz；多列寫回每列重發 AXI burst | I-cache tag/valid 進 BRAM；NPU `y_contig` 合併連續寫回；DDR residency 免掃 D-cache | 100 MHz，WNS +0.136，板上 86 ms（5 筆 434 ms） |
-| 39 | 105 MHz 卡在分支 flush、D-cache 位址 mux、DSP 乘法器與 barrel shifter | 複製單 LUT6 `redirect_flush`、提前暫存 D-cache 位址、原生 `DSP48E1` 管線、radix-4 shifter | 105 MHz，WNS +0.054，板上 **82–83 ms**（5 筆 **414 ms**） |
+| 39 | 105 MHz 卡在分支 flush、D-cache 位址 mux、DSP 乘法器與 barrel shifter | 複製單 LUT6 `redirect_flush`、提前暫存 D-cache 位址、原生 `DSP48E1` 管線、radix-4 shifter | 105 MHz，WNS +0.054，板上 82–83 ms（5 筆 414 ms） |
+| 40 | LN、Attention `Q·K^T`/`P·V`、Uniform `BMM` 與 Embedding 仍有晶片外往返與單列 drain 瓶頸 | NPU rev 16：16 個全寬 LN 晶片內閉環、FC 每拍 2 token drain、`P·V` 直寫 `X store`、`OP_CSREQ` 與 `CFG_EW_RBASE` | 105 MHz，WNS +0.140，板上 **76–77 ms**（5 筆 **382 ms**） |
 
 ## 第 25 步：85 MHz
 
@@ -148,6 +149,14 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 
 - **結果**：105 MHz 時序一次全過（**WNS +0.054 ns、WHS +0.012 ns、WPWS +0.206 ns**，47.7 k LUT / 49.3 k FF / 129 BRAM / 240 DSP）。
 - **板上實測**：5 / 5 PASS，5 筆合計 **414 ms**（`43,517,982` cycles；第 0 筆 **83 ms**，第 1–4 筆穩定 **82 ms**，逐節點 checksum `31_105mhz_final.trace` 與 host 參考 0 mismatch）。
+
+## 第 40 步：NPU rev 16 晶片內資料閉環與 2-Token FC Drain（板上 76–77 ms）
+
+- **16/16 全寬 LayerNorm 晶片內閉環（rev 14）**：修正 `graph_plan.cc` 的 `ln_y_onchip_ok` 危害檢查（精確識別 0-NPU-job `SOFTMAX`、非 4 倍數／純量 `EW` 與 `rmem` 使用者），讓全部 16 個 64 KB LayerNorm 的輸入與輸出皆留在晶片內，單筆 DDR 寫入降至僅約 392 KB（`249 / 358` 個節點免寫回 DDR）。
+- **FC 每拍 2-Token Drain 與 `P·V` 直寫 `X store`（rev 15）**：`OP_FC`（非 flat、非 resadd）重用閒置的 `u_rq5`（0 新增 DSP）、奇偶交錯 `ymem`（`logical_b ^ addr[7]`）與雙 bank `rowmax`/`rowcnt`，以每拍 2 個 token 排空累加器；並新增 `CFG_XW_BASE`（`128` words），讓 Layer 1 & 4 多頭 `P·V` 直接拼入 `X store` block 1 供下游 `AttnOut + ResAdd` 免 `XLOAD` 讀取（`BATCH_MATMUL` 總耗時砍半，省 43.0 萬 cycles/筆）。
+- **Uniform `BMM` `OP_CSREQ` 與 Embedding `CFG_EW_RBASE`（rev 16）**：新增 `OP_CSREQ` 在晶片內直接把 `colsum` 重新量化廣播至 `Y store` / `X store`，並新增 `CFG_EW_RBASE` 讓兩段式 gathered embedding `ADD` 直接在 `Y store` 累加並計算列總和餵進 `Emb-LN`。
+- **結果**：105 MHz 時序一次全過（**WNS +0.140 ns、WHS +0.007 ns、WPWS +0.206 ns**，48.1 k LUT / 48.1 k FF / 129.5 BRAM / 240 DSP），合成網表回放 5 組全數 `mismatching_cycles=0`。
+- **板上實測**：5 / 5 PASS，5 筆合計 **382 ms**（`40,212,586` cycles；第 0 筆 **77 ms**，第 1–4 筆穩定 **76 ms**，逐節點 checksum `32_105mhz_rev16.trace` 與 host 參考 0 mismatch）。
 
 ## 驗證
 

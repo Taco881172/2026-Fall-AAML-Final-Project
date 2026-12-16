@@ -136,10 +136,19 @@ struct NpuAttnJob {
   int out_stride = 0;
   // The caller already did npu_prepare_output() on the whole output.
   bool output_prepared = false;
+  // rev 15: >= 0 writes context directly into the X store at this word offset
+  // (0 DDR write bursts; v_rows must be a multiple of 4).
+  int to_x_base = -1;
 };
 
 inline bool NpuAttnSupported(const NpuAttnJob& j) {
   const int padded = (j.v_rows + 3) & ~3;
+  const int padded_keys = (j.keys + 3) & ~3;
+  if (j.to_x_base >= 0 &&
+      (NPU_REV < 15 || padded != j.v_rows || j.to_x_base < padded_keys / 4 ||
+       j.to_x_base + padded / 4 > NPU_FC_MAX_ACCUM / 4)) {
+    return false;
+  }
   return j.rows >= 1 && j.rows <= NPU_FC_MAX_ROWS && j.keys >= 4 &&
          j.keys <= 255 && j.keys <= NPU_FC_MAX_OUTC && j.depth >= 4 &&
          j.depth <= NPU_FC_MAX_ACCUM && j.v_rows >= 1 &&
@@ -189,16 +198,17 @@ inline void NpuRowReciprocal(int32_t sum_of_exps, int32_t* shifted_scale,
 inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   const int padded_keys = (j.keys + 3) & ~3;
   const int padded_out = (j.v_rows + 3) & ~3;
+  const bool to_x = NPU_REV >= 15 && j.to_x_base >= 0;
   const int stride = j.out_stride > 0 ? j.out_stride : j.v_rows;
-  const bool direct = padded_out == j.v_rows && (stride & 3) == 0 &&
-                      ((uintptr_t)j.out & 3u) == 0;
+  const bool direct = to_x || (padded_out == j.v_rows && (stride & 3) == 0 &&
+                               ((uintptr_t)j.out & 3u) == 0);
   int8_t* y = direct ? j.out : npu_mat_scratch();
   const int y_stride = direct ? stride : padded_out;
   const uint32_t skip = (uint32_t)((uintptr_t)j.q & 3u);
   const int32_t* zeros = npu_zero_bias();
 
   npu_clean_range(zeros, sizeof(int32_t) * NPU_FC_MAX_OUTC);
-  if (!direct || !j.output_prepared) {
+  if (!to_x && (!direct || !j.output_prepared)) {
     npu_prepare_output(y, (size_t)(j.rows - 1) * y_stride + padded_out);
   }
 
@@ -267,7 +277,8 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
 
   // 5. context = P . V, with P already in the X store
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
-  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_FLAGS, to_x ? NPU_FLAG_TO_X : 0);
+  if (to_x) cfu_op5(0, NPU_FC_XW_BASE, (uint32_t)j.to_x_base);
   cfu_op5(0, NPU_FC_ACCUM, j.keys);
   cfu_op5(0, NPU_FC_W_PTR, j.vt);
   cfu_op5(0, NPU_FC_W_OFF, j.v_offset);
@@ -282,6 +293,10 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   cfu_op5(0, NPU_FC_ACT_MIN, j.out_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.out_max);
   npu_go(0);
+  if (to_x) {
+    cfu_op5(0, NPU_FC_FLAGS, 0);
+    cfu_op5(0, NPU_FC_XW_BASE, 0);
+  }
 
   if (!direct) {
     for (int r = 0; r < j.rows; ++r) {

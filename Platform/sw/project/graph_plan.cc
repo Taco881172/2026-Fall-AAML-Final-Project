@@ -71,6 +71,7 @@ uint8_t ystore_keep_ok[kMaxTensors];   // ADD output followed by MEAN, SQDIFF (r
 uint8_t xstore_ok[kMaxTensors];        // FC output only the next FC's x
 int16_t skip_end_plus1[kMaxTensors];   // RESHAPE/TRANSPOSE output -> chain end
 int16_t merge_end_plus1[kMaxTensors];  // BATCH_MATMUL output -> chain end
+uint8_t merge_to_x_ok[kMaxTensors];    // MergeToXStoreCandidate, by merge_end
 struct Split {
   int16_t end_plus1;
   int16_t bmm_lhs;
@@ -107,6 +108,7 @@ bool ystore_shared = false;            // SetYStoreShared: must reach memory
 NpuFcJob ystore_job;
 bool ystore_x_in_store = false;
 bool ystore_input_in_ddr = false;
+int ystore_x_base = 0;
 int32_t column_sums[gplan::kMaxColumnSums];
 int column_sums_tensor = -1;
 int column_sums_count = 0;
@@ -125,6 +127,8 @@ int ln_chains = 0;
 uint8_t ln_role[kMaxTensors];          // 0, or 1..5
 uint8_t ln_index[kMaxTensors];         // which chain
 uint8_t ln_group_ok[kMaxTensors];      // LnGroupStart, by the first MEAN's output
+uint8_t ln_x_local_ok[kMaxTensors];    // LnXOnlyInGroup, by the first MEAN's output
+uint8_t ln_y_onchip_ok[kMaxTensors];   // LnYOnChipOnly, by the tail's output Y
 void* transposed_ptr[kMaxTensors];
 uint32_t transposed_bytes[kMaxTensors];
 uint8_t transposed_ready[kMaxTensors];
@@ -169,10 +173,13 @@ void Reset() {
   memset(xstore_ok, 0, sizeof(xstore_ok));
   memset(skip_end_plus1, 0, sizeof(skip_end_plus1));
   memset(merge_end_plus1, 0, sizeof(merge_end_plus1));
+  memset(merge_to_x_ok, 0, sizeof(merge_to_x_ok));
   memset(split_role, 0, sizeof(split_role));
   memset(mean_use, 0, sizeof(mean_use));
   memset(ln_role, 0, sizeof(ln_role));
   memset(ln_group_ok, 0, sizeof(ln_group_ok));
+  memset(ln_x_local_ok, 0, sizeof(ln_x_local_ok));
+  memset(ln_y_onchip_ok, 0, sizeof(ln_y_onchip_ok));
   ln_chains = 0;
   memset(transposed_ptr, 0, sizeof(transposed_ptr));
   memset(transposed_bytes, 0, sizeof(transposed_bytes));
@@ -597,6 +604,7 @@ void Finalize(TfLiteContext* context) {
     const gplan::LnChain& ch = ln_chain[chain_index];
     if (ch.r != r || ch.mean != mean || ch.x != x) continue;
     ln_group_ok[mean] = 1;
+    if (consumers[x] == 3) ln_x_local_ok[mean] = 1;
   }
 
   // ---- ADD results a LayerNorm reads from the NPU (rev 12) --------------------
@@ -777,6 +785,287 @@ void Finalize(TfLiteContext* context) {
             : static_cast<int>((needed[y] + last_y - 1) / last_y);
     if (rows_t < 1 || rows_t != rows_y) continue;
     xstore_ok[t] = 1;
+  }
+
+  // ---- LayerNorm outputs Y whose live consumers all read XCopy / ResCopy ----
+  auto op_is_dead = [&](uint32_t idx) -> bool {
+    const tflite::Operator* op = ops->Get(idx);
+    if (op->outputs() == nullptr || op->outputs()->size() == 0) return false;
+    for (uint32_t i = 0; i < op->outputs()->size(); ++i) {
+      const int t = op->outputs()->Get(i);
+      if (!InRange(t) || dead[t] == 0) return false;
+    }
+    return true;
+  };
+  auto weights_zp_zero = [&](int w) -> bool {
+    if (!is_const(w) || !is_int8(w)) return false;
+    const auto* q = graph->tensors()->Get(w)->quantization();
+    if (q == nullptr || q->zero_point() == nullptr ||
+        q->zero_point()->size() == 0) {
+      return false;
+    }
+    for (uint32_t i = 0; i < q->zero_point()->size(); ++i) {
+      if (q->zero_point()->Get(i) != 0) return false;
+    }
+    return true;
+  };
+  for (uint32_t n = 0; n < ops->size(); ++n) {
+    const tflite::Operator* bmm = ops->Get(n);
+    if (code_of(bmm) != tflite::BuiltinOperator_BATCH_MATMUL ||
+        bmm->outputs() == nullptr || bmm->outputs()->size() != 1) {
+      continue;
+    }
+    const int t0 = bmm->outputs()->Get(0);
+    if (!InRange(t0) || merge_end_plus1[t0] <= 0) continue;
+    const int t5 = merge_end_plus1[t0] - 1;
+    if (!InRange(t5) || dead[t5] || consumers[t5] != 1 ||
+        only_consumer[t5] <= static_cast<int>(n)) {
+      continue;
+    }
+    const uint32_t m_fc = static_cast<uint32_t>(only_consumer[t5]);
+    bool intervening_ok = true;
+    for (uint32_t k = n + 1; k < m_fc; ++k) {
+      if (op_is_dead(k)) continue;
+      const tflite::Operator* kop = ops->Get(k);
+      if (kop->outputs() == nullptr || kop->outputs()->size() != 1) {
+        intervening_ok = false;
+        break;
+      }
+      const int kt = kop->outputs()->Get(0);
+      if (!InRange(kt) || skip_end_plus1[kt] != t5 + 1) {
+        intervening_ok = false;
+        break;
+      }
+    }
+    if (!intervening_ok) continue;
+    const tflite::Operator* fc = ops->Get(m_fc);
+    if (code_of(fc) != tflite::BuiltinOperator_FULLY_CONNECTED ||
+        fc->inputs() == nullptr || fc->inputs()->size() < 2 ||
+        fc->outputs() == nullptr || fc->outputs()->size() != 1 ||
+        fc->inputs()->Get(0) != t5) {
+      continue;
+    }
+    bool other_reads_t5 = false;
+    for (uint32_t i = 1; i < fc->inputs()->size(); ++i) {
+      if (fc->inputs()->Get(i) == t5) other_reads_t5 = true;
+    }
+    if (other_reads_t5) continue;
+    const int w_fc = fc->inputs()->Get(1);
+    const int out_fc = fc->outputs()->Get(0);
+    int tot5 = 0, cols5 = 0, tot_w = 0, accum_d = 0, tot_o = 0, out_d = 0;
+    if (!InRange(out_fc) || dead[out_fc] || !is_int8(t5) || !is_int8(out_fc) ||
+        xstore_ok[out_fc] != 0 || split_role[out_fc].end_plus1 != 0 ||
+        !weights_zp_zero(w_fc) || !shape_of(t5, &tot5, &cols5) ||
+        cols5 < 4 || (cols5 & 3) != 0 || cols5 > NPU_FC_MAX_OUTC ||
+        !shape_of(w_fc, &tot_w, &accum_d) || accum_d != cols5 ||
+        !shape_of(out_fc, &tot_o, &out_d) || out_d < 4 || (out_d & 3) != 0 ||
+        out_d > NPU_FC_MAX_ACCUM) {
+      continue;
+    }
+    const int rows5 = tot5 / cols5;
+    const int batches_o = tot_o / out_d;
+    const int rows_o =
+        needed[out_fc] == kAll
+            ? batches_o
+            : static_cast<int>((needed[out_fc] + out_d - 1) / out_d);
+    if (rows5 < 1 || rows5 > NPU_FC_MAX_ROWS || rows_o < 1 || rows_o > rows5) {
+      continue;
+    }
+    merge_to_x_ok[t5] = 1;
+  }
+
+  for (int ci = 0; ci < ln_chains; ++ci) {
+    const int y = ln_chain[ci].y;
+    if (!InRange(y) || dead[y] || consumers[y] == 0xFFFF ||
+        producer_plus1[y] <= 0) {
+      continue;
+    }
+    const uint32_t n_ln = static_cast<uint32_t>(producer_plus1[y] - 1);
+    int total_y = 0, cols_y = 0;
+    if (!shape_of(y, &total_y, &cols_y) || cols_y < 4 || (cols_y & 3) != 0 ||
+        cols_y > NPU_FC_MAX_OUTC || cols_y > NPU_EW_MAX_COLS) {
+      continue;
+    }
+    const int batches_y = total_y / cols_y;
+    const int rows_y =
+        needed[y] == kAll
+            ? batches_y
+            : static_cast<int>((needed[y] + cols_y - 1) / cols_y);
+    if (rows_y < 1 || rows_y > NPU_FC_MAX_ROWS) continue;
+
+    auto is_kind_x = [&](uint32_t m, bool* keeps_xcopy) -> bool {
+      *keeps_xcopy = false;
+      const tflite::Operator* op = ops->Get(m);
+      if (code_of(op) != tflite::BuiltinOperator_FULLY_CONNECTED ||
+          op->inputs() == nullptr || op->inputs()->size() < 2 ||
+          op->outputs() == nullptr || op->outputs()->size() != 1) {
+        return false;
+      }
+      if (op->inputs()->Get(0) != y) return false;
+      for (uint32_t i = 1; i < op->inputs()->size(); ++i) {
+        if (op->inputs()->Get(i) == y) return false;
+      }
+      const int w = op->inputs()->Get(1);
+      const int out = op->outputs()->Get(0);
+      if (!InRange(out) || !is_int8(out) || !weights_zp_zero(w)) return false;
+      int total_w = 0, accum_d = 0, total_o = 0, out_d = 0;
+      if (!shape_of(w, &total_w, &accum_d) ||
+          !shape_of(out, &total_o, &out_d) || accum_d != cols_y || out_d < 4 ||
+          (out_d & 3) != 0 || out_d > NPU_FC_MAX_ACCUM) {
+        return false;
+      }
+      const int batches_o = total_o / out_d;
+      const int rows_o =
+          needed[out] == kAll
+              ? batches_o
+              : static_cast<int>((needed[out] + out_d - 1) / out_d);
+      if (rows_o < 1 || rows_o > rows_y) return false;
+      if (split_role[out].end_plus1 != 0) {
+        const Split& sp = split_role[out];
+        if (rows_o != batches_o || sp.heads * sp.depth != out_d ||
+            sp.depth < 4 || (sp.depth & 3) != 0 ||
+            sp.depth > NPU_FC_MAX_OUTC || ((batches_o * sp.depth) & 3) != 0) {
+          return false;
+        }
+        *keeps_xcopy = true;
+        return true;
+      }
+      if (xstore_ok[out]) {
+        const int blocks = (out_d + NPU_FC_MAX_OUTC - 1) / NPU_FC_MAX_OUTC;
+        return blocks - 1 == NPU_LN_X_BLOCK;
+      }
+      if (ystore_ok[out]) {
+        return false;  // SetYStoreDeferred expects x at word 0, not X_BASE
+      }
+      *keeps_xcopy = true;
+      return true;
+    };
+
+    bool all_ok = true;
+    int live_readers = 0;
+    for (uint32_t m = 0; m < ops->size() && all_ok; ++m) {
+      if (op_is_dead(m)) continue;
+      const tflite::Operator* op = ops->Get(m);
+      if (op->inputs() == nullptr) continue;
+      bool reads_y = false;
+      for (uint32_t i = 0; i < op->inputs()->size(); ++i) {
+        if (op->inputs()->Get(i) == y) reads_y = true;
+      }
+      if (!reads_y) continue;
+      if (m <= n_ln) {
+        all_ok = false;
+        break;
+      }
+      ++live_readers;
+      bool keeps_dummy = false;
+      if (is_kind_x(m, &keeps_dummy)) {
+        // Every live op in (n_ln, m) must leave XCopy valid.
+        for (uint32_t k = n_ln + 1; k < m && all_ok; ++k) {
+          if (op_is_dead(k)) continue;
+          bool keeps = false;
+          if (is_kind_x(k, &keeps) && keeps) continue;
+          const tflite::Operator* ok_op = ops->Get(k);
+          if (ok_op->outputs() == nullptr || ok_op->outputs()->size() != 1) {
+            all_ok = false;
+            break;
+          }
+          const int kt = ok_op->outputs()->Get(0);
+          if (!InRange(kt)) {
+            all_ok = false;
+            break;
+          }
+          if (skip_end_plus1[kt] != 0 ||
+              chain_role[kt] != gplan::kChainNone ||
+              uniform_set[kt] != 0 ||
+              code_of(ok_op) == tflite::BuiltinOperator_SOFTMAX) {
+            continue;
+          }
+          const tflite::BuiltinOperator kc = code_of(ok_op);
+          bool ew_never_npu = false;
+          if ((kc == tflite::BuiltinOperator_ADD ||
+               kc == tflite::BuiltinOperator_SUB ||
+               kc == tflite::BuiltinOperator_MUL ||
+               kc == tflite::BuiltinOperator_SQUARED_DIFFERENCE) &&
+              ln_role[kt] != 5 && ok_op->inputs() != nullptr &&
+              ok_op->inputs()->size() == 2) {
+            const int i0 = ok_op->inputs()->Get(0);
+            const int i1 = ok_op->inputs()->Get(1);
+            const bool resadd_cand =
+                kc == tflite::BuiltinOperator_ADD &&
+                ((InRange(i0) && ystore_ok[i0] != 0) ||
+                 (InRange(i1) && ystore_ok[i1] != 0));
+            int tot_k = 0, cols_k = 0, t0 = 0, c0 = 0, t1 = 0, c1 = 0;
+            if (!resadd_cand && shape_of(kt, &tot_k, &cols_k) &&
+                ((cols_k & 3) != 0 || cols_k < 4 ||
+                 cols_k > NPU_EW_MAX_COLS ||
+                 (tot_k / cols_k) > NPU_EW_MAX_ROWS ||
+                 (shape_of(i0, &t0, &c0) && t0 == 1) ||
+                 (shape_of(i1, &t1, &c1) && t1 == 1))) {
+              ew_never_npu = true;
+            }
+          }
+          if (!ew_never_npu) {
+            all_ok = false;
+          }
+        }
+        continue;
+      }
+      // Kind R: residual ADD immediately following a ystore_ok FC.
+      if (code_of(op) == tflite::BuiltinOperator_ADD && m > n_ln + 1 &&
+          op->inputs()->size() == 2 && op->outputs() != nullptr &&
+          op->outputs()->size() == 1) {
+        const int a0 = op->inputs()->Get(0), a1 = op->inputs()->Get(1);
+        const int out_add = op->outputs()->Get(0);
+        const int fc_t = (a0 == y) ? a1 : a0;
+        const tflite::Operator* prev_fc = ops->Get(m - 1);
+        int tot_add = 0, cols_add = 0;
+        if ((a0 == y) != (a1 == y) && InRange(fc_t) && InRange(out_add) &&
+            ystore_ok[fc_t] != 0 &&
+            code_of(prev_fc) == tflite::BuiltinOperator_FULLY_CONNECTED &&
+            prev_fc->outputs() != nullptr && prev_fc->outputs()->size() == 1 &&
+            prev_fc->outputs()->Get(0) == fc_t &&
+            prev_fc->inputs() != nullptr && prev_fc->inputs()->size() >= 2 &&
+            weights_zp_zero(prev_fc->inputs()->Get(1)) &&
+            shape_of(out_add, &tot_add, &cols_add) && cols_add == cols_y) {
+          int tot_fw = 0, acc_fw = 0;
+          const int batches_add = tot_add / cols_add;
+          const int rows_add =
+              needed[out_add] == kAll
+                  ? batches_add
+                  : static_cast<int>((needed[out_add] + cols_add - 1) /
+                                     cols_add);
+          if (shape_of(prev_fc->inputs()->Get(1), &tot_fw, &acc_fw) &&
+              acc_fw >= 4 && (acc_fw & 3) == 0 && acc_fw <= NPU_FC_MAX_ACCUM &&
+              rows_add >= 1 && rows_add <= rows_y) {
+            // No live op in (n_ln, m) may write rmem (OP_LNTAIL or OP_YLOAD).
+            for (uint32_t k = n_ln + 1; k < m && all_ok; ++k) {
+              if (op_is_dead(k)) continue;
+              const tflite::Operator* ok_op = ops->Get(k);
+              if (ok_op->outputs() == nullptr ||
+                  ok_op->outputs()->size() != 1) {
+                all_ok = false;
+                break;
+              }
+              const int kt = ok_op->outputs()->Get(0);
+              bool maybe_yload = false;
+              if (code_of(ok_op) == tflite::BuiltinOperator_ADD &&
+                  ok_op->inputs() != nullptr && ok_op->inputs()->size() == 2) {
+                const int i0 = ok_op->inputs()->Get(0);
+                const int i1 = ok_op->inputs()->Get(1);
+                maybe_yload = (InRange(i0) && ystore_ok[i0] != 0) ||
+                              (InRange(i1) && ystore_ok[i1] != 0);
+              }
+              if (!InRange(kt) || ln_role[kt] == 5 || maybe_yload) {
+                all_ok = false;
+              }
+            }
+            continue;
+          }
+        }
+      }
+      all_ok = false;
+    }
+    if (all_ok && live_readers > 0) ln_y_onchip_ok[y] = 1;
   }
 
   usable = true;
@@ -1046,17 +1335,20 @@ void YStoreWritten(int tensor) {
   in_ddr_bytes[tensor] = written;
 }
 void SetYStoreDeferred(int tensor, const NpuFcJob& job, bool x_in_store,
-                       bool input_in_ddr) {
+                       bool input_in_ddr, int x_base) {
   SetYStore(tensor, job.rows, job.out_depth);
   ystore_deferred = true;
   ystore_job = job;
   ystore_x_in_store = x_in_store;
   ystore_input_in_ddr = input_in_ddr;
+  ystore_x_base = x_in_store ? x_base : 0;
 }
-const NpuFcJob* YStoreDeferred(bool* x_in_store, bool* input_in_ddr) {
+const NpuFcJob* YStoreDeferred(bool* x_in_store, bool* input_in_ddr,
+                               int* x_base) {
   if (ystore_tensor < 0 || !ystore_deferred) return nullptr;
   *x_in_store = ystore_x_in_store;
   *input_in_ddr = ystore_input_in_ddr;
+  if (x_base != nullptr) *x_base = ystore_x_base;
   return &ystore_job;
 }
 void RunYStoreDeferred() {
@@ -1067,7 +1359,7 @@ void RunYStoreDeferred() {
   if (ystore_input_in_ddr && !ystore_x_in_store) {
     npu_promise_in_ddr(ystore_job.input);
   }
-  npu_fc_run(ystore_job, /*keep_y=*/true, ystore_x_in_store);
+  npu_fc_run(ystore_job, /*keep_y=*/true, ystore_x_in_store, ystore_x_base);
 #endif
 }
 int YStoreTensor() { return ystore_tensor; }
@@ -1185,7 +1477,7 @@ void FlushYStore(int tensor, const TfLiteEvalTensor* eval) {
     if (ystore_input_in_ddr && !ystore_x_in_store) {
       npu_promise_in_ddr(job.input);
     }
-    npu_fc_run(job, /*keep_y=*/false, ystore_x_in_store);
+    npu_fc_run(job, /*keep_y=*/false, ystore_x_in_store, ystore_x_base);
     virtual_now[tensor] = 0;
     in_ddr_bytes[tensor] =
         static_cast<uint32_t>(job.rows) * static_cast<uint32_t>(job.out_depth);
@@ -1360,6 +1652,11 @@ int MergeEndOf(TfLiteContext* context, int bmm_output) {
   return merge_end_plus1[bmm_output] - 1;
 }
 
+bool MergeToXStoreCandidate(TfLiteContext* context, int merge_end) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(merge_end) && merge_to_x_ok[merge_end] != 0;
+}
+
 int ChainEndOf(TfLiteContext* context, int tensor) {
   if (!finalized) Finalize(context);
   if (!usable || !InRange(tensor)) return -1;
@@ -1381,6 +1678,16 @@ int8_t* SlotBuffer(int slot, size_t bytes) {
 bool LnGroupStart(TfLiteContext* context, int mean_tensor) {
   if (!finalized) Finalize(context);
   return usable && InRange(mean_tensor) && ln_group_ok[mean_tensor] != 0;
+}
+
+bool LnXOnlyInGroup(TfLiteContext* context, int mean_tensor) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(mean_tensor) && ln_x_local_ok[mean_tensor] != 0;
+}
+
+bool LnYOnChipOnly(TfLiteContext* context, int y_tensor) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(y_tensor) && ln_y_onchip_ok[y_tensor] != 0;
 }
 
 int LnRoleOf(TfLiteContext* context, int tensor, LnChain* chain) {

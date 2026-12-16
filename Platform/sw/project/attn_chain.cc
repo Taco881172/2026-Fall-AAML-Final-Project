@@ -58,6 +58,8 @@ struct State {
   int exec_head;
   int8_t* merged;
   int merged_stride;
+  size_t merged_bytes;
+  bool to_x_store;
 };
 
 State st = {};
@@ -102,6 +104,7 @@ const uint32_t* DegenerateTable(const SoftmaxTables* t, int keys) {
 }
 int forced_fallback = 0;
 bool last_exec_merged = false;
+bool last_exec_xstore = false;
 
 // CachedStep / StoreStep (attn_chain.h).
 struct StepEntry {
@@ -280,18 +283,25 @@ void WarmSoftmax(const tflite::SoftmaxParams& params, int keys) {
   DegenerateTable(TablesFor(params), keys);
 }
 
-void BeginExec(int8_t* merged, int merged_stride, size_t merged_bytes) {
+void BeginExec(int8_t* merged, int merged_stride, size_t merged_bytes,
+               bool to_x_store) {
   st.executing = true;
   st.exec_ok = true;
   st.exec_head = 0;
   st.merged = merged;
   st.merged_stride = merged_stride;
+  st.merged_bytes = merged_bytes;
+  st.to_x_store = (NPU_REV >= 15) && to_x_store && (merged != nullptr);
   last_exec_merged = false;
+  last_exec_xstore = false;
   // The NPU writes it directly: the D-cache must not hold any of it.
-  if (merged != nullptr) npu_prepare_output(merged, merged_bytes);
+  if (merged != nullptr && !st.to_x_store) {
+    npu_prepare_output(merged, merged_bytes);
+  }
 }
 bool Executing() { return st.executing; }
 bool ExecWasMerged() { return last_exec_merged; }
+bool ExecInXStore() { return last_exec_xstore; }
 
 bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,
               int32_t p_offset, int32_t v_offset, int32_t out_multiplier,
@@ -332,12 +342,24 @@ bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,
   j.out = out;
   if (st.exec_head == 0 && st.merged != nullptr &&
       ((v_rows & 3) != 0 || st.heads * v_rows != st.merged_stride)) {
+    if (st.to_x_store) st.to_x_store = false;
     st.merged = nullptr;  // shapes the interleaved layout does not cover
+  }
+  if (st.exec_head == 0 && st.to_x_store) {
+    const int padded_keys = (keys + 3) & ~3;
+    if (kAttnXStoreBase < padded_keys / 4 ||
+        kAttnXStoreBase + st.merged_stride / 4 > NPU_FC_MAX_ACCUM / 4) {
+      st.to_x_store = false;
+      npu_prepare_output(st.merged, st.merged_bytes);
+    }
   }
   if (st.merged != nullptr) {
     j.out = st.merged + st.exec_head * v_rows;
     j.out_stride = st.merged_stride;
     j.output_prepared = true;
+    if (st.to_x_store) {
+      j.to_x_base = kAttnXStoreBase + st.exec_head * (v_rows / 4);
+    }
   }
   if (m.rows != rows || m.w_rows != keys || !NpuAttnSupported(j)) {
     st.exec_ok = false;
@@ -353,6 +375,7 @@ bool EndExec() {
   st.executing = false;
   const bool ok = st.exec_ok && st.exec_head == st.heads;
   last_exec_merged = ok && st.merged != nullptr;
+  last_exec_xstore = last_exec_merged && st.to_x_store;
   if (ok) Reset();
   return ok;
 }

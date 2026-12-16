@@ -473,8 +473,11 @@ inline bool Run(const gplan::LnChain& c, int rows,
 // full：rows 是全部的列；mean_use：Y 之後有 MEAN 要用列總和。
 // What follows the job in Finish(): where Y is now.
 inline void Finished(const gplan::LnChain& c, int rows, bool full,
-                     bool mean_use, bool to_x, int out_index) {
-  if (full) {
+                     bool mean_use, bool to_x, int out_index,
+                     bool keep_y_out = false) {
+  if (keep_y_out) {
+    gplan::SetVirtual(out_index);
+  } else if (full) {
     gplan::SetInDdr(out_index);
   } else {
     gplan::SetInDdrPrefix(
@@ -495,13 +498,16 @@ inline void Finished(const gplan::LnChain& c, int rows, bool full,
 // (fast_node.h, the LayerNorm group): the same job, the same bookkeeping,
 // without n1..n4 having recorded anything this time.
 inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
-                      bool full, bool mean_use, int out_index) {
+                      bool full, bool mean_use, int out_index,
+                      bool x_in_ystore = false, bool keep_y_out = false) {
   gplan::ClearRowSums(out_index);
   gplan::SetPeriod(out_index, 0);
   NpuPromiseScope promises;
   const size_t x_bytes =
       static_cast<size_t>(job.rows) * static_cast<size_t>(job.cols);
-  if (gplan::InDdrPrefix(c.x, x_bytes)) npu_promise_in_ddr(job.x);
+  if (!x_in_ystore && gplan::InDdrPrefix(c.x, x_bytes)) {
+    npu_promise_in_ddr(job.x);
+  }
   if (gplan::InDdrPrefix(c.mean, static_cast<size_t>(job.rows))) {
     npu_promise_in_ddr(job.mean);
   }
@@ -511,8 +517,9 @@ inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
   const bool to_x = gplan::XStoreTensor() < 0 &&
                     gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr &&
                     npu_lntail_to_x_supported(job);
-  npu_lntail_run(job, to_x);
-  Finished(c, job.rows, full, mean_use, to_x, out_index);
+  const bool keep_out = (NPU_REV >= 14) && keep_y_out && to_x;
+  npu_lntail_run(job, to_x, (NPU_REV >= 14) && x_in_ystore, keep_out);
+  Finished(c, job.rows, full, mean_use, to_x, out_index, keep_out);
 }
 
 inline void Finish(const gplan::LnChain& c, int rows, bool full, bool mean_use,

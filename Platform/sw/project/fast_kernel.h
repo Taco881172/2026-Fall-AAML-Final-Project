@@ -282,14 +282,14 @@ inline int ForcedResAddFallback() {
 // False = nothing was done.
 inline bool TryNpuFcResAdd(const fastops::MulOp&, const NpuFcJob&, bool, bool,
                            bool, const int8_t*, int8_t*, int, int, int, int,
-                           int, bool) {
+                           int, bool, int = 0) {
   return false;
 }
 inline bool TryNpuFcResAdd(const fastops::AddLike& f, const NpuFcJob& fc,
                            bool x_in_store, bool input_in_ddr, bool fc_first,
                            const int8_t* res, int8_t* out, int rows, int cols,
                            int out_index, int mean_use, int res_index,
-                           bool keep_candidate) {
+                           bool keep_candidate, int x_base = 0) {
   if (ForcedResAddFallback() != 0) return false;
   if (f.combine != fastops::kAdd || fc.rows != rows ||
       fc.out_depth != cols || !npu_fc_resadd_supported(fc, res, out)) {
@@ -315,7 +315,7 @@ inline bool TryNpuFcResAdd(const fastops::AddLike& f, const NpuFcJob& fc,
   const bool res_in_store = gplan::ResCopy(res_index, rows, cols);
   npu_fc_run_resadd(fc, x_in_store, res, fc_first ? f.t.t1 : f.t.t2,
                     fc_first ? f.t.t2 : f.t.t1, add, out, sums_only || keep_y,
-                    res_in_store);
+                    res_in_store, x_base);
   if (!res_in_store) gplan::SetResCopy(res_index, rows, cols);  // just loaded
   if (sums) gplan::SetRowSumsInNpu(out_index, rows, cols);
   if (sums_only) gplan::SetVirtual(out_index);
@@ -338,7 +338,8 @@ template <typename F>
 inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
                            const TfLiteEvalTensor* in1,
                            const TfLiteEvalTensor* in2, int8_t* out, const F& f,
-                           int out_index, int mean_use) {
+                           int out_index, int mean_use,
+                           bool keep_candidate = false) {
   const gplan::RowSource* s1 = gplan::RowSourceOf(t1);
   const gplan::RowSource* s2 = gplan::RowSourceOf(t2);
   if ((s1 == nullptr) == (s2 == nullptr)) return false;  // none, or both
@@ -378,13 +379,21 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
     return false;
   }
   const bool sums = NPU_REV >= 2 && mean_use != 0 && rows <= gplan::kMaxRowSums;
+  const bool keep_y = NPU_REV >= 16 && sums && rows <= NPU_EW_MAX_ROWS &&
+                      keep_candidate && ForcedResAddFallback() != 2;
+  job.sums_only = keep_y;
   int32_t* row_sums = gplan::RowSumBuffer();
   // The cache, once for everything the NPU will read and write. (The table
   // is model data: the CPU never writes it.)
   if (other_full && !gplan::InDdrPrefix(t_other, cols * static_cast<size_t>(rows))) {
     npu_clean_range(other, cols * static_cast<size_t>(rows));
   }
-  npu_prepare_output(out, cols * static_cast<size_t>(rows));
+  if (!keep_y) npu_prepare_output(out, cols * static_cast<size_t>(rows));
+  NpuPromiseScope promises;
+  if (other_full && gplan::InDdrPrefix(t_other, cols * static_cast<size_t>(rows))) {
+    npu_promise_in_ddr(other);
+  }
+  npu_promise_in_ddr(row0);
   for (int r = 0; r < rows; ++r) {
     const int8_t* row = src->table + static_cast<size_t>(src->index[r]) * cols;
     const int8_t* other_row = other_full ? other + static_cast<size_t>(r) * cols
@@ -393,13 +402,24 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
     job.in2 = s1 != nullptr ? other_row : row;
     job.out = out + static_cast<size_t>(r) * cols;
     if (r == 0) {
+      if (keep_y) cfu_op5(0, NPU_FC_EW_RBASE, 0);
       npu_ew_run(job);
+      if (keep_y && rows > 1) cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
     } else {
+      if (keep_y) cfu_op5(0, NPU_FC_EW_RBASE, (uint32_t)r);
       npu_ew_rerun(job);
     }
-    if (sums) npu_read_rowsums(1, row_sums + r);
+    if (sums && !keep_y) npu_read_rowsums(1, row_sums + r);
   }
-  if (sums) gplan::SetRowSums(out_index, rows, g.cols);
+  if (keep_y) {
+    if (rows > 1) cfu_op5(0, NPU_FC_FLAGS, 0);
+    cfu_op5(0, NPU_FC_EW_RBASE, 0);
+    gplan::SetRowSumsInNpu(out_index, rows, g.cols);
+    gplan::SetVirtual(out_index);
+    gplan::SetYStoreShared(out_index, rows, g.cols);
+  } else if (sums) {
+    gplan::SetRowSums(out_index, rows, g.cols);
+  }
   return true;
 }
 #endif  // NPU_ENABLE
@@ -434,11 +454,14 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
   if (!uniform1 && !uniform2 &&
       (gplan::RowSourceOf(t1) != nullptr || gplan::RowSourceOf(t2) != nullptr) &&
       TryNpuGathered(g, rows, t1, t2, in1, in2, out->data.int8, f, out_index,
-                     gplan::MeanUse(context, out_index))) {
-    if (rows == g.rows) {
-      gplan::SetInDdr(out_index);
-    } else {
-      gplan::SetInDdrPrefix(out_index, static_cast<uint32_t>(rows) * cols);
+                     gplan::MeanUse(context, out_index),
+                     gplan::YStoreKeepCandidate(context, out_index))) {
+    if (!gplan::IsVirtual(out_index)) {
+      if (rows == g.rows) {
+        gplan::SetInDdr(out_index);
+      } else {
+        gplan::SetInDdrPrefix(out_index, static_cast<uint32_t>(rows) * cols);
+      }
     }
     return true;
   }
@@ -469,16 +492,19 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
       // run it with this ADD in its epilogue. Otherwise it runs now, into
       // the Y store, and the ADD reads it there as before.
       bool x_in_store = false, input_in_ddr = false;
-      const NpuFcJob* fc = gplan::YStoreTensor() == ys
-                               ? gplan::YStoreDeferred(&x_in_store, &input_in_ddr)
-                               : nullptr;
+      int x_base = 0;
+      const NpuFcJob* fc =
+          gplan::YStoreTensor() == ys
+              ? gplan::YStoreDeferred(&x_in_store, &input_in_ddr, &x_base)
+              : nullptr;
       if (fc != nullptr && other_kind == fastops::kFull && rows <= g.rows) {
         NpuPromiseScope promises;
         if (gplan::InDdrPrefix(t_other, other_bytes)) npu_promise_in_ddr(other);
         if (TryNpuFcResAdd(f, *fc, x_in_store, input_in_ddr, s1, other,
                            out->data.int8, rows, g.cols, out_index,
                            gplan::MeanUse(context, out_index), t_other,
-                           gplan::YStoreKeepCandidate(context, out_index))) {
+                           gplan::YStoreKeepCandidate(context, out_index),
+                           x_base)) {
           // (with keep_y the result is the Y store tensor now: ys is gone)
           if (gplan::YStoreTensor() == ys) gplan::ConsumeYStore(ys);
           if (!gplan::IsVirtual(out_index)) {

@@ -414,6 +414,36 @@ int NpuFcSelfTest(int count) {
       for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
         if (*p != 0x5A && what == nullptr) what = "sums-only run wrote memory";
       }
+#if NPU_REV >= 16
+      if (what == nullptr) {
+        const int32_t p_term = (int32_t)(Rng() % 511u) - 255;
+        const int32_t v_term = (int32_t)(Rng() % 65535u) - 32767;
+        const int32_t cmult = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+        const int cshift = -(int)(Rng() % 20u);
+        const int32_t coff = (int32_t)(Rng() % 256u) - 128;
+        if (npu_csreq_supported(j.out_depth, p_term, v_term, cmult, cshift,
+                                coff, -128, 127, y)) {
+          memset(pool_y, 0x5A, sizeof(pool_y));
+          npu_csreq_run(j.out_depth, p_term, v_term, cmult, cshift, coff, -128,
+                        127, y);
+          for (int c = 0; c < j.out_depth && what == nullptr; ++c) {
+            int32_t prod = (col_sums[c] + v_term) * p_term;
+            int32_t qv =
+                tflite::MultiplyByQuantizedMultiplier(prod, cmult, cshift) +
+                coff;
+            if (qv < -128) qv = -128;
+            if (qv > 127) qv = 127;
+            if (y[c] != (int8_t)qv) what = "OP_CSREQ output";
+          }
+          for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+            if ((p < y || p >= y + j.out_depth) && *p != 0x5A &&
+                what == nullptr) {
+              what = "OP_CSREQ wrote outside output";
+            }
+          }
+        }
+      }
+#endif
     }
     // head by head, plain and transposed
     static const int kHeads[] = {8, 4, 2, 1};
@@ -962,6 +992,65 @@ int NpuAttnSelfTest(int count) {
              first % j.v_rows, first < n ? want[first] : 0,
              first < n ? y[first] : 0);
     }
+#if NPU_REV >= 15
+    // Direct P.V into X store at to_x_base (0 DDR writes), verified by a
+    // downstream FULLY_CONNECTED reading x from X_BASE = to_x_base.
+    if (!bad && (j.v_rows & 3) == 0 && (t & 1) == 0) {
+      NpuAttnJob jx = j;
+      jx.to_x_base = 128 + 4 * (int)(Rng() % 16u);
+      if (NpuAttnSupported(jx)) {
+        memset(pool_y, 0x5A, sizeof(pool_y));
+        NpuAttnRun(jx, false);
+        for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+          if (*p != 0x5A) bad = 3;
+        }
+        static int8_t fc_w[16 * 128] __attribute__((aligned(32)));
+        static int32_t fc_b[16] __attribute__((aligned(32)));
+        static int8_t fc_y[125 * 16] __attribute__((aligned(32)));
+        const int outc = 8;
+        for (int i = 0; i < outc * j.v_rows; ++i) fc_w[i] = (int8_t)Rng();
+        for (int i = 0; i < outc; ++i) fc_b[i] = (int32_t)(Rng() % 4096u) - 2048;
+        NpuFcJob fj;
+        fj.input = want;
+        fj.filter = fc_w;
+        fj.bias = fc_b;
+        fj.output = fc_y;
+        fj.rows = j.rows;
+        fj.accum_depth = j.v_rows;
+        fj.out_depth = outc;
+        fj.input_offset = (int32_t)(Rng() % 257u) - 128;
+        fj.output_multiplier = 0x40000000;
+        fj.output_shift = -7;
+        fj.output_offset = (int32_t)(Rng() % 257u) - 128;
+        fj.activation_min = -128;
+        fj.activation_max = 127;
+        npu_clean_range(fc_w, (size_t)outc * j.v_rows);
+        npu_clean_range(fc_b, sizeof(int32_t) * outc);
+        npu_fc_run(fj, /*keep_y=*/false, /*x_in_store=*/true, jx.to_x_base);
+        for (int r = 0; r < j.rows && !bad; ++r) {
+          for (int c = 0; c < outc; ++c) {
+            int32_t acc = fc_b[c];
+            for (int d = 0; d < j.v_rows; ++d) {
+              acc += fc_w[c * j.v_rows + d] *
+                     ((int32_t)want[r * j.v_rows + d] + fj.input_offset);
+            }
+            int32_t v = tflite::MultiplyByQuantizedMultiplier(
+                            acc, fj.output_multiplier, fj.output_shift) +
+                        fj.output_offset;
+            if (v < -128) v = -128;
+            if (v > 127) v = 127;
+            if (fc_y[r * outc + c] != (int8_t)v) bad = 4;
+          }
+        }
+        if (bad) {
+          ++fail;
+          printf("selftest-attn to_x_base FAIL (%d): rows=%d keys=%d v_rows=%d "
+                 "base=%d\n",
+                 bad, j.rows, j.keys, j.v_rows, jx.to_x_base);
+        }
+      }
+    }
+#endif
   }
   printf("[cosim] selftest-attn: %d heads, %s (%llu NPU cycles, %llu "
          "instructions)\n",
@@ -1246,6 +1335,119 @@ int NpuLnTailSelfTest(int count) {
       }
     }
 #endif
+#if NPU_REV >= 14
+    // rev 14 closed-loop LayerNorm test: load x into Y store, run SQDIFF with
+    // store_keep (half forcing f_tbl even when cols <= 256 so SmallJobs /
+    // netlist_replay exercises f_tbl_keep), then run OP_LNTAIL with
+    // x_in_ystore=true (and half with keep_y_out=true) while j.x points to
+    // poisoned bytes.
+    if (what == nullptr && cols <= NPU_FC_MAX_OUTC) {
+      static int8_t poison_x[125 * 512 + 64] __attribute__((aligned(32)));
+      static int32_t sq_t1[256] __attribute__((aligned(32)));
+      static int32_t sq_t2[256] __attribute__((aligned(32)));
+      for (int i = 0; i < n; ++i) poison_x[i] = (int8_t)(x[i] ^ 0x7F);
+      // 1) Load x into Y store (via element-wise MUL by 64, keep_y):
+      NpuEwJob ld = {};
+      static int8_t c64[NPU_EW_MAX_COLS] __attribute__((aligned(32)));
+      for (int c = 0; c < cols; ++c) c64[c] = 64;
+      ld.op = NPU_OP_MUL;
+      ld.in1 = x;
+      ld.kind1 = 1;
+      ld.in2 = c64;
+      ld.kind2 = 3;
+      ld.out = y;
+      ld.rows = rows;
+      ld.cols = cols;
+      ld.output_multiplier = 1 << 30;
+      ld.output_shift = -5;
+      ld.activation_min = -128;
+      ld.activation_max = 127;
+      ld.sums_only = true;
+      npu_ew_run(ld);
+
+      // 2) SQDIFF with store_keep (must NOT touch pool_y, must leave x in Y store):
+      tflite::ArithmeticParams sqp = {};
+      sqp.left_shift = 7;
+      sqp.input1_offset = (int32_t)(Rng() % 257u) - 128;
+      sqp.input2_offset = (int32_t)(Rng() % 257u) - 128;
+      sqp.input1_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      sqp.input2_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      sqp.input1_shift = -(int)(Rng() % 3u);
+      sqp.input2_shift = -(int)(Rng() % 3u);
+      sqp.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      sqp.output_shift = -(int)(Rng() % 18u);
+      sqp.output_offset = (int32_t)(Rng() % 256u) - 128;
+      sqp.quantized_activation_min = -128;
+      sqp.quantized_activation_max = 127;
+      fastops::ScaleTables sq_tabs;
+      fastops::BuildScaleTables(sqp, &sq_tabs);
+      memcpy(sq_t1, sq_tabs.t1, sizeof(sq_t1));
+      memcpy(sq_t2, sq_tabs.t2, sizeof(sq_t2));
+      const fastops::AddLike sq_fn = {sqp, sq_tabs, fastops::kSquaredDifference};
+
+      NpuEwJob sqj = {};
+      sqj.op = NPU_OP_SQDIFF;
+      sqj.in1 = nullptr;
+      sqj.kind1 = 1;
+      sqj.in2 = mean;
+      sqj.kind2 = 2;
+      sqj.out = y;
+      sqj.rows = rows;
+      sqj.cols = cols;
+      sqj.table1 = sq_t1;
+      sqj.table2 = sq_t2;
+      sqj.output_multiplier = sqp.output_multiplier;
+      sqj.output_shift = sqp.output_shift;
+      sqj.output_offset = sqp.output_offset;
+      sqj.activation_min = -128;
+      sqj.activation_max = 127;
+      sqj.sums_only = true;
+      sqj.store_operand = 1;
+      sqj.store_keep = true;
+      sqj.force_tbl = (Rng() & 1u) != 0;
+      memset(pool_y, 0x5A, sizeof(pool_y));
+      npu_ew_run(sqj);
+      for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y) && what == nullptr; ++q) {
+        if (*q != 0x5A) what = "rev14 store_keep SQDIFF wrote DDR";
+      }
+      int32_t sq_sums[125] = {0};
+      npu_read_rowsums(rows, sq_sums);
+      for (int rr = 0; rr < rows && what == nullptr; ++rr) {
+        int32_t ws = 0;
+        for (int c = 0; c < cols; ++c) {
+          ws += sq_fn(x[rr * cols + c], mean[rr]);
+        }
+        if (ws != sq_sums[rr]) what = "rev14 store_keep SQDIFF row sums";
+      }
+
+      // 3) OP_LNTAIL reading x straight from Y store, half with keep_y_out:
+      if (what == nullptr) {
+        const bool keep_out = (Rng() & 1u) != 0;
+        NpuLnTailJob j14 = j;
+        j14.x = poison_x;
+        memset(pool_y, 0x5A, sizeof(pool_y));
+        npu_lntail_run(j14, /*to_x=*/true, /*x_in_ystore=*/true, keep_out);
+        if (keep_out) {
+          for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y) && what == nullptr; ++q) {
+            if (*q != 0x5A) what = "rev14 keep_y_out LNTAIL wrote DDR";
+          }
+        } else {
+          if (memcmp(y, want, (size_t)n) != 0) what = "rev14 x_in_ystore LNTAIL wrong value";
+        }
+        if (what == nullptr) {
+          static int8_t fwant14[125 * 32];
+          fc_ref(want, fwant14);
+          fj.input = nullptr;
+          fj.output = fy;
+          memset(fy, 0x5A, sizeof(fy));
+          npu_fc_run(fj, false, true, NPU_LN_X_BASE);
+          if (memcmp(fy, fwant14, (size_t)rows * fc_out) != 0) {
+            what = "rev14 FC from X store after on-chip LNTAIL";
+          }
+        }
+      }
+    }
+#endif
     if (what != nullptr) {
       ++fail;
       int first = 0;
@@ -1512,6 +1714,43 @@ int NpuEwSelfTest(int count) {
         if (s != sums[r]) what = pass ? "row sums (sums only)" : "row sums";
       }
     }
+#if NPU_REV >= 16
+    if (what == nullptr && kinds[0] == 1 && kinds[1] == 1 && rows <= 16) {
+      NpuEwJob jr = j;
+      jr.rows = 1;
+      jr.sums_only = true;
+      memset(pool_y, 0x5A, sizeof(pool_y));
+      for (int r = 0; r < rows; ++r) {
+        jr.in1 = a + (size_t)r * cols;
+        jr.in2 = b + (size_t)r * cols;
+        jr.out = y + (size_t)r * cols;
+        if (r == 0) {
+          cfu_op5(0, NPU_FC_EW_RBASE, 0);
+          npu_ew_run(jr);
+          if (rows > 1) cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
+        } else {
+          cfu_op5(0, NPU_FC_EW_RBASE, (uint32_t)r);
+          npu_ew_rerun(jr);
+        }
+      }
+      if (rows > 1) cfu_op5(0, NPU_FC_FLAGS, 0);
+      cfu_op5(0, NPU_FC_EW_RBASE, 0);
+      for (int8_t* q = pool_y; q < pool_y + sizeof(pool_y); ++q) {
+        if (*q != 0x5A && what == nullptr) what = "EW_RBASE keep_y wrote DDR";
+      }
+      memset(sums, 0, sizeof(sums));
+      npu_read_rowsums(rows, sums);
+      for (int r = 0; r < rows && what == nullptr; ++r) {
+        int32_t s = 0;
+        for (int c = 0; c < cols; ++c) s += want[r * cols + c];
+        if (s != sums[r]) what = "EW_RBASE row sums";
+      }
+      npu_ystore_flush(y, rows, cols);
+      if (what == nullptr && memcmp(y, want, (size_t)n) != 0) {
+        what = "EW_RBASE Y store contents";
+      }
+    }
+#endif
 #if NPU_REV >= 6
     // OP_MEAN on the row sums still in the NPU: random non-decreasing
     // thresholds around the actual sums (some equal, the top ones INT32_MAX),

@@ -105,13 +105,19 @@ void SetSoftmax(const tflite::SoftmaxParams& params, int tensor);
 void WarmSoftmax(const tflite::SoftmaxParams& params, int keys);
 
 // ---- last BATCH_MATMUL -------------------------------------------------------
+// Word offset in X store where to_x_store places the merged [row][head][j]
+// output (block 1, words 128..255; clear of Q/P in words 0..63).
+const int kAttnXStoreBase = 128;
 // merged != nullptr: write the heads interleaved into `merged`
 // ([row][head][j], `merged_stride` bytes per row, `merged_bytes` in all)
-// instead of each head's own `out`.
-void BeginExec(int8_t* merged, int merged_stride, size_t merged_bytes);
+// instead of each head's own `out`. to_x_store: leave the merged output
+// directly in the X store at kAttnXStoreBase without writing DDR.
+void BeginExec(int8_t* merged, int merged_stride, size_t merged_bytes,
+               bool to_x_store = false);
 bool Executing();
-// After a successful EndExec(): did the output go to `merged`?
+// After a successful EndExec(): did the output go to `merged` (or X store)?
 bool ExecWasMerged();
+bool ExecInXStore();
 // One head. vt: v_rows x keys (the transposed V of this head).
 // Returns false when this head cannot run on the NPU.
 bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,

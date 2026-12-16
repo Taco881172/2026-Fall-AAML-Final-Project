@@ -454,8 +454,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                   // the ADD after this runs both (graph_plan.h, deferred)
                   gplan::SetYStoreDeferred(
                       out_index, job,
-                      /*x_in_store=*/false,
-                      gplan::InDdrPrefix(in_index, x_bytes));
+                      /*x_in_store=*/x_base >= 0,
+                      x_base < 0 && gplan::InDdrPrefix(in_index, x_bytes),
+                      x_base >= 0 ? x_base : 0);
                   break;
                 }
                 npu_fc_run(job, /*keep_y=*/true);

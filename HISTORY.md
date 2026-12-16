@@ -2,7 +2,7 @@
 
 Every step was measured on the board.
 
-- **Cycles**: one sample, sum of all nodes (or full `Invoke()` on steps 33–39), measured on the board.
+- **Cycles**: one sample, sum of all nodes (or full `Invoke()` on steps 33–40), measured on the board.
 - **Time**: cycles / clock.
 - Traces are in `Platform/tools/profiles/` (`<step>_<name>.trace`).
 
@@ -48,10 +48,11 @@ Every step was measured on the board.
 | 37   | `52c3050` | All 17 LayerNorms fused, partial-row NPU ops, zero-copy slice, dead-node skip | 95 MHz | 8.85 M | 93.2 ms |
 | 38   | `472623e` | 100 MHz CPU timing, NPU contiguous write-back (`y_contig`), DDR promises | 100 MHz | 8.69 M  | 86.9 ms   |
 | 39   | `e876996` | 105 MHz CPU timing: radix-4 shifter, native DSP48E1 mul, early D-cache addr | 105 MHz | 8.70 M | 82.9 ms |
+| 40   | `HEAD`    | NPU rev 16: 2-tok/cyc FC drain, on-chip LN/Emb/P·V->X/CSREQ loops      | 105 MHz | 8.04 M  | 76.6 ms   |
 
 ## Final
 
-The submitted build has no tracer: **8.70 M cycles mean (8.69 M steady-state), 82–83 ms** per sample at 105 MHz (**414 ms** / `43,517,982` cycles for the 5 samples).
+The submitted build has no tracer: **8.04 M cycles mean (8.03 M steady-state), 76–77 ms** per sample at 105 MHz (**382 ms** / `40,212,586` cycles for the 5 samples).
 
 ## Notes
 
@@ -62,10 +63,11 @@ The submitted build has no tracer: **8.70 M cycles mean (8.69 M steady-state), 8
 - Step 29 alone fails timing (WNS -0.127 ns). Step 30 fixes it and uses the `Performance_NetDelay_high` strategy.
 - Steps 28 to 32 were built with an implementation strategy set in `build_SoC.tcl`. That file may not be changed, so step 33 puts the template file back. With it the step 32 design fails timing at 85 MHz (WNS -0.231 ns) and at 80 MHz (-0.208 ns), on the D-cache: address select, index mux, tag read, compare, write enables, all in one cycle. Step 33 keeps the index in registers, loaded one cycle ahead, and frees 4 k LUTs (divider): WNS +0.155 ns at 85 MHz.
 - Step 34: 90 MHz, WNS +0.088 ns. A D-cache miss costs two cycles more.
-- Steps 33 to 39: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace` through `31_105mhz_final.trace`).
+- Steps 33 to 40: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace` through `32_105mhz_rev16.trace`).
 - Step 35: 14 residual loads and 14 write-backs less per inference (-0.40 M cycles in the SoC simulation). 95 MHz: WNS +0.041 ns.
 - Step 36: NPU rev 13 builds a 256-entry squared-difference table per row and sums variance during Y-store write-back (`FLAGS.tbl`), and `PlanFinished` assembles 10-node LayerNorm groups at `Prepare` (`470 ms` / 5 samples on board, `27_95mhz_rev13.trace`).
 - Step 37: Extends `LnGroup` to all 17/17 LayerNorms (including non-Y-store embedding and post-residual LayerNorms), routes partial-row (`[CLS]`) FC/LN and uniform-attention `V` column-sum directly through the NPU, aliases `STRIDED_SLICE`, and fast-skips dead/absorbed nodes in `InvokeSubgraph` (`465 ms` / 5 samples on board, `28_95mhz_step4.trace`).
 - Step 38: Moves I-cache tag/valid arrays to BRAM (`icache_plus.v`), adds NPU `y_contig` write-back burst merging (-159 k cycles/sample), adds `SetInDdrPrefix` / `npu_promise_in_ddr` cache-walk bypass promises, and closes 100 MHz at WNS +0.136 ns (`434 ms` / 5 samples on board, `29_100mhz_ycontig.trace`, `30_100mhz_step4b.trace`).
 - Step 39: Closes 105 MHz at WNS +0.054 ns, WHS +0.012 ns, WPWS +0.206 ns (`414 ms` / 5 samples on board, `83 ms` on sample 0 and `82 ms` on samples 1–4, `31_105mhz_final.trace`).
-- Total: about 810 s to 82.9 ms, about 9800 times faster.
+- Step 40: NPU rev 16 eliminates DDR write-backs across all 16 full-width LayerNorms, drains 2 tokens/cycle on non-flat `OP_FC` (`u_rq5` + parity-swizzled `ymem` + dual-bank `rowmax`/`rowcnt`), writes multi-head `P·V` directly to `X store` (`CFG_XW_BASE = 128`) for `AttnOut + ResAdd`, accumulates gathered embeddings on-chip (`CFG_EW_RBASE`) into `Emb-LN`, and requantizes uniform-attention `BMM` column sums on-chip (`OP_CSREQ`). Closes 105 MHz at WNS +0.140 ns, WHS +0.007 ns, WPWS +0.206 ns (`382 ms` / 5 samples on board, `77 ms` on sample 0 and `76 ms` on samples 1–4, `32_105mhz_rev16.trace`).
+- Total: about 810 s to 76.6 ms, about 10,600 times faster.

@@ -502,6 +502,32 @@ bool RequantProductsOnNpu(int rhs_index, const int32_t* sums, bool sums_in_npu,
                           const QuantizationOpData& q, int8_t* block) {
 #if NPU_ENABLE
   int32_t* products = gplan::ColumnSumBuffer();
+#if NPU_REV >= 16
+  if (sums_in_npu &&
+      npu_csreq_supported(count, p_term, v_term, q.output_multiplier,
+                          q.output_shift, q.output_zero_point,
+                          q.output_activation_min, q.output_activation_max,
+                          block)) {
+#if defined(HOST_COSIM) && HOST_COSIM
+    for (int i = 0; i < count; ++i) {
+      products[i] = p_term * (npu_read_colsum(i) + v_term);
+    }
+#endif
+    gplan::DropColumnSums(rhs_index);
+    npu_csreq_run(count, p_term, v_term, q.output_multiplier, q.output_shift,
+                  q.output_zero_point, q.output_activation_min,
+                  q.output_activation_max, block);
+#if defined(HOST_COSIM) && HOST_COSIM
+    for (int i = 0; i < count; ++i) {
+      if (block[i] != RequantProduct(products[i], q)) {
+        MicroPrintf("BATCH_MATMUL: NPU csreq differs at %d", i);
+        abort();
+      }
+    }
+#endif
+    return true;
+  }
+#endif  // NPU_REV >= 16
   const int8_t* zeros = reinterpret_cast<const int8_t*>(npu_zero_bias());
   NpuFcJob job;
   job.input = zeros;            // one row of four bytes
@@ -777,15 +803,19 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
             // the end of that chain ([row][head][d]) into an alias buffer.
             const RuntimeShape os = tflite::micro::GetTensorShape(output);
             int8_t* merged = nullptr;
+            bool to_x_store = false;
             if (merge_end >= 0 && os.DimensionsCount() == 4 &&
                 os.Dims(0) == 1) {
               merged = gplan::SlotBuffer(gplan::kMergeSlot,
                                          static_cast<size_t>(os.FlatSize()));
+              to_x_store = (NPU_REV >= 15) && merged != nullptr &&
+                           gplan::XStoreTensor() < 0 &&
+                           gplan::MergeToXStoreCandidate(context, merge_end);
             }
             attn::BeginExec(merged, os.DimensionsCount() == 4
                                         ? os.Dims(1) * os.Dims(3)
                                         : 0,
-                            static_cast<size_t>(os.FlatSize()));
+                            static_cast<size_t>(os.FlatSize()), to_x_store);
             {
               NpuPromiseScope promises;
               if (rhs_in_ddr) {
@@ -801,7 +831,13 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
             if (attn::EndExec()) {
               gplan::SetPeriod(chain_out, 0);
               gplan::SetGroupRep(chain_out, 0, 0);
-              if (attn::ExecWasMerged()) {
+              if (attn::ExecInXStore()) {
+                gplan::SetVirtual(merge_end);
+                gplan::SetXCopy(merge_end, os.Dims(2), os.Dims(1) * os.Dims(3),
+                                attn::kAttnXStoreBase);
+                gplan::SetProvided(merge_end);
+                gplan::SetVirtual(chain_out);
+              } else if (attn::ExecWasMerged()) {
                 gplan::SetAlias(merge_end, merged);
                 gplan::SetInDdrPrefix(merge_end,
                                       static_cast<uint32_t>(os.FlatSize()));

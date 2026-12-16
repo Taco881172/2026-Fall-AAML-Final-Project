@@ -9,12 +9,12 @@ Measured on the board (`make prog && make run`, key `t`).
 | Item    | Value                                                 |
 |---------|-------------------------------------------------------|
 | Clock   | 105 MHz                                               |
-| Latency | **82–83 ms** per sample (8.70 M cycles, 82.9 ms mean) |
-| Tests   | 5 / 5 PASS, **414 ms** for the 5 samples              |
-| Timing  | WNS +0.054 ns, WHS +0.012 ns, WPWS +0.206 ns          |
-| Area    | 47.7 k LUT, 49.3 k FF, 129 BRAM, 240 DSP              |
+| Latency | **76–77 ms** per sample (8.04 M cycles mean, 76.6 ms; 76.4 ms steady-state) |
+| Tests   | 5 / 5 PASS, **382 ms** for the 5 samples              |
+| Timing  | WNS +0.140 ns, WHS +0.007 ns, WPWS +0.206 ns          |
+| Area    | 48.1 k LUT, 48.1 k FF, 129.5 BRAM, 240 DSP            |
 
-Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 9800 times faster.
+Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 10,600 times faster.
 
 ## Run
 
@@ -28,10 +28,10 @@ make run    # then press t
 
 **NPU** (`Platform/hw/srcs/NPU.v`, `npu_fc.v`)
 
-- Matrix engine for FULLY_CONNECTED and BATCH_MATMUL. 125 MAC lanes, one per token. Four weights per cycle.
-- Element-wise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE, MEAN, the LayerNorm tail and the attention softmax (two elements per cycle for LayerNorm variance and LayerNorm tail).
+- Matrix engine for FULLY_CONNECTED and BATCH_MATMUL. 125 MAC lanes, one per token. Four weights per cycle, two-token-per-cycle output drain (`u_rq5` reuse with parity-swizzled `ymem` and dual-bank `rowmax`/`rowcnt`), and on-chip uniform-attention `V` column-sum requantization (`OP_CSREQ`).
+- Element-wise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE, MEAN, the LayerNorm tail and the attention softmax (two elements per cycle for LayerNorm variance and LayerNorm tail, plus row-base-offset gathered embedding accumulation `CFG_EW_RBASE`).
 - The NPU reads and writes DDR by itself with AXI bursts, merging contiguous full-width or single-row write-backs into burst streams (`y_contig`).
-- A result can stay inside the NPU (X store, Y store, or residual store) to feed the next layer without a DDR round-trip.
+- A result can stay inside the NPU (X store including offset block `CFG_XW_BASE` for multi-head `P·V -> AttnOut+ResAdd`, Y store, or residual store) to feed downstream layers and all 16 full-width LayerNorms without DDR round-trips (reducing DDR writes to ~392 KB per sample).
 - LayerNorm variance builds a 256-entry per-row squared-difference lookup table and accumulates the variance sum on the fly while writing the Y-store tensor back to DDR (`FLAGS.tbl`).
 - Extra ports to the CPU D-cache keep memory coherent in hardware.
 
@@ -81,7 +81,7 @@ Per the course Q&A (`TA_QA` note on `Prepare` documentation), the following prep
 
 - [HISTORY.md](HISTORY.md): every optimization step with its board result.
 - [docs/PROFILING.md](docs/PROFILING.md): full profiling of the team version (step 24) and step 32, side by side, with the roofline and time-breakdown charts.
-- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 39 changed, and in which files.
+- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 40 changed, and in which files.
 - `Platform/sw/host/`: host tools (golden model, NPU co-simulation).
 - `Platform/tools/`: SoC simulation, netlist replay, D-cache walker and divider testbenches, board traces (`profiles/`), `board_run.py` (program and run the test without a keyboard).
 - `Platform/tools/op_trace.patch`: per-node trace on the board, for debugging only.
