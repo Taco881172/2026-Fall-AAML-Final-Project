@@ -474,7 +474,13 @@ inline bool Run(const gplan::LnChain& c, int rows,
 // What follows the job in Finish(): where Y is now.
 inline void Finished(const gplan::LnChain& c, int rows, bool full,
                      bool mean_use, bool to_x, int out_index) {
-  if (full) gplan::SetInDdr(out_index);
+  if (full) {
+    gplan::SetInDdr(out_index);
+  } else {
+    gplan::SetInDdrPrefix(
+        out_index,
+        static_cast<uint32_t>(rows) * static_cast<uint32_t>(c.cols));
+  }
   if (to_x) gplan::SetXCopy(out_index, rows, c.cols, NPU_LN_X_BASE);
   // (rev 11) and into the residual store, for the FC + ADD it is the
   // residual of
@@ -493,7 +499,13 @@ inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
   gplan::ClearRowSums(out_index);
   gplan::SetPeriod(out_index, 0);
   NpuPromiseScope promises;
-  if (gplan::InDdr(c.x)) npu_promise_in_ddr(job.x);
+  const size_t x_bytes =
+      static_cast<size_t>(job.rows) * static_cast<size_t>(job.cols);
+  if (gplan::InDdrPrefix(c.x, x_bytes)) npu_promise_in_ddr(job.x);
+  if (gplan::InDdrPrefix(c.mean, static_cast<size_t>(job.rows))) {
+    npu_promise_in_ddr(job.mean);
+  }
+  npu_promise_in_ddr(job.gamma);         // constant model data
   npu_promise_in_ddr(job.beta_scaled);   // written back before the capture
   bool x_unused = false;
   const bool to_x = gplan::XStoreTensor() < 0 &&
@@ -509,7 +521,13 @@ inline void Finish(const gplan::LnChain& c, int rows, bool full, bool mean_use,
   gplan::ClearRowSums(out_index);
   gplan::SetPeriod(out_index, 0);
   NpuPromiseScope promises;
-  if (gplan::InDdr(c.x)) npu_promise_in_ddr(RecordedX());
+  const size_t x_bytes =
+      static_cast<size_t>(rows) * static_cast<size_t>(c.cols);
+  if (gplan::InDdrPrefix(c.x, x_bytes)) npu_promise_in_ddr(RecordedX());
+  if (gplan::InDdrPrefix(c.mean, static_cast<size_t>(rows))) {
+    npu_promise_in_ddr(State().mean);
+  }
+  npu_promise_in_ddr(State().gamma);     // constant model data
   // Y also into the X store, for the FULLY_CONNECTED layers that read it,
   // unless the store holds something still to be used.
   bool x_unused = false;

@@ -185,27 +185,47 @@ enum { NPU_VEC_ROW = 0, NPU_VEC_COL = 1, NPU_VEC_TAB1 = 2, NPU_VEC_TAB2 = 3 };
 // inline, not static inline: one array for the whole program. With static
 // inline every file had its own, and a promise made in one file was not seen
 // by an npu_clean_range() the linker took from another (the walk was done).
+enum { NPU_MAX_PROMISES = 8 };
 inline const void** npu_promises(void) {
-  static const void* promised[2] = {nullptr, nullptr};
+  static const void* promised[NPU_MAX_PROMISES];
   return promised;
+}
+inline int* npu_promise_count(void) {
+  static int count = 0;
+  return &count;
 }
 static inline void npu_promise_in_ddr(const void* ptr) {
 #if NPU_TRUST_DDR
-  const void** p = npu_promises();
-  p[p[0] == nullptr ? 0 : 1] = ptr;
+  if (ptr == nullptr) return;
+  int* n = npu_promise_count();
+  if (*n < NPU_MAX_PROMISES) npu_promises()[(*n)++] = ptr;
 #else
   (void)ptr;
 #endif
 }
 static inline void npu_clear_promises(void) {
-  const void** p = npu_promises();
-  p[0] = nullptr;
-  p[1] = nullptr;
+  *npu_promise_count() = 0;
 }
 // Withdraws the promises at the end of a scope, whichever way it is left.
 struct NpuPromiseScope {
   ~NpuPromiseScope() { npu_clear_promises(); }
 };
+
+// Static table pools that write their entries back immediately when built.
+inline const void** npu_kept_ranges(void) {
+  static const void* ranges[4] = {nullptr, nullptr, nullptr, nullptr};
+  return ranges;
+}
+static inline void npu_register_kept_range(const void* lo, const void* hi) {
+  const void** r = npu_kept_ranges();
+  if (r[0] == nullptr || r[0] == lo) {
+    r[0] = lo;
+    r[1] = hi;
+  } else {
+    r[2] = lo;
+    r[3] = hi;
+  }
+}
 
 // The output of the last npu_fc_run(), for a caller that cannot see whether
 // the job it handed down really ran on the matrix engine.
@@ -215,14 +235,13 @@ inline const void** npu_last_fc_output(void) {
   return &last;
 }
 
-// The NPU reads DDR directly, behind the D-cache. Anything the CPU wrote and
-// the NPU is about to read has to be written back first.
-// (Model weights never need this: the CPU never writes them.)
-static inline void npu_clean_range(const void* ptr, size_t bytes) {
+inline const int32_t* npu_zero_bias(void) {
+  static const int32_t zeros[NPU_FC_MAX_OUTC] = {0};
+  return zeros;
+}
+
+static inline void npu_clean_range_force(const void* ptr, size_t bytes) {
   if (bytes == 0) return;
-#if NPU_TRUST_DDR
-  if (ptr == npu_promises()[0] || ptr == npu_promises()[1]) return;
-#endif
 #if NPU_HW_CACHE
   cfu_op1(0, ptr, bytes);
   return;
@@ -232,6 +251,28 @@ static inline void npu_clean_range(const void* ptr, size_t bytes) {
   for (; a < end; a += NPU_CACHE_LINE) {
     cbo_clean((const void*)a);
   }
+}
+
+// The NPU reads DDR directly, behind the D-cache. Anything the CPU wrote and
+// the NPU is about to read has to be written back first.
+// (Model weights never need this: the CPU never writes them.)
+static inline void npu_clean_range(const void* ptr, size_t bytes) {
+  if (bytes == 0) return;
+#if NPU_TRUST_DDR
+  if (ptr == npu_zero_bias()) return;
+  const void** kr = npu_kept_ranges();
+  const uintptr_t u = (uintptr_t)ptr;
+  if ((u >= (uintptr_t)kr[0] && u < (uintptr_t)kr[1]) ||
+      (u >= (uintptr_t)kr[2] && u < (uintptr_t)kr[3])) {
+    return;
+  }
+  const int n = *npu_promise_count();
+  const void** p = npu_promises();
+  for (int i = 0; i < n; ++i) {
+    if (ptr == p[i]) return;
+  }
+#endif
+  npu_clean_range_force(ptr, bytes);
 }
 
 // Every START of a job goes through npu_go(). The count tells whether the
@@ -329,11 +370,6 @@ static inline size_t npu_fc_x_bytes(const NpuFcJob& j) {
 }
 static inline uint32_t npu_fc_x_flags(const NpuFcJob& j) {
   return j.x_broadcast ? NPU_FLAG_X_BCAST : 0u;
-}
-
-static inline const int32_t* npu_zero_bias(void) {
-  static const int32_t zeros[NPU_FC_MAX_OUTC] = {0};
-  return zeros;
 }
 
 // Can npu_fc.v do this job exactly? (Otherwise use the dot-product path.)
@@ -476,9 +512,12 @@ static inline void npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false) {
 static inline void npu_read_rowsums(int rows, int32_t* sums) {
   for (int r = 0; r < rows; ++r) sums[r] = (int32_t)cfu_op7(1, r, 0);
 }
+static inline int32_t npu_read_colsum(int c) {
+  return (int32_t)cfu_op7(1, (1u << 10) | (uint32_t)c, 0);
+}
 static inline void npu_read_colsums(int count, int32_t* sums) {
   for (int c = 0; c < count; ++c) {
-    sums[c] = (int32_t)cfu_op7(1, (1u << 10) | (uint32_t)c, 0);
+    sums[c] = npu_read_colsum(c);
   }
 }
 
@@ -491,7 +530,7 @@ static inline bool npu_fc_colsums_supported(const NpuFcJob& j) {
 
 // x_base >= 0: x is already in the X store from that word (not loaded).
 static inline void npu_fc_run_colsums(const NpuFcJob& j, int32_t* sums,
-                                      int x_base = -1) {
+                                      int x_base = -1, bool read_out = true) {
   const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
   if (x_base < 0) npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
   if (j.bias == nullptr) {
@@ -519,7 +558,7 @@ static inline void npu_fc_run_colsums(const NpuFcJob& j, int32_t* sums,
   npu_go(x_base < 0 ? 1 : 0);
   cfu_op5(0, NPU_FC_FLAGS, 0);
   if (x_base > 0) cfu_op5(0, NPU_FC_X_BASE, 0);
-  npu_read_colsums(j.out_depth, sums);
+  if (read_out) npu_read_colsums(j.out_depth, sums);
 }
 
 // The same FULLY_CONNECTED, with the output written head by head:

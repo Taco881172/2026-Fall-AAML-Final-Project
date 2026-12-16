@@ -135,6 +135,8 @@ void* Init(TfLiteContext* context, const char* buffer, size_t length) {
 }
 
 #if GRAPH_OPT_ENABLE
+static uint8_t is_prefix_slice[1024];
+
 // Which part of the input does this slice actually read? Found by running the
 // real slice routine on probe data that encodes each element's own index (one
 // byte of the index per pass). If only a leading part is read, tell the plan,
@@ -144,6 +146,8 @@ void AnalyzeReadPrefix(const TfLiteNode* node, const StridedSliceParams& params,
   static int8_t probe_in[1 << 18];
   static int8_t probe_out[1 << 12];
   static uint32_t source[1 << 12];
+  const int out_idx = node->outputs->data[kOutputTensor];
+  if (out_idx >= 0 && out_idx < 1024) is_prefix_slice[out_idx] = 0;
   if (input->type != kTfLiteInt8 || output->type != kTfLiteInt8) return;
   const size_t in_count = static_cast<size_t>(NumElements(input));
   const size_t out_count = static_cast<size_t>(NumElements(output));
@@ -166,11 +170,16 @@ void AnalyzeReadPrefix(const TfLiteNode* node, const StridedSliceParams& params,
     }
   }
   uint32_t last = 0;
+  bool contiguous = true;
   for (size_t j = 0; j < out_count; ++j) {
     if (source[j] > last) last = source[j];
+    if (source[j] != static_cast<uint32_t>(j)) contiguous = false;
+  }
+  if (contiguous && out_idx >= 0 && out_idx < 1024) {
+    is_prefix_slice[out_idx] = 1;
   }
   if (static_cast<size_t>(last) + 1 < in_count) {
-    gplan::DeclareReadsPrefix(node->outputs->data[kOutputTensor],
+    gplan::DeclareReadsPrefix(out_idx,
                               node->inputs->data[kInputTensor], last + 1);
   }
 }
@@ -197,6 +206,9 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  if (gplan::IsDead(context, node)) return kTfLiteOk;
+#endif
   TFLITE_DCHECK(node->user_data != nullptr);
   const StridedSliceParams& op_params =
       *(static_cast<const StridedSliceParams*>(node->user_data));
@@ -205,6 +217,31 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       tflite::micro::GetEvalInput(context, node, kInputTensor);
   TfLiteEvalTensor* output =
       tflite::micro::GetEvalOutput(context, node, kOutputTensor);
+#if GRAPH_OPT_ENABLE
+  const int out_idx = node->outputs->data[kOutputTensor];
+  if (output->type == kTfLiteInt8 && out_idx >= 0 && out_idx < 1024 &&
+      is_prefix_slice[out_idx] != 0) {
+    const int in_idx = node->inputs->data[kInputTensor];
+    const size_t n =
+        static_cast<size_t>(tflite::micro::GetTensorShape(output).FlatSize());
+    int xc_rows = 0, xc_cols = 0, xc_base = 0;
+    const bool has_xcopy =
+        gplan::XCopyState(in_idx, &xc_rows, &xc_cols, &xc_base) &&
+        xc_rows >= 1 && static_cast<size_t>(xc_cols) == n;
+    const bool in_ddr = gplan::InDdrPrefix(in_idx, n);
+    const int8_t* src = gplan::PrefixOf(in_idx, input, n);
+    gplan::FreshOutput(out_idx, false);
+    if (gplan::ConsumersAware(context, out_idx)) {
+      gplan::SetAlias(out_idx, src);
+      if (in_ddr) gplan::SetInDdrPrefix(out_idx, static_cast<uint32_t>(n));
+      if (has_xcopy) gplan::SetXCopy(out_idx, 1, static_cast<int>(n), xc_base);
+    } else {
+      std::memcpy(tflite::micro::GetTensorData<int8_t>(output), src, n);
+    }
+    return kTfLiteOk;
+  }
+  gplan::FreshOutput(out_idx, false);
+#endif
   switch (output->type) {
     case kTfLiteFloat32:
       reference_ops::StridedSlice(op_params,

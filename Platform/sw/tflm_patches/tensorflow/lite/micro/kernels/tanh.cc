@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "fast_node.h"
 #include "graph_plan.h"
 
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/tanh.h"
@@ -171,6 +172,7 @@ TfLiteStatus TanhPrepare(TfLiteContext* context, TfLiteNode* node) {
           data->input_multiplier, data->input_left_shift, shape, all_inputs,
           shape, data->lut);
       data->has_lut = true;
+      fastnode::PlanRsqrt(context, node, data->lut, -128);
     }
     if (output != nullptr) micro_context->DeallocateTempTfLiteTensor(output);
   }
@@ -183,6 +185,10 @@ TfLiteStatus TanhPrepare(TfLiteContext* context, TfLiteNode* node) {
 }  // namespace
 
 TfLiteStatus TanhEval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  if (gplan::IsDead(context, node)) return kTfLiteOk;
+  if (fastnode::Run(node)) return kTfLiteOk;
+#endif
   const TfLiteEvalTensor* input =
       tflite::micro::GetEvalInput(context, node, kInputTensor);
   TfLiteEvalTensor* output =

@@ -1737,8 +1737,10 @@ int main(int argc, char** argv) {
   tflm_register_project_ops(&resolver);
 
   static OpTracer tracer;
-  tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
-                                       sizeof(tensor_arena), nullptr, &tracer);
+  const bool no_profiler = getenv("HOST_NO_PROFILER") != nullptr;
+  tflite::MicroInterpreter interpreter(
+      model, resolver, tensor_arena, sizeof(tensor_arena), nullptr,
+      no_profiler ? nullptr : &tracer);
   if (interpreter.AllocateTensors() != kTfLiteOk) {
     fprintf(stderr, "AllocateTensors failed\n");
     return 1;
@@ -1747,11 +1749,13 @@ int main(int argc, char** argv) {
          (unsigned)interpreter.arena_used_bytes());
 
   DumpCtx dump_ctx;
-  tracer.Attach(model, &interpreter);
-  tracer.set_checksum(true);
-  tracer.set_hook(DumpHook, &dump_ctx);
+  if (!no_profiler) {
+    tracer.Attach(model, &interpreter);
+    tracer.set_checksum(true);
+    tracer.set_hook(DumpHook, &dump_ctx);
+  }
   dump_ctx.until_node = until_node;
-  dump_ctx.tracer = &tracer;
+  dump_ctx.tracer = no_profiler ? nullptr : &tracer;
 
   // Same binding as the board profile: input(0) = attention mask,
   // input(1) = input ids. Verified below by the public golden outputs.
@@ -1797,7 +1801,7 @@ int main(int argc, char** argv) {
     }
 
     dump_ctx.label = label;
-    tracer.BeginInvoke();
+    if (!no_profiler) tracer.BeginInvoke();
     if (interpreter.Invoke() != kTfLiteOk) {
       fprintf(stderr, "Invoke failed on %s\n", s.name.c_str());
       return 1;
@@ -1818,7 +1822,7 @@ int main(int argc, char** argv) {
         printf("Output[%d]: Actual=%.6f (%.9g)\n", i, s.actual[i], s.actual[i]);
       }
     }
-    if (trace) tracer.Report(label, true);
+    if (trace && !no_profiler) tracer.Report(label, true);
   }
 
   PrintCosimStats();

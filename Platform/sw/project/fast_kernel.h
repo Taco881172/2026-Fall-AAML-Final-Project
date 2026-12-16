@@ -74,10 +74,10 @@ inline bool BinarySupported(const TfLiteEvalTensor* in1,
 // Prepare, see WarmScaleTables) and kept. `scratch` is used when the pool is
 // full. The parameters are compared on every use, so a table can never be
 // used with other parameters than the ones it was built from.
-struct ScaleTableEntry {
+struct alignas(32) ScaleTableEntry {
+  alignas(32) fastops::ScaleTables tables;
   int tensor;
   int32_t key[7];
-  fastops::ScaleTables tables;
 };
 
 inline const fastops::ScaleTables& ScaleTablesFor(
@@ -111,6 +111,10 @@ inline const fastops::ScaleTables& ScaleTablesFor(
   e->tensor = out_index;
   memcpy(e->key, key, sizeof(key));
   fastops::BuildScaleTables(p, &e->tables);
+#if NPU_ENABLE
+  npu_clean_range_force(&e->tables, sizeof(e->tables));
+  npu_register_kept_range(&pool[0], &pool[kPool]);
+#endif
   return e->tables;
 }
 
@@ -240,7 +244,7 @@ inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
   job.sums_only = sums && mean_use == 2;
   if (store_writeback) {
     if (NPU_REV < 12 || !job.sums_only || job.op != NPU_OP_SQDIFF ||
-        store_operand == 0 || rows != g.rows ||
+        store_operand == 0 || rows > g.rows ||
         (store_operand == 1 ? g.kind2 : g.kind1) != fastops::kRow) {
       return false;
     }
@@ -377,7 +381,7 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
   int32_t* row_sums = gplan::RowSumBuffer();
   // The cache, once for everything the NPU will read and write. (The table
   // is model data: the CPU never writes it.)
-  if (other_full && !gplan::InDdr(t_other)) {
+  if (other_full && !gplan::InDdrPrefix(t_other, cols * static_cast<size_t>(rows))) {
     npu_clean_range(other, cols * static_cast<size_t>(rows));
   }
   npu_prepare_output(out, cols * static_cast<size_t>(rows));
@@ -431,7 +435,11 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
       (gplan::RowSourceOf(t1) != nullptr || gplan::RowSourceOf(t2) != nullptr) &&
       TryNpuGathered(g, rows, t1, t2, in1, in2, out->data.int8, f, out_index,
                      gplan::MeanUse(context, out_index))) {
-    if (rows == g.rows) gplan::SetInDdr(out_index);
+    if (rows == g.rows) {
+      gplan::SetInDdr(out_index);
+    } else {
+      gplan::SetInDdrPrefix(out_index, static_cast<uint32_t>(rows) * cols);
+    }
     return true;
   }
 #endif
@@ -446,13 +454,17 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
     gplan::YStoreShape(&ys_rows, &ys_cols);
     if (s1 != s2 && !uniform1 && !uniform2 && ForcedResAddFallback() != 2 &&
         (s1 ? g.kind1 : g.kind2) == fastops::kFull && ys_cols == g.cols &&
-        ys_rows == g.rows && rows <= g.rows) {
+        ys_rows == rows && rows <= g.rows) {
       const int t_other = s1 ? t2 : t1;
       const TfLiteEvalTensor* e_other = s1 ? in2 : in1;
       const fastops::Kind other_kind = s1 ? g.kind2 : g.kind1;
-      const int8_t* other =
-          other_kind == fastops::kCol ? gplan::PrefixOf(t_other, e_other, cols)
-                                      : gplan::FullDataOf(t_other, e_other);
+      const size_t other_bytes =
+          other_kind == fastops::kCol
+              ? cols
+              : (other_kind == fastops::kRow
+                     ? static_cast<size_t>(rows)
+                     : static_cast<size_t>(rows) * cols);
+      const int8_t* other = gplan::PrefixOf(t_other, e_other, other_bytes);
       // The layer has not run yet (deferred): with the residual in memory,
       // run it with this ADD in its epilogue. Otherwise it runs now, into
       // the Y store, and the ADD reads it there as before.
@@ -460,22 +472,29 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
       const NpuFcJob* fc = gplan::YStoreTensor() == ys
                                ? gplan::YStoreDeferred(&x_in_store, &input_in_ddr)
                                : nullptr;
-      if (fc != nullptr && other_kind == fastops::kFull && rows == g.rows) {
+      if (fc != nullptr && other_kind == fastops::kFull && rows <= g.rows) {
         NpuPromiseScope promises;
-        if (gplan::InDdr(t_other)) npu_promise_in_ddr(other);
+        if (gplan::InDdrPrefix(t_other, other_bytes)) npu_promise_in_ddr(other);
         if (TryNpuFcResAdd(f, *fc, x_in_store, input_in_ddr, s1, other,
                            out->data.int8, rows, g.cols, out_index,
                            gplan::MeanUse(context, out_index), t_other,
                            gplan::YStoreKeepCandidate(context, out_index))) {
           // (with keep_y the result is the Y store tensor now: ys is gone)
           if (gplan::YStoreTensor() == ys) gplan::ConsumeYStore(ys);
-          if (!gplan::IsVirtual(out_index)) gplan::SetInDdr(out_index);
+          if (!gplan::IsVirtual(out_index)) {
+            if (rows == g.rows) {
+              gplan::SetInDdr(out_index);
+            } else {
+              gplan::SetInDdrPrefix(out_index,
+                                    static_cast<uint32_t>(rows) * cols);
+            }
+          }
           return true;
         }
       }
       if (fc != nullptr) gplan::RunYStoreDeferred();
       NpuPromiseScope promises;
-      if (other_kind == fastops::kFull && gplan::InDdr(t_other)) {
+      if (gplan::InDdrPrefix(t_other, other_bytes)) {
         npu_promise_in_ddr(other);
       }
       if (gplan::YStoreTensor() == ys && gplan::YStoreShared()) {
@@ -501,8 +520,13 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
                        out->data.int8, f, out_index,
                        gplan::MeanUse(context, out_index), s1 ? 1 : 2)) {
         gplan::ConsumeYStore(ys);
-        if (rows == g.rows && !gplan::IsVirtual(out_index)) {
-          gplan::SetInDdr(out_index);
+        if (!gplan::IsVirtual(out_index)) {
+          if (rows == g.rows) {
+            gplan::SetInDdr(out_index);
+          } else {
+            gplan::SetInDdrPrefix(out_index,
+                                  static_cast<uint32_t>(rows) * cols);
+          }
         }
         return true;
       }
@@ -511,25 +535,37 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
 #endif
   // The inputs may be compact or aliased (graph_plan.h, forms): take what
   // this operand kind reads, and make sure it is there.
-  const int8_t* d1 = uniform1 ? gplan::PrefixOf(t1, in1, 1)
-                              : (g.kind1 == fastops::kCol
-                                     ? gplan::PrefixOf(t1, in1, cols)
-                                     : gplan::FullDataOf(t1, in1));
-  const int8_t* d2 = uniform2 ? gplan::PrefixOf(t2, in2, 1)
-                              : (g.kind2 == fastops::kCol
-                                     ? gplan::PrefixOf(t2, in2, cols)
-                                     : gplan::FullDataOf(t2, in2));
+  const size_t b1 =
+      uniform1 ? 1
+               : (g.kind1 == fastops::kCol
+                      ? cols
+                      : (g.kind1 == fastops::kRow
+                             ? static_cast<size_t>(rows)
+                             : static_cast<size_t>(rows) * cols));
+  const size_t b2 =
+      uniform2 ? 1
+               : (g.kind2 == fastops::kCol
+                      ? cols
+                      : (g.kind2 == fastops::kRow
+                             ? static_cast<size_t>(rows)
+                             : static_cast<size_t>(rows) * cols));
+  const int8_t* d1 = gplan::PrefixOf(t1, in1, b1);
+  const int8_t* d2 = gplan::PrefixOf(t2, in2, b2);
 #if NPU_ENABLE
   if (!uniform1 && !uniform2) {
     // Operands the NPU wrote itself need no write-back walk; a result the
     // NPU writes in full is in DDR for its own readers.
     NpuPromiseScope promises;
-    if (g.kind1 == fastops::kFull && gplan::InDdr(t1)) npu_promise_in_ddr(d1);
-    if (g.kind2 == fastops::kFull && gplan::InDdr(t2)) npu_promise_in_ddr(d2);
+    if (gplan::InDdrPrefix(t1, b1)) npu_promise_in_ddr(d1);
+    if (gplan::InDdrPrefix(t2, b2)) npu_promise_in_ddr(d2);
     if (TryNpuBinary(g, rows, d1, d2, out->data.int8, f, out_index,
                      gplan::MeanUse(context, out_index))) {
-      if (rows == g.rows && !gplan::IsVirtual(out_index)) {
-        gplan::SetInDdr(out_index);
+      if (!gplan::IsVirtual(out_index)) {
+        if (rows == g.rows) {
+          gplan::SetInDdr(out_index);
+        } else {
+          gplan::SetInDdrPrefix(out_index, static_cast<uint32_t>(rows) * cols);
+        }
       }
       return true;
     }

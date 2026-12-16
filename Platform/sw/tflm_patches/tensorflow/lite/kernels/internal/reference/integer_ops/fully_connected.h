@@ -160,6 +160,84 @@ inline void FullyConnected(
     }
   }
 
+#if !NPU_HAS_DOT
+  // Small trailing layers (e.g. [1, 512] x [2, 512] classifier head) miss the
+  // 4-channel matrix engine minimum: unpack four input bytes per 32-bit load
+  // and accumulate two output channels per pass without an NPU cache walk.
+  if (filter_offset == 0 && (accum_depth & 3) == 0 &&
+      ((reinterpret_cast<uintptr_t>(input_data) |
+        reinterpret_cast<uintptr_t>(filter_data)) &
+       3u) == 0) {
+    typedef uint32_t __attribute__((may_alias)) Word;
+    const int words = accum_depth >> 2;
+    for (int b = 0; b < batches; ++b) {
+      const Word* wx =
+          reinterpret_cast<const Word*>(input_data + b * accum_depth);
+      int out_c = 0;
+      for (; out_c + 2 <= output_depth; out_c += 2) {
+        const Word* wf0 = reinterpret_cast<const Word*>(
+            filter_data + out_c * accum_depth);
+        const Word* wf1 = reinterpret_cast<const Word*>(
+            filter_data + (out_c + 1) * accum_depth);
+        int32_t acc0 = bias_data ? bias_data[out_c] : 0;
+        int32_t acc1 = bias_data ? bias_data[out_c + 1] : 0;
+        for (int k = 0; k < words; ++k) {
+          const uint32_t xw = wx[k];
+          const uint32_t w0 = wf0[k];
+          const uint32_t w1 = wf1[k];
+          const int32_t x0 = static_cast<int8_t>(xw) + input_offset;
+          const int32_t x1 = static_cast<int8_t>(xw >> 8) + input_offset;
+          const int32_t x2 = static_cast<int8_t>(xw >> 16) + input_offset;
+          const int32_t x3 = static_cast<int8_t>(xw >> 24) + input_offset;
+          acc0 += static_cast<int8_t>(w0) * x0 +
+                  static_cast<int8_t>(w0 >> 8) * x1 +
+                  static_cast<int8_t>(w0 >> 16) * x2 +
+                  static_cast<int8_t>(w0 >> 24) * x3;
+          acc1 += static_cast<int8_t>(w1) * x0 +
+                  static_cast<int8_t>(w1 >> 8) * x1 +
+                  static_cast<int8_t>(w1 >> 16) * x2 +
+                  static_cast<int8_t>(w1 >> 24) * x3;
+        }
+        acc0 = MultiplyByQuantizedMultiplier(acc0, output_multiplier,
+                                             output_shift) +
+               output_offset;
+        acc1 = MultiplyByQuantizedMultiplier(acc1, output_multiplier,
+                                             output_shift) +
+               output_offset;
+        acc0 = std::max(output_activation_min,
+                        std::min(output_activation_max, acc0));
+        acc1 = std::max(output_activation_min,
+                        std::min(output_activation_max, acc1));
+        output_data[out_c + output_depth * b] = static_cast<int8_t>(acc0);
+        output_data[out_c + 1 + output_depth * b] = static_cast<int8_t>(acc1);
+      }
+      for (; out_c < output_depth; ++out_c) {
+        const Word* wf =
+            reinterpret_cast<const Word*>(filter_data + out_c * accum_depth);
+        int32_t acc = bias_data ? bias_data[out_c] : 0;
+        for (int k = 0; k < words; ++k) {
+          const uint32_t xw = wx[k];
+          const uint32_t w = wf[k];
+          acc += static_cast<int8_t>(w) *
+                     (static_cast<int8_t>(xw) + input_offset) +
+                 static_cast<int8_t>(w >> 8) *
+                     (static_cast<int8_t>(xw >> 8) + input_offset) +
+                 static_cast<int8_t>(w >> 16) *
+                     (static_cast<int8_t>(xw >> 16) + input_offset) +
+                 static_cast<int8_t>(w >> 24) *
+                     (static_cast<int8_t>(xw >> 24) + input_offset);
+        }
+        acc = MultiplyByQuantizedMultiplier(acc, output_multiplier,
+                                            output_shift) +
+              output_offset;
+        acc = std::max(output_activation_min,
+                       std::min(output_activation_max, acc));
+        output_data[out_c + output_depth * b] = static_cast<int8_t>(acc);
+      }
+    }
+    return;
+  }
+#else
   // Dot-product engine: one burst dot product per output element. The input
   // row is the buffered operand (read once per batch row, reused for every
   // out_c); the weight row is streamed from DDR. Anything the NPU cannot
@@ -185,6 +263,7 @@ inline void FullyConnected(
     }
     return;
   }
+#endif  // !NPU_HAS_DOT
 #endif  // NPU_ENABLE
 
   for (int b = 0; b < batches; ++b) {

@@ -159,18 +159,6 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
             // Every batch row of the input is the same row?
             const bool one_row =
                 p > 0 && accum_depth % static_cast<int>(p) == 0 && rows > 1;
-            if (rows < batches && !one_row) {
-              const int32_t in_dims[2] = {rows, accum_depth};
-              const int32_t out_dims[2] = {rows, out_depth};
-              in_data = gplan::PrefixOf(
-                  in_index, input, static_cast<size_t>(rows) * accum_depth);
-              tflite::reference_integer_ops::FullyConnected(
-                  op_params, RuntimeShape(2, in_dims), in_data, filter_shape,
-                  filter_data, tflite::micro::GetTensorShape(bias), bias_data,
-                  RuntimeShape(2, out_dims), out_data);
-              gplan::SetPeriod(out_index, 0);
-              break;
-            }
             if (one_row) {
 #if NPU_ENABLE
               // rev 8: the only reader is the residual ADD right after this
@@ -202,8 +190,10 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                 if (npu_fc_supported(job)) {
                   gplan::SetPeriod(out_index, 0);
                   gplan::SetVirtual(out_index);
-                  gplan::SetYStoreDeferred(out_index, job, /*x_in_store=*/false,
-                                           /*input_in_ddr=*/false);
+                  gplan::SetYStoreDeferred(
+                      out_index, job, /*x_in_store=*/false,
+                      gplan::InDdrPrefix(in_index,
+                                         static_cast<size_t>(accum_depth)));
                   break;
                 }
               }
@@ -236,7 +226,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
             // x is still in the NPU: the layer before left it there
             // (graph_plan.h, X store).
             if (gplan::XStoreTensor() == in_index && in_index >= 0 &&
-                rows == batches && !has_split &&
+                rows >= 1 && rows <= batches && !has_split &&
                 op_params.weights_offset == 0) {
               int x_rows = 0, x_cols = 0;
               gplan::XStoreShape(&x_rows, &x_cols);
@@ -245,7 +235,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.filter = filter_data;
               job.bias = bias_data;
               job.output = out_data;
-              job.rows = batches;
+              job.rows = rows;
               job.accum_depth = accum_depth;
               job.out_depth = out_depth;
               job.input_offset = op_params.input_offset;
@@ -254,10 +244,10 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.output_offset = op_params.output_offset;
               job.activation_min = op_params.quantized_activation_min;
               job.activation_max = op_params.quantized_activation_max;
-              if (x_rows == batches && x_cols == accum_depth &&
+              if (x_rows == rows && x_cols == accum_depth &&
                   npu_fc_supported(job)) {
                 // also read only by the ADD after it? (Y store, below)
-                const bool keep_y = batches <= NPU_EW_MAX_ROWS &&
+                const bool keep_y = rows <= NPU_EW_MAX_ROWS &&
                                     out_depth <= NPU_FC_MAX_OUTC &&
                                     out_depth <= NPU_EW_MAX_COLS &&
                                     gplan::YStoreCandidate(context, out_index);
@@ -273,27 +263,38 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                 gplan::ConsumeXStore(in_index);
                 if (keep_y) {
                   gplan::SetVirtual(out_index);
-                  gplan::SetYStore(out_index, batches, out_depth);
-                } else {
+                  gplan::SetYStore(out_index, rows, out_depth);
+                } else if (rows == batches) {
                   gplan::SetInDdr(out_index);
+                } else {
+                  gplan::SetInDdrPrefix(
+                      out_index,
+                      static_cast<uint32_t>(rows) *
+                          static_cast<uint32_t>(out_depth));
                 }
                 break;
               }
             }
 #endif  // NPU_ENABLE
-            in_data = gplan::FullDataOf(in_index, input);
+            const size_t x_bytes =
+                static_cast<size_t>(rows) * static_cast<size_t>(accum_depth);
+            in_data = rows == batches
+                          ? gplan::FullDataOf(in_index, input)
+                          : gplan::PrefixOf(in_index, input, x_bytes);
 #if NPU_ENABLE
             // An input the NPU wrote itself needs no write-back walk.
             NpuPromiseScope promises;
-            if (gplan::InDdr(in_index)) npu_promise_in_ddr(in_data);
+            if (gplan::InDdrPrefix(in_index, x_bytes)) {
+              npu_promise_in_ddr(in_data);
+            }
             *npu_last_fc_output() = nullptr;
             // x is already in the X store (the LayerNorm tail put it there):
             // the word it starts at, else -1
             int x_base = -1;
-            if (NPU_REV >= 7 && rows == batches &&
+            if (NPU_REV >= 7 && rows >= 1 && rows <= batches &&
                 op_params.weights_offset == 0) {
               int base = 0;
-              if (gplan::XCopy(in_index, batches, accum_depth, &base)) {
+              if (gplan::XCopy(in_index, rows, accum_depth, &base)) {
                 x_base = base;
               }
             }
@@ -327,10 +328,10 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                 if (NPU_REV >= 2 && op_params.weights_offset == 0 &&
                     npu_fc_supported(sum_job) &&
                     npu_fc_colsums_supported(sum_job)) {
-                  npu_fc_run_colsums(sum_job, gplan::ColumnSumBuffer(),
-                                     x_base);
+                  npu_fc_run_colsums(sum_job, nullptr, x_base,
+                                     /*read_out=*/false);
                   if (x_base >= 0) gplan::KeepXCopy();
-                  gplan::SetColumnSums(split.end_tensor, out_depth);
+                  gplan::SetColumnSumsInNpu(split.end_tensor, out_depth);
                   gplan::SetProvided(split.end_tensor);
                   gplan::SetVirtual(out_index);
                   break;
@@ -397,7 +398,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 #if NPU_ENABLE
             // Only the x of the FULLY_CONNECTED right after this node: leave
             // it in the NPU's X store, where that layer reads it (graph_plan.h).
-            if (rows == batches && op_params.weights_offset == 0 &&
+            if (rows >= 1 && rows <= batches && !has_split &&
+                op_params.weights_offset == 0 &&
                 gplan::XStoreTensor() < 0 &&
                 gplan::XStoreCandidate(context, out_index)) {
               NpuFcJob job;
@@ -405,7 +407,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.filter = filter_data;
               job.bias = bias_data;
               job.output = out_data;
-              job.rows = batches;
+              job.rows = rows;
               job.accum_depth = accum_depth;
               job.out_depth = out_depth;
               job.input_offset = op_params.input_offset;
@@ -425,8 +427,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
             // Read only by the ADD right after this node (a residual
             // connection): leave the result in the NPU, where that ADD reads
             // it (graph_plan.h, Y store).
-            if (rows == batches && op_params.weights_offset == 0 &&
-                batches <= NPU_EW_MAX_ROWS && out_depth <= NPU_FC_MAX_OUTC &&
+            if (rows >= 1 && rows <= batches && !has_split &&
+                op_params.weights_offset == 0 &&
+                rows <= NPU_EW_MAX_ROWS && out_depth <= NPU_FC_MAX_OUTC &&
                 out_depth <= NPU_EW_MAX_COLS &&
                 gplan::YStoreCandidate(context, out_index)) {
               NpuFcJob job;
@@ -434,7 +437,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.filter = filter_data;
               job.bias = bias_data;
               job.output = out_data;
-              job.rows = batches;
+              job.rows = rows;
               job.accum_depth = accum_depth;
               job.out_depth = out_depth;
               job.input_offset = op_params.input_offset;
@@ -447,27 +450,76 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                 gplan::SetVirtual(out_index);
                 if (NPU_REV >= 6) {
                   // the ADD after this runs both (graph_plan.h, deferred)
-                  gplan::SetYStoreDeferred(out_index, job,
-                                           /*x_in_store=*/false,
-                                           gplan::InDdr(in_index));
+                  gplan::SetYStoreDeferred(
+                      out_index, job,
+                      /*x_in_store=*/false,
+                      gplan::InDdrPrefix(in_index, x_bytes));
                   break;
                 }
                 npu_fc_run(job, /*keep_y=*/true);
-                gplan::SetYStore(out_index, batches, out_depth);
+                gplan::SetYStore(out_index, rows, out_depth);
                 break;
               }
             }
 #endif  // NPU_ENABLE
-            // Whole layer, plain output.
-            tflite::reference_integer_ops::FullyConnected(
-                op_params, tflite::micro::GetTensorShape(input), in_data,
-                tflite::micro::GetTensorShape(filter), filter_data,
-                tflite::micro::GetTensorShape(bias), bias_data,
-                tflite::micro::GetTensorShape(output), out_data);
+            // Plain output (whole layer or needed leading rows).
+#if NPU_ENABLE
+            if (x_base >= 0 && rows >= 1 && rows <= batches && !has_split &&
+                op_params.weights_offset == 0) {
+              NpuFcJob job;
+              job.input = in_data;
+              job.filter = filter_data;
+              job.bias = bias_data;
+              job.output = out_data;
+              job.rows = rows;
+              job.accum_depth = accum_depth;
+              job.out_depth = out_depth;
+              job.input_offset = op_params.input_offset;
+              job.output_multiplier = op_params.output_multiplier;
+              job.output_shift = op_params.output_shift;
+              job.output_offset = op_params.output_offset;
+              job.activation_min = op_params.quantized_activation_min;
+              job.activation_max = op_params.quantized_activation_max;
+              if (npu_fc_supported(job)) {
+                npu_fc_run(job, /*keep_y=*/false, /*x_in_store=*/true, x_base);
+                gplan::KeepXCopy();
+                if (rows == batches) {
+                  gplan::SetInDdr(out_index);
+                } else {
+                  gplan::SetInDdrPrefix(
+                      out_index,
+                      static_cast<uint32_t>(rows) *
+                          static_cast<uint32_t>(out_depth));
+                }
+                break;
+              }
+            }
+#endif
+            if (rows < batches) {
+              const int32_t in_dims[2] = {rows, accum_depth};
+              const int32_t out_dims[2] = {rows, out_depth};
+              tflite::reference_integer_ops::FullyConnected(
+                  op_params, RuntimeShape(2, in_dims), in_data, filter_shape,
+                  filter_data, tflite::micro::GetTensorShape(bias), bias_data,
+                  RuntimeShape(2, out_dims), out_data);
+            } else {
+              tflite::reference_integer_ops::FullyConnected(
+                  op_params, tflite::micro::GetTensorShape(input), in_data,
+                  tflite::micro::GetTensorShape(filter), filter_data,
+                  tflite::micro::GetTensorShape(bias), bias_data,
+                  tflite::micro::GetTensorShape(output), out_data);
+            }
 #if NPU_ENABLE
             // (the matrix engine wrote it straight to DDR)
-            if (rows == batches && *npu_last_fc_output() == out_data) {
-              gplan::SetInDdr(out_index);
+            if (*npu_last_fc_output() == out_data) {
+              if (rows == batches) {
+                gplan::SetInDdr(out_index);
+              } else {
+                gplan::SetInDdrPrefix(
+                    out_index,
+                    static_cast<uint32_t>(rows) *
+                        static_cast<uint32_t>(out_depth));
+              }
             }
 #endif
             break;

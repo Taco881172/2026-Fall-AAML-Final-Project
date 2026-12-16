@@ -90,6 +90,10 @@ void GroupTail(TfLiteContext* context, const gplan::LnChain& chain,
 bool GroupRun(const TfLiteNode* node);
 // At any node of a group: true = GroupRun has done it already.
 bool Absorbed(const TfLiteNode* node);
+// Fast InvokeSubgraph check (when no per-node profiler is attached): skips
+// dead nodes, absorbed LayerNorm nodes, and RESHAPE / TRANSPOSE chain tails
+// whose end tensor was already provided.
+bool SkipNode(TfLiteContext* context, const TfLiteNode* node, int builtin_code);
 
 // ---- Prepare: recordings from the model ------------------------------------
 // The expected contents of a tensor, as far as Prepare can tell:

@@ -125,7 +125,9 @@ bool IsVirtual(int tensor);
 // producer after ResetForm(); cleared by ResetForm() and by anything here
 // that writes into the tensor.
 void SetInDdr(int tensor);
+void SetInDdrPrefix(int tensor, uint32_t bytes);
 bool InDdr(int tensor);
+bool InDdrPrefix(int tensor, size_t bytes);
 // ResetForm(), then no period, then (is_virtual) SetVirtual(): what a
 // producer that leaves a plain or a virtual tensor does, in one call
 // (fast_node.h).
@@ -234,6 +236,7 @@ void ConsumeXStore(int tensor);            // the next layer has used it
 // The tensor stays a normal tensor in every other respect.
 void SetXCopy(int tensor, int rows, int cols, int base);
 bool XCopy(int tensor, int rows, int cols, int* base);
+bool XCopyState(int tensor, int* rows, int* cols, int* base);
 void KeepXCopy();
 
 // ---- a tensor that is also in the residual store (rev 11) -------------------
@@ -285,6 +288,8 @@ const int kMergeSlot = 2;
 const int kMaxColumnSums = 1024;
 int32_t* ColumnSumBuffer();
 void SetColumnSums(int tensor, int count);          // sums are in the buffer
+void SetColumnSumsInNpu(int tensor, int count);     // sums are still in NPU
+bool ColumnSumsInNpu(int tensor, int* count);
 const int32_t* ColumnSums(int tensor, int* count);  // nullptr = none
 // The consumer has used the buffer for something else: no sums any more.
 void DropColumnSums(int tensor);
@@ -383,7 +388,9 @@ inline bool PlainTensor(int) { return true; }
 inline bool Unformed(int) { return true; }
 inline void SetVirtual(int) {}
 inline void SetInDdr(int) {}
+inline void SetInDdrPrefix(int, uint32_t) {}
 inline bool InDdr(int) { return false; }
+inline bool InDdrPrefix(int, size_t) { return false; }
 struct LnChain {};
 inline int LnRoleOf(TfLiteContext*, int, LnChain*) { return 0; }
 inline bool LnGroupStart(TfLiteContext*, int) { return false; }

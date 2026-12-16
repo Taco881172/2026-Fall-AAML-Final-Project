@@ -497,8 +497,8 @@ inline int8_t RequantProduct(int32_t acc, const QuantizationOpData& q) {
 // (On the CPU each of these takes about 85 cycles, 512 of them per node.)
 // The products are written over the column sums, which `sums` must be; they
 // are dropped. False = nothing was done, the caller computes the block.
-bool RequantProductsOnNpu(int rhs_index, const int32_t* sums, int count,
-                          int32_t p_term, int32_t v_term,
+bool RequantProductsOnNpu(int rhs_index, const int32_t* sums, bool sums_in_npu,
+                          int count, int32_t p_term, int32_t v_term,
                           const QuantizationOpData& q, int8_t* block) {
 #if NPU_ENABLE
   int32_t* products = gplan::ColumnSumBuffer();
@@ -518,10 +518,17 @@ bool RequantProductsOnNpu(int rhs_index, const int32_t* sums, int count,
   job.activation_min = q.output_activation_min;
   job.activation_max = q.output_activation_max;
   // the zeros are NPU_FC_MAX_OUTC words: enough weights for that many rows
-  if (products != sums || count > NPU_FC_MAX_OUTC || !npu_fc_supported(job)) {
+  if ((!sums_in_npu && products != sums) || count > NPU_FC_MAX_OUTC ||
+      !npu_fc_supported(job)) {
     return false;
   }
-  for (int i = 0; i < count; ++i) products[i] = p_term * (sums[i] + v_term);
+  if (sums_in_npu) {
+    for (int i = 0; i < count; ++i) {
+      products[i] = p_term * (npu_read_colsum(i) + v_term);
+    }
+  } else {
+    for (int i = 0; i < count; ++i) products[i] = p_term * (sums[i] + v_term);
+  }
   gplan::DropColumnSums(rhs_index);
   npu_clean_range(products, sizeof(int32_t) * static_cast<size_t>(count));
   npu_clean_range(zeros, sizeof(int32_t) * NPU_FC_MAX_OUTC);
@@ -537,8 +544,8 @@ bool RequantProductsOnNpu(int rhs_index, const int32_t* sums, int count,
 #endif
   return true;
 #else
-  (void)rhs_index; (void)sums; (void)count; (void)p_term; (void)v_term;
-  (void)q; (void)block;
+  (void)rhs_index; (void)sums; (void)sums_in_npu; (void)count;
+  (void)p_term; (void)v_term; (void)q; (void)block;
   return false;
 #endif  // NPU_ENABLE
 }
@@ -587,8 +594,10 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
       // for every row r. The 125 identical rows of every head, transposed
       // and reshaped, are one block of H*D bytes repeated: deliver that.
       int count = 0;
-      const int32_t* sums = gplan::ColumnSums(rhs_index, &count);
-      if (sums != nullptr) {
+      const bool sums_in_npu = gplan::ColumnSumsInNpu(rhs_index, &count);
+      const int32_t* sums =
+          sums_in_npu ? nullptr : gplan::ColumnSums(rhs_index, &count);
+      if (sums_in_npu || sums != nullptr) {
         const TfLiteIntArray* rd = rhs_view.dims;
         int8_t* block = gplan::SlotBuffer(gplan::kMergeSlot, count);
         TF_LITE_ENSURE(context, merge_end >= 0 && block != nullptr &&
@@ -600,14 +609,19 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
         const int32_t p_term =
             gplan::PrefixOf(lhs_index, &lhs_view, 1)[0] - q.lhs_zero_point;
         const int32_t v_term = -keys * q.rhs_zero_point;
-        if (!RequantProductsOnNpu(rhs_index, sums, count, p_term, v_term, q,
-                                  block)) {
+        const bool on_npu = RequantProductsOnNpu(
+            rhs_index, sums, sums_in_npu, count, p_term, v_term, q, block);
+        if (!on_npu) {
+          if (sums == nullptr) sums = gplan::ColumnSums(rhs_index, &count);
           for (int i = 0; i < count; ++i) {
             block[i] = RequantProduct(p_term * (sums[i] + v_term), q);
           }
         }
         gplan::SetAlias(merge_end, block);
         gplan::SetCompact(merge_end, static_cast<uint32_t>(count));
+        if (on_npu) {
+          gplan::SetInDdrPrefix(merge_end, static_cast<uint32_t>(count));
+        }
         gplan::SetProvided(merge_end);
         gplan::SetVirtual(out_index);
         return kTfLiteOk;

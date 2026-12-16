@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "fast_ops.h"
+#include "tensorflow/lite/schema/schema_generated.h"
 
 #if NPU_ENABLE
 #include "attn_chain.h"
@@ -103,6 +104,7 @@ struct UniformRec {
 };
 
 struct RsqrtRec {
+  int in;
   const TfLiteEvalTensor* e_in;
   const TfLiteEvalTensor* e_out;
   const int8_t* lut;
@@ -411,10 +413,12 @@ bool Run(const TfLiteNode* node) {
     }
     case kRsqrt: {
       const RsqrtRec& r = rsqrt_pool[slot];
+      if (r.in >= 0 && !gplan::PlainTensor(r.in)) return false;
       if (!LutBytes(r.e_in->data.int8, r.e_out->data.int8, r.lut, r.count,
                     r.min_in)) {
         return false;
       }
+      gplan::FreshOutput(out, false);
       FAST_NODE_COUNT(hits, kRsqrt);
       return true;
     }
@@ -606,7 +610,7 @@ void PlanFinished(TfLiteContext* context) {
     const int sq_rows =
         fastops::RowsForPrefix(sg, gplan::NeededPrefix(context, sc->node));
     if (gplan::MeanUse(context, sq) != 2 || sg.cols != ch.cols ||
-        sq_rows != sg.rows || sq_rows != rows1 ||
+        sq_rows > sg.rows || sq_rows != rows1 ||
         sq_rows * sg.cols < fastkernel::kNpuMinElements ||
         sq_rows > gplan::kMaxRowSums ||
         (s1 ? sg.kind1 : sg.kind2) != fastops::kFull ||
@@ -880,42 +884,91 @@ bool GroupRun(const TfLiteNode* node) {
     }
     g.bound = true;
   }
-  // The state the recording started in: the row sums of X in the NPU, X
-  // itself in the Y store waiting to be written out.
+  // Two entry states:
+  //   (a) X in the Y store (YStoreShared) with row sums in the NPU, or
+  //   (b) X already a plain tensor in DDR with row sums ready (e.g. after
+  //       gathered embedding ADD).
   int ys_rows = 0, ys_cols = 0;
   gplan::YStoreShape(&ys_rows, &ys_cols);
-  if (!gplan::RowSumsInNpu(g.x, g.rows1, g.cols) ||
-      gplan::YStoreTensor() != g.x || !gplan::YStoreShared() ||
-      ys_rows != g.sqjob.rows || ys_cols != g.cols) {
-    return false;
+  const bool from_ystore =
+      gplan::RowSumsInNpu(g.x, g.rows1, g.cols) &&
+      gplan::YStoreTensor() == g.x && gplan::YStoreShared() &&
+      ys_rows == g.sqjob.rows && ys_cols == g.cols;
+  const int32_t* cpu_sums = nullptr;
+  if (!from_ystore) {
+    const size_t x_bytes =
+        static_cast<size_t>(g.sqjob.rows) * static_cast<size_t>(g.cols);
+    if (gplan::YStoreTensor() == g.x || !gplan::PlainTensor(g.x) ||
+        !gplan::InDdrPrefix(g.x, x_bytes)) {
+      return false;
+    }
+    cpu_sums = gplan::RowSums(g.x, g.rows1, g.cols);
+    if (cpu_sums == nullptr) return false;
   }
   group_open = -1;
 
-  // 1. MEAN(X): the NPU, from the row sums (reduce_common.cc, MeanFast)
-  {
-    NpuPromiseScope promises;
-    npu_promise_in_ddr(g.thr1);
-    npu_mean_run(g.thr1, g.rows1, g.out1);
+  if (from_ystore) {
+    // 1. MEAN(X): the NPU, from the row sums (reduce_common.cc, MeanFast)
+    {
+      NpuPromiseScope promises;
+      npu_promise_in_ddr(g.thr1);
+      npu_mean_run(g.thr1, g.rows1, g.out1);
+      gplan::ResetForm(g.mean);
+      gplan::SetPeriod(g.mean, 0);
+      gplan::SetInDdrPrefix(g.mean, static_cast<uint32_t>(g.rows1));
+    }
+    // 2. SQUARED_DIFFERENCE(X, mean): X in the Y store, written to memory by
+    //    this job; only its row sums are kept.
+    gplan::ResetForm(g.sq);
+    gplan::SetPeriod(g.sq, 0);
+    {
+      NpuPromiseScope promises;
+      npu_promise_in_ddr(g.out1);
+      npu_ew_run(g.sqjob);
+    }
+    gplan::SetRowSumsInNpu(g.sq, g.sqjob.rows, g.cols);
+    gplan::SetVirtual(g.sq);
+    gplan::YStoreWritten(g.x);
+    absorbed[g.sq] = 1;
+  } else {
+    // 1. MEAN(X) from the CPU row-sum buffer (exact 8-step binary search).
+    for (int r = 0; r < g.rows1; ++r) {
+      const int32_t s = cpu_sums[r];
+      int pos = 0;
+      for (int step = 128; step > 0; step >>= 1) {
+        if (g.thr1[pos + step - 1] <= s) pos += step;
+      }
+      g.out1[r] = static_cast<int8_t>(pos - 128);
+    }
+    gplan::ResetForm(g.mean);
     gplan::SetPeriod(g.mean, 0);
+    // 2. SQUARED_DIFFERENCE(X, mean): stream X from DDR, clean g.out1 once.
+    NpuEwJob sq = g.sqjob;
+    sq.store_operand = 0;
+    sq.store_writeback = false;
+    if (g.sq_x_first) {
+      sq.in1 = g.tail.x;
+    } else {
+      sq.in2 = g.tail.x;
+    }
+    gplan::ResetForm(g.sq);
+    gplan::SetPeriod(g.sq, 0);
+    {
+      NpuPromiseScope promises;
+      npu_promise_in_ddr(g.tail.x);
+      npu_ew_run(sq);
+    }
+    gplan::SetInDdrPrefix(g.mean, static_cast<uint32_t>(g.rows1));
+    gplan::SetRowSumsInNpu(g.sq, g.sqjob.rows, g.cols);
+    gplan::SetVirtual(g.sq);
+    absorbed[g.sq] = 1;
   }
-  // 2. SQUARED_DIFFERENCE(X, mean): X in the Y store, written to memory by
-  //    this job; only its row sums are kept (squared_difference.cc,
-  //    fast_kernel.h RunBinary)
-  gplan::ResetForm(g.sq);
-  gplan::SetPeriod(g.sq, 0);
-  {
-    NpuPromiseScope promises;
-    npu_ew_run(g.sqjob);
-  }
-  gplan::SetRowSumsInNpu(g.sq, g.sqjob.rows, g.cols);
-  gplan::SetVirtual(g.sq);
-  gplan::YStoreWritten(g.x);
-  absorbed[g.sq] = 1;
   // 3. MEAN of it
   {
     NpuPromiseScope promises;
     npu_promise_in_ddr(g.thr2);
     npu_mean_run(g.thr2, g.rows2, g.out2);
+    gplan::ResetForm(g.var);
     gplan::SetPeriod(g.var, 0);
   }
   absorbed[g.var] = 1;
@@ -968,6 +1021,37 @@ bool Absorbed(const TfLiteNode* node) {
   const int out = node->outputs->data[0];
   if (!InRange(out) || !absorbed[out]) return false;
   absorbed[out] = 0;
+  return true;
+}
+
+bool SkipNode(TfLiteContext* context, const TfLiteNode* node,
+              int builtin_code) {
+  if (node->outputs == nullptr || node->outputs->size < 1) return false;
+  if (node->outputs->size == 1) {
+    const int out = node->outputs->data[0];
+    if (gplan::IsDeadTensor(out)) return true;
+    if (InRange(out) && absorbed[out]) {
+      absorbed[out] = 0;
+      return true;
+    }
+    if (builtin_code == tflite::BuiltinOperator_RESHAPE ||
+        builtin_code == tflite::BuiltinOperator_TRANSPOSE) {
+      const int end = gplan::ChainEndOf(context, out);
+      if (end >= 0 && gplan::Provided(end)) {
+        if (out != end) {
+          gplan::ResetForm(out);
+          gplan::SetVirtual(out);
+        } else if (gplan::Alias(end) == nullptr) {
+          gplan::SetVirtual(out);
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+  for (int i = 0; i < node->outputs->size; ++i) {
+    if (!gplan::IsDeadTensor(node->outputs->data[i])) return false;
+  }
   return true;
 }
 
@@ -1150,7 +1234,8 @@ void PlanRsqrt(TfLiteContext* context, const TfLiteNode* node,
   const int out = node->outputs->data[0];
   RsqrtRec* r = Slot(out, kRsqrt, rsqrt_pool, kRsqrtPool, &rsqrt_used);
   if (r == nullptr) return;
-  r->e_in = Eval(context, node->inputs->data[0]);
+  r->in = node->inputs->data[0];
+  r->e_in = Eval(context, r->in);
   r->e_out = Eval(context, out);
   r->lut = lut;
   r->min_in = min_in;
@@ -1303,6 +1388,7 @@ void RecordRsqrt(int out, const TfLiteEvalTensor* e_in,
                  int32_t min_in) {
   RsqrtRec* r = Slot(out, kRsqrt, rsqrt_pool, kRsqrtPool, &rsqrt_used);
   if (r == nullptr) return;
+  r->in = -1;
   r->e_in = e_in;
   r->e_out = e_out;
   r->lut = lut;
