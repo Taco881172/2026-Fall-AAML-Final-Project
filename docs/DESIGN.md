@@ -1,6 +1,6 @@
-# 設計：第 25–35 步改了什麼
+# 設計：第 25–39 步改了什麼
 
-**目標｜在第 24 步（137 ms）之上，再快 29%（97 ms）。**
+**目標｜在第 24 步（137 ms）之上，再快 40%（板上每筆 82–83 ms，5 筆合計 414 ms）。**
 
 profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板上數字見 [HISTORY.md](../HISTORY.md)。
 
@@ -19,6 +19,10 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 | 33 | `build_SoC.tcl` 不能改；換回範本後 85、80 MHz 都不過，最差在 D-cache | D-cache index 提前一拍存進暫存器；除法器改迭代式 | 85 MHz，WNS +0.155，板上 113.6 ms |
 | 34 | D-cache 剩下的長路徑是 tag 比對 → 下一拍的 index | index 不等比對結果，miss 時多等兩拍 | 90 MHz，WNS +0.088，板上 107 ms |
 | 35 | FC + residual 的結果先寫回 DDR、LN 再讀回來；residual 每次從 DDR 載入 | residual store；LN 的 SQDIFF 直接讀 Y store、同時寫回 | 95 MHz，WNS +0.041，板上 97 ms |
+| 36 | LN 變異數計算與寫回搶 Y store；首次推論 LN 錄製較慢 | NPU rev 13 寫回順便查表加總（`FLAGS.tbl`）；`Prepare` 完成時預組 `LnGroup` | 95 MHz，板上 94 ms（5 筆 470 ms） |
+| 37 | 3 個非 Y store 的 LN 沒融合；最後一層單列運算與死節點進 kernel 開銷大 | 17/17 LN 全部融合、單列 NPU FC/LN、零拷貝 `STRIDED_SLICE`、`InvokeSubgraph` 快速跳過 | 95 MHz，板上 93 ms（5 筆 465 ms） |
+| 38 | I-cache LUT 壅塞卡住 100 MHz；多列寫回每列重發 AXI burst | I-cache tag/valid 進 BRAM；NPU `y_contig` 合併連續寫回；DDR residency 免掃 D-cache | 100 MHz，WNS +0.136，板上 86 ms（5 筆 434 ms） |
+| 39 | 105 MHz 卡在分支 flush、D-cache 位址 mux、DSP 乘法器與 barrel shifter | 複製單 LUT6 `redirect_flush`、提前暫存 D-cache 位址、原生 `DSP48E1` 管線、radix-4 shifter | 105 MHz，WNS +0.054，板上 **82–83 ms**（5 筆 **414 ms**） |
 
 ## 第 25 步：85 MHz
 
@@ -109,6 +113,41 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
   - `ForwardUnit.v`：`redirect_flush`（分支比較的結果，很晚才到）只用來在兩個算好的選擇之間挑一個。
   - `npu_fc.v`：requant 每列的右移量和捨入遮罩提前一級查好；`rsum` 晚一拍從暫存器寫入（同一列連續寫入時旁路）。
 - `npu_fc.v`、`npu_api.h`、`graph_plan.cc/.h`、`fast_kernel.h`、`ln_chain.h`、`ALU.v`、`ForwardUnit.v`、`Backend_top.v`、`hot_text.ld`；selftest 在 `sw/host/host_main.cc`（各有一個故意改壞 RTL 的檢查確認測得到）。
+
+## 第 36 步：NPU rev 13 與 Prepare 期 LN 群組融合，95 MHz
+
+- **NPU rev 13（`FLAGS.tbl`）**：LN 的 `SQUARED_DIFFERENCE` 每列先對 256 種輸入值建結果表，寫回器把 Y store 寫回 DDR 時順便查表累加列總和，省去分開掃描的等待（每筆約 −21 萬 cycles）。同時將 BTB 更新延後一拍、walker 位址選擇改單一暫存器。
+- **Prepare 期預組 `LnGroup`**：在 `AllocateTensors()` 結束（`PlanFinished`）時就根據靜態圖與量化參數組好十節點 LayerNorm 群組描述符（`GroupRun`），讓第 1 筆 `Invoke()` 也直接走融合路徑，不再有首次錄製落差。
+- 板上 5 筆 470 ms（`44,722,089` cycles，`27_95mhz_rev13.trace`）。
+
+## 第 37 步：全圖 17 個 LN 融合、單列 NPU 路徑與快速派發，95 MHz
+
+- **17/17 LayerNorm 全部融合**：將 `LnGroup` 擴展到輸入不在 Y store 的 3 個 LayerNorm（embedding 與最後區段），全圖 17 個 LN 皆由第一個 `MEAN` 一次跑完。
+- **單列與零拷貝路徑**：最後一層 `[CLS]` 單列 `FULLY_CONNECTED` / LayerNorm 直接走 NPU；`STRIDED_SLICE` 符合前綴條件時改用零拷貝 alias；uniform-head attention 的 `V` 投影由 `NpuFcColsumDirect` 直接在 NPU 算好 column sums；`InvokeSubgraph` 在無 profiler 時直接跳過死節點與已被吸收的節點（`SkipNode`，並修正多輸出節點的 `IsDead` 檢查）。
+- 板上 5 筆 465 ms（`44,253,288` cycles，`28_95mhz_step4.trace`）。
+
+## 第 38 步：100 MHz、NPU `y_contig` 連續寫回與 DDR 快取承諾
+
+- **100 MHz 時序收斂**：把 64 KB I-cache 的 tag 與 valid 陣列移進 BRAM（`icache_plus.v`，省約 3.3 k LUT 並消除分散式 RAM 長走線），搭配 `ForwardUnit.v` / `MEM.v` / `npu_fc.v` 扇出與管線切分，在不改 `build_SoC.tcl` 下於 100 MHz 收斂至 WNS +0.136 ns。
+- **NPU `y_contig` 連續寫回合併**：當輸出寬度等於單列 stride（512 bytes）或只有單列（`rows == 1`）時，寫回器跨列合併成連續的長 AXI burst（單是 64 KB FC 就省約 15.9 萬 cycles/筆）。
+- **DDR residency 快取掃描省略**：由 NPU 直接寫入 DDR 且 CPU 未曾覆寫的 `SlotBuffer` 與 split/merge 輸出標記 `SetInDdrPrefix`，下游 `BATCH_MATMUL` 以 `npu_promise_in_ddr` 略過多餘的 D-cache write-back walk（每筆少約 8 萬次 cache line 檢查）。
+- 板上 5 筆 434 ms（`43,465,710` cycles，每筆 86–87 ms，`29_100mhz_ycontig.trace`、`30_100mhz_step4b.trace`）。
+
+## 第 39 步：105 MHz 結構性時序收斂（板上 82–83 ms）
+
+把 105 MHz（週期 `9.524 ns`）所有違規路徑逐一從結構上切開，全程維持範本 `build_SoC.tcl` 與 `.xdc` 不變：
+
+| 區塊 | 改法 | 檔案 |
+|---|---|---|
+| 分支 flush 與目標位址 | `BranchUnit` 輸出 `(lt_o, eq_o)`，以 Shannon 展開複製三組單 `LUT6` 的 `redirect_flush*`；分支／`JALR` 目標改走獨立加法器，脫離 `ALU_out` | `BranchUnit.v`、`Backend_top.v`、`PipelineCtrl.v` |
+| 指令解碼扇出 | `ID_Reg` 拆開 `payload_en` 並拿掉 `reg_inst[31:0]` 的同步 `clear`，改由 `Decode` 以 `ID_pc_valid_out` 遮罩控制訊號，從 `redirect_flush` 扇出移除 97 個 FF | `ID_Reg.v`、`Decode.v` |
+| D-cache 位址與 clean | 在 `Backend_top` 提前一拍暫存完整 32-bit `d_cache_daddr_r`（拿掉 tag 比對前的兩層 32-bit mux）；`clean_all_i` 加一拍 `CL_PREP` 並讓 `idx_n` 只看已暫存的 `cs` | `Backend_top.v`、`dcache_pro.v`、`mmu_cache_ctrl.v`、`RAS.v` |
+| 乘法器 | 輸入運算元先暫存一拍並拿掉乘積非同步 reset，讓 Vivado 原生收進 `DSP48E1` 內部管線暫存器（每筆僅 +4.9 k cycles = +0.06%，消除 49 個 >4 ns 的 DSP 違規終點） | `DSP_Multiplier.v` |
+| Forwarding 與 Shifter | `ForwardUnit` 為 ALU、shifter、branch 各自複製 2-bit 選擇暫存器；獨立 5-bit `shamt_w`（扇出 83 → 4）；barrel shifter 改寫成 3 級 `LUT6` 的 radix-4 架構 | `ForwardUnit.v`、`Exec.v`、`ALU_top.v`、`ALU.v`、`ALU_barrel_shifter.v` |
+| NPU 微幅修整 | walker 提前暫存 `c_is_head / c_is_last` 取代 32-bit 比較；簡化 `npu_fc.v` 的 `tbl_room_n` 判斷 | `NPU.v`、`npu_fc.v` |
+
+- **結果**：105 MHz 時序一次全過（**WNS +0.054 ns、WHS +0.012 ns、WPWS +0.206 ns**，47.7 k LUT / 49.3 k FF / 129 BRAM / 240 DSP）。
+- **板上實測**：5 / 5 PASS，5 筆合計 **414 ms**（`43,517,982` cycles；第 0 筆 **83 ms**，第 1–4 筆穩定 **82 ms**，逐節點 checksum `31_105mhz_final.trace` 與 host 參考 0 mismatch）。
 
 ## 驗證
 

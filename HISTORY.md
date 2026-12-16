@@ -2,52 +2,56 @@
 
 Every step was measured on the board.
 
-- **Cycles**: one sample, sum of all nodes, measured with the per-node tracer.
+- **Cycles**: one sample, sum of all nodes (or full `Invoke()` on steps 33–39), measured on the board.
 - **Time**: cycles / clock.
 - Traces are in `Platform/tools/profiles/` (`<step>_<name>.trace`).
 
-| Step | Commit    | Change                                                                  | Clock  | Cycles   | Time      |
-|-----:|-----------|-------------------------------------------------------------------------|-------:|---------:|----------:|
-| 0    | `278b30c` | Template software                                                       | 65 MHz | 52.63 G  | 809.7 s   |
-| 1    | `1f11cc4` | NPU dot product for FC and BATCH_MATMUL                                 | 65 MHz | 5.02 G   | 77.3 s    |
-| 2    | `15feaf9` | Software optimization                                                   | 65 MHz | 1.79 G   | 27.5 s    |
-| 3    | `6d83d64` | Matrix engine for FC                                                    | 65 MHz | 841.6 M  | 12.9 s    |
-| 4    | `c051473` | Element-wise ops on the NPU (LayerNorm, residual)                       | 65 MHz | 234.0 M  | 3.60 s    |
-| 5    | `f25e1c5` | BATCH_MATMUL on the matrix engine                                       | 65 MHz | 180.3 M  | 2.77 s    |
-| 6    | `852c652` | Cache coherence in hardware                                             | 65 MHz | 176.5 M  | 2.72 s    |
-| 7    | `39f53f5` | Attention chain on the NPU                                              | 65 MHz | 127.5 M  | 1.96 s    |
-| 8    | `f2a9539` | Outputs written in their final layout, two weights per cycle            | 65 MHz | 36.66 M  | 564.1 ms  |
-| 9    | `40d1b59` | LayerNorm tail in one NPU pass                                          | 70 MHz | 29.27 M  | 418.2 ms  |
-| 10   | `decd403` | Tables for MEAN, SOFTMAX and TANH                                       | 70 MHz | 25.21 M  | 360.2 ms  |
-| 11   | `ad1dff1` | Four weights per cycle, tables loaded from DDR                          | 60 MHz | 17.87 M  | 297.8 ms  |
-| 12   | `9e82ff6` | Plan at Prepare, software caches, dead mask ops skipped                 | 60 MHz | 16.68 M  | 278.0 ms  |
-| 13   | `6ec7441` | GATHER read in place by the NPU, bucket index for MEAN                  | 60 MHz | 15.99 M  | 266.6 ms  |
-| 14   | `215dbc4` | Smaller MEAN bucket index                                               | 60 MHz | 15.78 M  | 263.0 ms  |
-| 15   | `593d11a` | FC result stays in the NPU for the residual ADD                         | 60 MHz | 15.38 M  | 256.3 ms  |
-| 16   | `0de138f` | FFN intermediate stays in the NPU                                       | 60 MHz | 14.41 M  | 240.2 ms  |
-| 17   | `76d07be` | Small nodes replay results recorded at Prepare                          | 60 MHz | 13.79 M  | 229.9 ms  |
+| Step | Commit    | Change                                                                  | Clock   | Cycles   | Time      |
+|-----:|-----------|-------------------------------------------------------------------------|--------:|---------:|----------:|
+| 0    | `278b30c` | Template software                                                       | 65 MHz  | 52.63 G  | 809.7 s   |
+| 1    | `1f11cc4` | NPU dot product for FC and BATCH_MATMUL                                 | 65 MHz  | 5.02 G   | 77.3 s    |
+| 2    | `15feaf9` | Software optimization                                                   | 65 MHz  | 1.79 G   | 27.5 s    |
+| 3    | `6d83d64` | Matrix engine for FC                                                    | 65 MHz  | 841.6 M  | 12.9 s    |
+| 4    | `c051473` | Element-wise ops on the NPU (LayerNorm, residual)                       | 65 MHz  | 234.0 M  | 3.60 s    |
+| 5    | `f25e1c5` | BATCH_MATMUL on the matrix engine                                       | 65 MHz  | 180.3 M  | 2.77 s    |
+| 6    | `852c652` | Cache coherence in hardware                                             | 65 MHz  | 176.5 M  | 2.72 s    |
+| 7    | `39f53f5` | Attention chain on the NPU                                              | 65 MHz  | 127.5 M  | 1.96 s    |
+| 8    | `f2a9539` | Outputs written in their final layout, two weights per cycle            | 65 MHz  | 36.66 M  | 564.1 ms  |
+| 9    | `40d1b59` | LayerNorm tail in one NPU pass                                          | 70 MHz  | 29.27 M  | 418.2 ms  |
+| 10   | `decd403` | Tables for MEAN, SOFTMAX and TANH                                       | 70 MHz  | 25.21 M  | 360.2 ms  |
+| 11   | `ad1dff1` | Four weights per cycle, tables loaded from DDR                          | 60 MHz  | 17.87 M  | 297.8 ms  |
+| 12   | `9e82ff6` | Plan at Prepare, software caches, dead mask ops skipped                 | 60 MHz  | 16.68 M  | 278.0 ms  |
+| 13   | `6ec7441` | GATHER read in place by the NPU, bucket index for MEAN                  | 60 MHz  | 15.99 M  | 266.6 ms  |
+| 14   | `215dbc4` | Smaller MEAN bucket index                                               | 60 MHz  | 15.78 M  | 263.0 ms  |
+| 15   | `593d11a` | FC result stays in the NPU for the residual ADD                         | 60 MHz  | 15.38 M  | 256.3 ms  |
+| 16   | `0de138f` | FFN intermediate stays in the NPU                                       | 60 MHz  | 14.41 M  | 240.2 ms  |
+| 17   | `76d07be` | Small nodes replay results recorded at Prepare                          | 60 MHz  | 13.79 M  | 229.9 ms  |
 | 18   | `4ad4699` | One-pass softmax, write-back during compute, residual ADD inside FC, MEAN on the NPU | 60 MHz | 12.21 M | 203.4 ms |
-| 19   | `f51ca8d` | Faster D-cache walker                                                   | 60 MHz | 11.91 M  | 198.4 ms  |
-| 20   | `d7bad4e` | CPU: 32 KB I-cache, shorter critical paths                              | 70 MHz | 11.81 M  | 168.7 ms  |
-| 21   | `b4a3177` | LayerNorm output also stays in the NPU, lower fixed costs               | 70 MHz | 11.16 M  | 159.4 ms  |
-| 22   | `6448383` | Attention-out FC and its residual ADD in one pass                       | 70 MHz | 10.99 M  | 157.1 ms  |
-| 23   | `a3b1577` | CPU timing fixes, MEAN two rows at a time                               | 75 MHz | 10.99 M  | 146.6 ms  |
-| 24   | `b62e5a1` | CPU timing fixes                                                        | 80 MHz | 11.07 M  | 138.3 ms  |
-| 25   | `381333a` | CPU timing fixes                                                        | 85 MHz | 11.25 M  | sim       |
-| 26   | `a2686bb` | 64 KB I-cache                                                           | 85 MHz | 10.91 M  | sim       |
-| 27   | `af3f282` | NPU: LayerNorm variance at two elements per cycle                       | 85 MHz | 10.44 M  | sim       |
-| 28   | `d7933e7` | Steps 25 to 27 together, Vivado strategy for `impl_1`                   | 85 MHz | 10.37 M  | 122.0 ms  |
-| 29   | `661d976` | NPU: LayerNorm tail at two elements per cycle                           | 85 MHz | 9.73 M   | sim       |
-| 30   | `9a019ad` | CPU: forwarding select registered one cycle early                       | 85 MHz | 9.88 M   | 116.2 ms  |
-| 31   | `4c08ac4` | Hot functions placed in distinct I-cache sets                           | 85 MHz | 9.76 M   | 114.8 ms  |
-| 32   | `6fecb93` | LayerNorm tail ADD and MEAN replayed from a recording                   | 85 MHz | 9.67 M   | 113.8 ms  |
+| 19   | `f51ca8d` | Faster D-cache walker                                                   | 60 MHz  | 11.91 M  | 198.4 ms  |
+| 20   | `d7bad4e` | CPU: 32 KB I-cache, shorter critical paths                              | 70 MHz  | 11.81 M  | 168.7 ms  |
+| 21   | `b4a3177` | LayerNorm output also stays in the NPU, lower fixed costs               | 70 MHz  | 11.16 M  | 159.4 ms  |
+| 22   | `6448383` | Attention-out FC and its residual ADD in one pass                       | 70 MHz  | 10.99 M  | 157.1 ms  |
+| 23   | `a3b1577` | CPU timing fixes, MEAN two rows at a time                               | 75 MHz  | 10.99 M  | 146.6 ms  |
+| 24   | `b62e5a1` | CPU timing fixes                                                        | 80 MHz  | 11.07 M  | 138.3 ms  |
+| 25   | `381333a` | CPU timing fixes                                                        | 85 MHz  | 11.25 M  | sim       |
+| 26   | `a2686bb` | 64 KB I-cache                                                           | 85 MHz  | 10.91 M  | sim       |
+| 27   | `af3f282` | NPU: LayerNorm variance at two elements per cycle                       | 85 MHz  | 10.44 M  | sim       |
+| 28   | `d7933e7` | Steps 25 to 27 together, Vivado strategy for `impl_1`                   | 85 MHz  | 10.37 M  | 122.0 ms  |
+| 29   | `661d976` | NPU: LayerNorm tail at two elements per cycle                           | 85 MHz  | 9.73 M   | sim       |
+| 30   | `9a019ad` | CPU: forwarding select registered one cycle early                       | 85 MHz  | 9.88 M   | 116.2 ms  |
+| 31   | `4c08ac4` | Hot functions placed in distinct I-cache sets                           | 85 MHz  | 9.76 M   | 114.8 ms  |
+| 32   | `6fecb93` | LayerNorm tail ADD and MEAN replayed from a recording                   | 85 MHz  | 9.67 M   | 113.8 ms  |
 | 33   | `8b353f0` | Template `build_SoC.tcl` again; D-cache index in registers, iterative divider | 85 MHz | 9.66 M | 113.6 ms |
-| 34   | `70e8883` | D-cache index registers do not wait for the tag compare                 | 90 MHz | 9.69 M   | 107.7 ms  |
-| 35   | `02bb697` | NPU: residual store, LayerNorm variance from the Y store; timing fixes  | 95 MHz | 9.27 M   | 97.6 ms   |
+| 34   | `70e8883` | D-cache index registers do not wait for the tag compare                 | 90 MHz  | 9.69 M   | 107.7 ms  |
+| 35   | `02bb697` | NPU: residual store, LayerNorm variance from the Y store; timing fixes  | 95 MHz  | 9.27 M   | 97.6 ms   |
+| 36   | `5246383` | NPU: variance table during write-back; LayerNorm group planned at Prepare | 95 MHz | 8.94 M  | 94.2 ms   |
+| 37   | `52c3050` | All 17 LayerNorms fused, partial-row NPU ops, zero-copy slice, dead-node skip | 95 MHz | 8.85 M | 93.2 ms |
+| 38   | `472623e` | 100 MHz CPU timing, NPU contiguous write-back (`y_contig`), DDR promises | 100 MHz | 8.69 M  | 86.9 ms   |
+| 39   | `e876996` | 105 MHz CPU timing: radix-4 shifter, native DSP48E1 mul, early D-cache addr | 105 MHz | 8.70 M | 82.9 ms |
 
 ## Final
 
-The submitted build has no tracer: **9.27 M cycles, 97 ms** per sample at 95 MHz (488 ms for the 5 samples).
+The submitted build has no tracer: **8.70 M cycles mean (8.69 M steady-state), 82–83 ms** per sample at 105 MHz (**414 ms** / `43,517,982` cycles for the 5 samples).
 
 ## Notes
 
@@ -58,6 +62,10 @@ The submitted build has no tracer: **9.27 M cycles, 97 ms** per sample at 95 MHz
 - Step 29 alone fails timing (WNS -0.127 ns). Step 30 fixes it and uses the `Performance_NetDelay_high` strategy.
 - Steps 28 to 32 were built with an implementation strategy set in `build_SoC.tcl`. That file may not be changed, so step 33 puts the template file back. With it the step 32 design fails timing at 85 MHz (WNS -0.231 ns) and at 80 MHz (-0.208 ns), on the D-cache: address select, index mux, tag read, compare, write enables, all in one cycle. Step 33 keeps the index in registers, loaded one cycle ahead, and frees 4 k LUTs (divider): WNS +0.155 ns at 85 MHz.
 - Step 34: 90 MHz, WNS +0.088 ns. A D-cache miss costs two cycles more.
-- Steps 33 to 35: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace`, `26_95mhz_rev12.trace`).
-- Step 35: 14 residual loads and 14 write-backs less per inference (-0.40 M cycles in the SoC simulation). 95 MHz: WNS +0.041 ns. The same design without the timing fixes of this step fails at 95 MHz (WNS -1.4 ns), and an earlier build of it without the one-adder subtract ended at -0.337 ns.
-- Total: about 810 s to 97 ms, about 8300 times faster.
+- Steps 33 to 39: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace` through `31_105mhz_final.trace`).
+- Step 35: 14 residual loads and 14 write-backs less per inference (-0.40 M cycles in the SoC simulation). 95 MHz: WNS +0.041 ns.
+- Step 36: NPU rev 13 builds a 256-entry squared-difference table per row and sums variance during Y-store write-back (`FLAGS.tbl`), and `PlanFinished` assembles 10-node LayerNorm groups at `Prepare` (`470 ms` / 5 samples on board, `27_95mhz_rev13.trace`).
+- Step 37: Extends `LnGroup` to all 17/17 LayerNorms (including non-Y-store embedding and post-residual LayerNorms), routes partial-row (`[CLS]`) FC/LN and uniform-attention `V` column-sum directly through the NPU, aliases `STRIDED_SLICE`, and fast-skips dead/absorbed nodes in `InvokeSubgraph` (`465 ms` / 5 samples on board, `28_95mhz_step4.trace`).
+- Step 38: Moves I-cache tag/valid arrays to BRAM (`icache_plus.v`), adds NPU `y_contig` write-back burst merging (-159 k cycles/sample), adds `SetInDdrPrefix` / `npu_promise_in_ddr` cache-walk bypass promises, and closes 100 MHz at WNS +0.136 ns (`434 ms` / 5 samples on board, `29_100mhz_ycontig.trace`, `30_100mhz_step4b.trace`).
+- Step 39: Closes 105 MHz at WNS +0.054 ns, WHS +0.012 ns, WPWS +0.206 ns (`414 ms` / 5 samples on board, `83 ms` on sample 0 and `82 ms` on samples 1–4, `31_105mhz_final.trace`).
+- Total: about 810 s to 82.9 ms, about 9800 times faster.

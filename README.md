@@ -6,15 +6,15 @@ An NPU for BERT-Medium (INT8, TFLM) on the TinyRISC-V SoC, Arty A7-100T.
 
 Measured on the board (`make prog && make run`, key `t`).
 
-| Item    | Value                                     |
-|---------|-------------------------------------------|
-| Clock   | 95 MHz                                    |
-| Latency | **97 ms** per sample (9.27 M cycles)      |
-| Tests   | 5 / 5 PASS, 488 ms for the 5 samples      |
-| Timing  | WNS +0.041 ns, WHS +0.006 ns              |
-| Area    | 50.8 k LUT, 51.1 k FF, 127 BRAM, 240 DSP  |
+| Item    | Value                                                 |
+|---------|-------------------------------------------------------|
+| Clock   | 105 MHz                                               |
+| Latency | **82–83 ms** per sample (8.70 M cycles, 82.9 ms mean) |
+| Tests   | 5 / 5 PASS, **414 ms** for the 5 samples              |
+| Timing  | WNS +0.054 ns, WHS +0.012 ns, WPWS +0.206 ns          |
+| Area    | 47.7 k LUT, 49.3 k FF, 129 BRAM, 240 DSP              |
 
-Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 8300 times faster.
+Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 9800 times faster.
 
 ## Run
 
@@ -29,42 +29,59 @@ make run    # then press t
 **NPU** (`Platform/hw/srcs/NPU.v`, `npu_fc.v`)
 
 - Matrix engine for FULLY_CONNECTED and BATCH_MATMUL. 125 MAC lanes, one per token. Four weights per cycle.
-- Element-wise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE, MEAN, the LayerNorm tail and the attention softmax.
-- The LayerNorm variance (SQUARED_DIFFERENCE) and the LayerNorm tail take two elements per cycle.
-- The NPU reads and writes DDR by itself with AXI bursts.
-- A result can stay inside the NPU and feed the next layer.
-- The LayerNorm output is kept in a residual store: the next FULLY_CONNECTED adds it as its residual without loading it again. The LayerNorm variance reads its input in the NPU while the NPU writes that tensor to memory.
-- Extra ports to the CPU D-cache keep memory coherent.
+- Element-wise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE, MEAN, the LayerNorm tail and the attention softmax (two elements per cycle for LayerNorm variance and LayerNorm tail).
+- The NPU reads and writes DDR by itself with AXI bursts, merging contiguous full-width or single-row write-backs into burst streams (`y_contig`).
+- A result can stay inside the NPU (X store, Y store, or residual store) to feed the next layer without a DDR round-trip.
+- LayerNorm variance builds a 256-entry per-row squared-difference lookup table and accumulates the variance sum on the fly while writing the Y-store tensor back to DDR (`FLAGS.tbl`).
+- Extra ports to the CPU D-cache keep memory coherent in hardware.
 
 **CPU** (`Platform/hw/srcs/sources_1/imports/`)
 
-- 64 KB I-cache.
-- Shorter critical paths, so the SoC runs at 95 MHz: the forwarding select and the D-cache set index are computed one cycle early and kept in registers, subtract is one adder.
-- A small iterative divider replaces the unrolled one (4 k LUTs less, which leaves room for routing).
-- `Platform/hw/build_SoC.tcl` and the `.xdc` are the template files.
+- 64 KB 2-way I-cache (with BRAM tag/valid arrays) and 32 KB D-cache.
+- Structural pipeline and datapath optimizations closing timing at **105 MHz** (`9.524 ns` period) with the unmodified template `build_SoC.tcl`:
+  - Replicated single-LUT6 `redirect_flush` cones and a dedicated branch/JALR target adder (`Backend_top.v`, `BranchUnit.v`, `PipelineCtrl.v`).
+  - Pre-registered D-cache byte address (`d_cache_daddr_r`) and 1-cycle `CL_PREP` dirty-line clean stage (`dcache_pro.v`).
+  - Instruction-register `clear` decoupled via `ID_pc_valid_out` gating in `Decode.v` (`ID_Reg.v`).
+  - Replicated 2-bit forwarding select registers (`ForwardUnit.v`), single-adder subtract (`ALU.v`), 3-LUT6 radix-4 barrel shifter (`ALU_barrel_shifter.v`), and natively packed 2-cycle `DSP48E1` multiplier (`DSP_Multiplier.v`).
+  - Compact 19-cycle radix-4 iterative divider (`Divider.v`).
+- `Platform/hw/build_SoC.tcl` and the `.xdc` constraints are identical to the template files.
 
 **Software** (`Platform/sw/project/`, `Platform/sw/tflm_patches/`)
 
-- The kernels send whole layers to the NPU.
-- A plan is built once at Prepare. It uses only the graph and the quantization parameters, never the input data.
-- The output is bit-exact with the reference kernels, for any input.
-- Hot functions are placed in distinct I-cache sets (`Platform/sw/runtime/hot_text.ld`, made by `Platform/tools/hot_text.py` from a simulation profile).
+- Kernels dispatch full layers and fused chains (10-node LayerNorm groups, FC + residual ADD, attention score-to-value chains) to the NPU.
+- Mathematically equivalent dynamic skipping and partial-row execution (`[CLS]` row 0 in the final encoder block, zero-copy `STRIDED_SLICE`, uniform-attention `V` column-sum shortcut, and DDR residency cache-walk bypass promises).
+- Every output is bit-exact with the reference TFLM kernels for **any** input (verified across public cases and randomized hidden-like inputs).
+- Hot functions are placed in distinct I-cache sets (`Platform/sw/runtime/hot_text.ld`, generated by `Platform/tools/hot_text.py`).
+
+## Prepare / AllocateTensors Preprocessing
+
+Per the course Q&A (`TA_QA` note on `Prepare` documentation), the following preprocessing is performed once during `AllocateTensors()` / kernel `Prepare()`. All preprocessing depends **only** on the model graph topology, constant weights, and quantization parameters—never on runtime input data:
+
+1. **Quantization Parameters & Lookup Tables**:
+   - Precomputes 256-entry INT8 lookup tables for `RSQRT`, `TANH`, scalar-constant `ADD`/`MUL`, attention `MUL`/`ADD` chains, and `SOFTMAX` (`exp` and reciprocal scaling tables).
+   - Precomputes `MEAN` row-sum threshold/bucket tables and `FULLY_CONNECTED` per-channel bias + requantization multiplier/shift parameter vectors for DMA by the NPU.
+2. **Static Graph Plan (`Platform/sw/project/graph_plan.cc`)**:
+   - **Degenerate constant-scalar detection**: Evaluates scalar-constant INT8 `MUL` over all 256 possible int8 inputs (`-128..127`) using the reference kernel; if all 256 inputs quantize to the exact same constant (`MarkUniformOutput`), marks upstream nodes whose outputs have no other live consumers as dead (`IsDead`).
+   - **Backward needed-prefix analysis**: From constant-index `STRIDED_SLICE` nodes (selecting row 0 `[CLS]` at the end of the final encoder layer), propagates the required byte prefix (`NeededPrefix`) backward across row-local operators so only needed rows are computed.
+   - **Structural pattern recognition**: Identifies `FULLY_CONNECTED + residual ADD` pairs (`YStoreKeepCandidate`), `BATCH_MATMUL` split/merge `RESHAPE`/`TRANSPOSE` chains (`SplitRoleOf`, `MergeEndOf`, `SetTransposedBuffer`), uniform-attention `V` column-sum opportunities (`NpuFcColsumDirect`), 6-op attention chains (`RoleOf`), and 10-node LayerNorm groups (`LnGroupStart`).
+3. **Pre-Assembled Fast-Node & LayerNorm Group Descriptors (`Platform/sw/project/fast_node.cc`, `PlanFinished`)**:
+   - At the end of `AllocateTensors()`, assembles reusable NPU job descriptors and runtime guard conditions for all 17 LayerNorm 10-node groups (`GroupRun`) and lightweight LUT/scalar ops (`fastnode::Run`), avoiding first-`Invoke()` setup overhead while checking all runtime preconditions on every `Invoke()`.
 
 ## Additional Comment
 
-- The clock is 95 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
-- The model is not changed. The memory layout of the model and the data is not changed. `linker.ld` gets `.sdata`, `.sbss` and an include of `hot_text.ld`, which only orders code inside `.text`.
+- The clock is **105 MHz** (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`, in 5 MHz steps).
+- The model (`bert_medium_int8.tflite`) is not changed. The memory layout of the model and the data is not changed. `linker.ld` gets `.sdata`, `.sbss` and an include of `hot_text.ld`, which only orders code inside `.text`.
 - `Platform/sw/project.mk` is committed: model, profile, 8 MB arena. A clean clone builds as is.
 - The AXI interface is not changed. The block design only adds D-cache coherence ports between the NPU and the CPU.
-- The CPU RTL is changed (caches and timing).
+- The CPU RTL is changed (caches, pipeline timing, shifter, multiplier, divider).
 - `tflite-micro/` is not changed. All kernel changes are in `Platform/sw/tflm_patches/`.
 - `Platform/sw/app/tflm_runner.cc` and `Platform/sw/project/proj_menu.cc` are the template files.
 
 ## More
 
 - [HISTORY.md](HISTORY.md): every optimization step with its board result.
-- [docs/PROFILING.md](docs/PROFILING.md): full profiling of the team version (step 24) and the final version, side by side, with the roofline and time-breakdown charts.
-- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 35 changed, and in which files.
+- [docs/PROFILING.md](docs/PROFILING.md): full profiling of the team version (step 24) and step 32, side by side, with the roofline and time-breakdown charts.
+- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 39 changed, and in which files.
 - `Platform/sw/host/`: host tools (golden model, NPU co-simulation).
 - `Platform/tools/`: SoC simulation, netlist replay, D-cache walker and divider testbenches, board traces (`profiles/`), `board_run.py` (program and run the test without a keyboard).
 - `Platform/tools/op_trace.patch`: per-node trace on the board, for debugging only.
