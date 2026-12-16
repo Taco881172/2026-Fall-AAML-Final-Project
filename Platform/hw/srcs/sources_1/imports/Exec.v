@@ -389,6 +389,53 @@ assign bypass_done = bypass_start;
 
 // Branch Unit =================
 wire Br_done;
+// Branch compare (100 MHz): every pair of forwarding sources is compared,
+// and the registered selects pick one result. The 32-bit compare no longer
+// waits for the operand mux (select -> mux -> compare -> mispredict ->
+// pipeline clear did not fit in 10 ns). A branch resolves on its first EX
+// cycle (Br_done = Br_start, so `started` is 0): its operands are then
+// exactly current_fwd_data1/2. br_taken_o is used only then (control_resolved
+// in Backend_top); a simulation-only check below compares it with BranchUnit.
+// source index: 0 = WB, 1 = register file, 2 = MEM (selects 1 and 3: file)
+wire [31:0] br_src1 [0:2];
+wire [31:0] br_src2 [0:2];
+assign br_src1[0] = wb_data_i;  assign br_src1[1] = reg_rd_data1_o;  assign br_src1[2] = MEM_fwd_data_i;
+assign br_src2[0] = wb_data_i;  assign br_src2[1] = reg_rd_data2_o;  assign br_src2[2] = MEM_fwd_data_i;
+wire [8:0] pair_eq, pair_lt, pair_ltu;   // [3 * a + b]
+genvar ga, gb;
+generate
+    for (ga = 0; ga < 3; ga = ga + 1) begin : br_a
+        for (gb = 0; gb < 3; gb = gb + 1) begin : br_b
+            wire [31:0] x = br_src1[ga], y = br_src2[gb];
+            wire lo = x[30:0] < y[30:0];          // shared by both orders
+            assign pair_eq[3 * ga + gb]  = (x == y);
+            assign pair_ltu[3 * ga + gb] = (x[31] != y[31]) ? y[31] : lo;
+            assign pair_lt[3 * ga + gb]  = (x[31] != y[31]) ? x[31] : lo;
+        end
+    end
+endgenerate
+wire [1:0] br_i1 = (EX_fwd1_sel == 2'd0) ? 2'd0 : (EX_fwd1_sel == 2'd2) ? 2'd2 : 2'd1;
+wire [1:0] br_i2 = (EX_fwd2_sel == 2'd0) ? 2'd0 : (EX_fwd2_sel == 2'd2) ? 2'd2 : 2'd1;
+wire [3:0] br_pair = 3 * br_i1 + br_i2;
+wire br_eq = pair_eq[br_pair], br_lt = pair_lt[br_pair], br_ltu = pair_ltu[br_pair];
+reg  br_cond;
+always @(*) begin
+    case (cmp_op_o)
+        3'b000:  br_cond = br_eq;     // beq
+        3'b001:  br_cond = !br_eq;    // bne
+        3'b010:  br_cond = br_lt;     // blt
+        3'b011:  br_cond = !br_lt;    // bge
+        3'b100:  br_cond = br_ltu;    // bltu
+        3'b101:  br_cond = !br_ltu;   // bgeu
+        default: br_cond = 1'b0;
+    endcase
+end
+// (as BranchUnit: an unknown cmp_op is never taken, even for a jump)
+assign br_taken_o = (cmp_op_o > 3'b101) ? 1'b0 : ((is_br_o & br_cond) | is_j_o);
+
+// synthesis translate_off
+`ifndef SYNTHESIS
+wire br_taken_ref;
 BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
@@ -396,8 +443,17 @@ BranchUnit m_Branch(
     .reg_rd_data1(reg_fwd_data1_o),
     .reg_rd_data2(reg_fwd_data2_o),
 
-    .br_taken(br_taken_o)
+    .br_taken(br_taken_ref)
 );
+always @(posedge clk) begin
+    if (rst_n && Br_start && br_taken_o !== br_taken_ref) begin
+        $display("Exec: branch compare %b differs from BranchUnit %b at %0t",
+                 br_taken_o, br_taken_ref, $time);
+        $fatal;
+    end
+end
+`endif
+// synthesis translate_on
 assign Br_done = Br_start;
 
 // CSR =========================

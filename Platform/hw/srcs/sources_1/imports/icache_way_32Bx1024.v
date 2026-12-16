@@ -10,6 +10,7 @@ module icache_way_32Bx1024(
     input wr_vld,
     input [16:0] tag_i,
     input [9:0] index,
+    input [9:0] rd_index,     // where tag_o / vld_o are read (100 MHz: a register)
     input [2:0] word_offset,
     input [255:0] mem_data,
     input vld_i,
@@ -24,10 +25,14 @@ module icache_way_32Bx1024(
         else if (invalidate) valid_array <= 1024'b0;
         else if (wr_vld)     valid_array[index] <= vld_i;
     end
-    assign vld_o = valid_array[index];
+    assign vld_o = valid_array[rd_index];
 
-    DistributedRAM #(.DATA_WIDTH(17), .ADDR_WIDTH(10)) tag_arr (
-        .a(index), .d(tag_i), .clk(clk), .we(write), .spo(tag_o));
+    // tags: written at `index`, read at `rd_index` (a dual-port distributed RAM)
+    (* ram_style = "distributed" *) reg [16:0] tag_arr [0:1023];
+    integer i;
+    initial for (i = 0; i < 1024; i = i + 1) tag_arr[i] = 17'd0;
+    always @(posedge clk) if (write) tag_arr[index] <= tag_i;
+    assign tag_o = tag_arr[rd_index];
 
     wire [31:0] data_o [0:7];
     genvar j;

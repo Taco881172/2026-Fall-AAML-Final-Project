@@ -31,6 +31,10 @@ module icache_plus(
         else sram_working_idx <= cache_idx;
     end
     wire sram_ready = (idx_i == sram_working_idx);
+    // A hit needs sram_ready, so the tags and valid bits are read at
+    // sram_working_idx (a register) instead of cache_idx: the same set
+    // whenever it matters, without the state -> index mux in front of the
+    // tag RAM (100 MHz).
 
     reg [1:0] vld_out_inst; wire [16:0] tag_0, tag_1; wire vld_0, vld_1;
     wire match1 = vld_1 & (tag_i == tag_1);
@@ -107,6 +111,6 @@ module icache_plus(
     end
     
     fifo_block1bx1024 f0(.clk(clk), .en(fifo_en), .index(cache_idx), .fifo(fifo));    
-    icache_way_32Bx1024 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
-    icache_way_32Bx1024 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
+    icache_way_32Bx1024 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .rd_index(sram_working_idx), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
+    icache_way_32Bx1024 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .rd_index(sram_working_idx), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
 endmodule

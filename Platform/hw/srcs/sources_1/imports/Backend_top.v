@@ -185,7 +185,7 @@ wire ras_predict_raw;   // ras_predict_valid without the redirect_flush term
 // No redirect can come on that cycle: EX and ID hold bubbles then.
 reg        redirect_q;
 reg [31:0] redirect_pc_q;
-reg        invalidate_q;
+(* max_fanout = 64 *) reg invalidate_q;   // clears 2 x 1024 I-cache valid bits (100 MHz)
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         redirect_q   <= 1'b0;
@@ -781,6 +781,7 @@ dcache_pro m_dcache (
     .rst_n             (rst_n), 
     .cpu_daddr_i       (d_cache_daddr),
     .idx_live_n_i      (d_cache_daddr_n[13:5]),
+    .tag_live_n_i      (d_cache_daddr_n[31:14]),
     .cpu_data_i        (mem_dcache_data), 
     .mask_i            (mem_dcache_mask), 
     .cpu_req_wr        (mem_dcache_req_wr),

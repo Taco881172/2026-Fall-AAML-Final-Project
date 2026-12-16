@@ -27,6 +27,7 @@ module dcache_pro(
 	// cpu interface //
 	input [31:0] cpu_daddr_i,
 	input [8:0]  idx_live_n_i,   // set index of cpu_daddr_i on the next cycle (Backend_top)
+	input [17:0] tag_live_n_i,   // its tag on the next cycle (100 MHz, see tag_q)
     input [31:0]cpu_data_i,
     input [3:0]mask_i,
     input cpu_req_wr,
@@ -106,7 +107,14 @@ module dcache_pro(
 	reg [17:0]hold_tag1;
 	
 	// decode address
-	assign {tag_i, idx_i, word_ofs_i} = cpu_daddr_i[31:2];
+	// The tag comes from a register loaded with the next cycle's address
+	// (100 MHz): request select -> address mux -> tag compare -> dirty/valid
+	// write enable did not fit in a cycle. Only IDLE uses tag_i (compare,
+	// hold_*); a simulation-only check below compares it with cpu_daddr_i.
+	reg [17:0] tag_q;
+	always @(posedge clk) tag_q <= tag_live_n_i;
+	assign tag_i = tag_q;
+	assign {idx_i, word_ofs_i} = cpu_daddr_i[13:2];
 	
     // replacement related parameter  //
     wire lru;
@@ -540,6 +548,12 @@ module dcache_pro(
                       idx_d1 !== idx_ref || idx_l !== idx_ref)) begin
             $display("dcache_pro: registered index %0d differs from %0d (cs %0d) at %0t",
                      idx_l, idx_ref, cs, $time);
+            $fatal;
+        end
+        if (rst_n && cs == IDLE && (comp_mode | flush_i | writeback_i | invalidate_i) &&
+            tag_q !== cpu_daddr_i[31:14]) begin
+            $display("dcache_pro: registered tag %h differs from %h at %0t",
+                     tag_q, cpu_daddr_i[31:14], $time);
             $fatal;
         end
     end

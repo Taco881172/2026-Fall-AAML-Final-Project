@@ -722,13 +722,28 @@ module npu_fc #(
     wire             x_take   = (state == S_XLOAD) && (bcnt >= {1'b0, x_n});
     wire             x_store  = x_take && !x_single;
     reg              xw_en;              // 正在存入一個 word 或 byte
-    (* max_fanout = 32 *) reg [3:0] xw_we;  // 推 125 塊 BRAM 的 WE，和 xw_addr 一樣要複製（85 MHz）
+    reg  [3:0]       xw_we;              // （lane RAM 的 WE 由 xs_we 推）
     reg  [LANES-1:0] xw_lane;            // 寫入的 X store lane（沒有則全為 0）
     reg              yl_we;              // 這個 word 改寫進 Y store
     reg  [6:0]       xw_t;
-    (* max_fanout = 32 *) reg [8:0]  xw_addr;
-    (* max_fanout = 32 *) reg [31:0] xw_data;
+    reg  [8:0]       xw_addr;
+    reg  [31:0]      xw_data;
     wire             ew_mode_x = (op_mode != OP_FC);   // （ew_mode，宣告在下方）
+    // 100 MHz：再多一級才進 125 塊 lane RAM。xw_* 只推幾份 xs_* 複本，
+    // xs_* 各自在一群 lane 附近（max_fanout），長距離的佈線不再接在
+    // 多工器後面。寫入因此晚一個 cycle；序列器等 xs_en 也清空才換狀態。
+    reg              xs_en;
+    reg  [LANES-1:0] xs_lane;
+    (* max_fanout = 32 *) reg [3:0]  xs_we;
+    (* max_fanout = 32 *) reg [8:0]  xs_addr;
+    (* max_fanout = 32 *) reg [31:0] xs_data;
+    always @(posedge clk) begin
+        xs_en   <= xw_en;
+        xs_lane <= xw_lane;
+        xs_we   <= xw_we;
+        xs_addr <= xw_addr;
+        xs_data <= xw_data;
+    end
 
     // OP_YTOX：在 cycle k 讀出的 Y store word (cp_v) 於 k+1 出現在 yq* (cp1_v)，
     // 寫往 X store 時（OP_SMDEG：轉換成機率）於 k+2 出現在 cp2_word (cp2_v)。
@@ -854,7 +869,7 @@ module npu_fc #(
     reg signed [10:0] p2_ws, p3_ws, p4_ws, p5_ws;  // 四個權重的和
     reg signed [12:0] p2_wo;              // W_OFF 乘以權重個數
     reg signed [10:0] p3_wr, p4_wr, p5_wr; // 四個權重的和，不含 W_OFF
-    reg        p6_cap;                    // lane 的總和已確定（一列）
+    (* max_fanout = 64 *) reg p6_cap;    // lane 的總和已確定（一列）；推 125 x 28 個 CE（100 MHz）
     reg signed [20:0] sum_w;              // 該列權重的總和
     reg signed [20:0] sum_wo;             // 權重總和 + W_OFF
     wire signed [12:0] w_off_x = {{4{w_off[8]}}, w_off};
@@ -920,8 +935,8 @@ module npu_fc #(
     generate
         for (gi = 0; gi < LANES; gi = gi + 1) begin : lane
             npu_xram u_xram (
-                .clk(clk), .en(xw_lane[gi]), .we(xw_we), .waddr(xw_addr),
-                .wdata(xw_data), .raddr(p0_d), .rdata(xq[gi]));
+                .clk(clk), .en(xs_lane[gi]), .we(xs_we), .waddr(xs_addr),
+                .wdata(xs_data), .raddr(p0_d), .rdata(xq[gi]));
         end
         for (gi = 0; gi < LANES; gi = gi + 2) begin : pair
             if (gi < DSP_LANES) begin : d
@@ -952,7 +967,7 @@ module npu_fc #(
     reg signed [20:0] cap_swo;           // ……每個權重都加上 W_OFF
     reg signed [31:0] cap_bias;
     reg         ser_active;
-    reg  [7:0]  ser_t;                   // 正在被選取的 token
+    (* max_fanout = 16 *) reg [7:0] ser_t;  // 正在被選取的 token；推 16 組八選一（100 MHz）
     reg signed [29:0] off_prod;
     reg signed [31:0] lo_base;
     reg signed [31:0] row_const;         // bias + in_off * sum (w + w_off)
@@ -1961,7 +1976,7 @@ module npu_fc #(
                 end
                 // reader 停下時最後一個 beat 還在拆解中，
                 // 所以要等序列化器（以及寫入 pipeline）清空。
-                S_XLOAD: if (rd_idle && !bs_valid && !xw_en) begin
+                S_XLOAD: if (rd_idle && !bs_valid && !xw_en && !xs_en) begin
                     rd_base  <= w_ptr;
                     rd_total <= w_beats;
                     if (op_mode == OP_YLOAD) begin      // 只做 Y store 載入
@@ -2017,8 +2032,8 @@ module npu_fc #(
                     end
                 end
                 S_VLOAD:  if (rd_idle) state <= S_DONE;
-                // 最後一個 word 在發出後三個 cycle 寫入
-                S_YTOX:   if (cp_end && !cp_v && !cp1_v && !cp2_v && !xw_en) state <= S_DONE;
+                // 最後一個 word 在發出後四個 cycle 寫入（含 xs_* 那一級）
+                S_YTOX:   if (cp_end && !cp_v && !cp1_v && !cp2_v && !xw_en && !xs_en) state <= S_DONE;
                 S_DONE: begin
                     done  <= 1'b1;
                     state <= S_IDLE;
