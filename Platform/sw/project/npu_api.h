@@ -45,6 +45,14 @@
 //   10 + OP_LNTAIL also takes two elements per cycle (FLAGS.two): a second
 //        copy of its stages, and the second lane's last requantize uses the
 //        main parameters (so the SQDIFF no longer sets L4 for it)
+//   11 + residual store: what OP_LNTAIL writes (and what OP_YLOAD loads) is
+//        kept in a RAM of its own, where the res_add epilogue reads the
+//        residual; a LayerNorm output is the residual of the next FC + ADD,
+//        so that one needs no OP_YLOAD (npu_fc_run_resadd, res_in_store)
+//   12 + a SQDIFF that only feeds a MEAN reads its full operand in the Y
+//        store without overwriting it, and that operand is written to memory
+//        during the pass (FLAGS.ysrc): the FC + ADD before a LayerNorm leaves
+//        its result in the store instead of writing it back first
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -55,7 +63,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 10
+#define NPU_REV 12
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -132,6 +140,7 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_RES_ADD 256u     // FC: residual ADD in the epilogue (rev 6)
 #define NPU_FLAG_X_BCAST 512u     // FC: x is one row, for every lane (rev 8)
 #define NPU_FLAG_TWO 1024u        // SQDIFF (row sums only, rev 9) / LNTAIL (rev 10): two elements per cycle
+#define NPU_FLAG_YSRC 2048u       // SQDIFF (row sums only, rev 12): keep the STORE operand, write it back
 
 // OP_MODE values.
 enum {
@@ -734,6 +743,10 @@ struct NpuEwJob {
   // there by npu_fc_run(keep_y) with the same rows x cols layout; its
   // pointer is not used. 0: none.
   int store_operand = 0;
+  // rev 12, with sums_only and store_operand, SQDIFF only: the store operand
+  // is not overwritten, and the NPU writes it to `out` (its own tensor)
+  // while it computes.
+  bool store_writeback = false;
 };
 
 static inline bool npu_ew_supported(const NpuEwJob& j) {
@@ -822,19 +835,26 @@ static inline void npu_ew_run(const NpuEwJob& j) {
 
   // rev 9: the variance SQDIFF of a LayerNorm (row sums only, one operand
   // streamed, the other one value per row) takes two elements per cycle.
+  // rev 12: the same with the tensor in the Y store (store_writeback).
+  const bool ysrc = NPU_REV >= 12 && j.store_writeback && j.sums_only &&
+                    j.op == NPU_OP_SQDIFF && j.store_operand != 0;
   const bool two = NPU_REV >= 9 && j.op == NPU_OP_SQDIFF && j.sums_only &&
                    j.cols % 2 == 0 &&
                    ((sel[0] == NPU_SRC_STREAM && sel[1] == NPU_SRC_ROW) ||
-                    (sel[0] == NPU_SRC_ROW && sel[1] == NPU_SRC_STREAM));
-  cfu_op5(0, NPU_FC_FLAGS, j.sums_only ? NPU_FLAG_KEEP_Y | (two ? NPU_FLAG_TWO : 0)
-                           : overlap   ? NPU_FLAG_WB_OVERLAP : 0);
+                    (sel[0] == NPU_SRC_ROW && sel[1] == NPU_SRC_STREAM) ||
+                    (ysrc && ((sel[0] == NPU_SRC_STORE && sel[1] == NPU_SRC_ROW) ||
+                              (sel[0] == NPU_SRC_ROW && sel[1] == NPU_SRC_STORE))));
+  cfu_op5(0, NPU_FC_FLAGS,
+          ysrc ? NPU_FLAG_YSRC | NPU_FLAG_WB_OVERLAP | (two ? NPU_FLAG_TWO : 0)
+          : j.sums_only ? NPU_FLAG_KEEP_Y | (two ? NPU_FLAG_TWO : 0)
+          : overlap     ? NPU_FLAG_WB_OVERLAP : 0);
 
   if (j.op != NPU_OP_MUL) {
     npu_vec_load_words(NPU_VEC_TAB1, j.table1, 256);
     npu_vec_load_words(NPU_VEC_TAB2, j.table2, 256);
   }
 
-  if (!j.sums_only) npu_prepare_output(j.out, bytes);
+  if (!j.sums_only || ysrc) npu_prepare_output(j.out, bytes);
   npu_go(load_store ? 1 : 0);
   if (j.sums_only || overlap) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
@@ -1078,8 +1098,11 @@ static inline void npu_rowsum(const int8_t* in, int rows, int cols,
 // ---------------------------------------------------------------------------
 //   y = FC(x)                       (the job, exactly as npu_fc_run does it)
 //   z = requant_add(t_y[y] + t_res[res])
-// The residual (rows x out_depth, word aligned) is loaded into the Y store
-// first (OP_YLOAD); the FC epilogue adds it (FLAGS.res_add): t_y / t_res are
+// The residual (rows x out_depth, word aligned) is loaded into the residual
+// store first (OP_YLOAD; the Y store up to rev 10), unless it is there
+// already (res_in_store: the last OP_LNTAIL wrote exactly these rows, or the
+// last OP_YLOAD loaded them, rev 11); the FC epilogue adds it
+// (FLAGS.res_add): t_y / t_res are
 // the ADD's scale tables of the operand that is the FC output / the residual,
 // `add` the ADD's own requantisation (only multiplier, shift, offset and
 // activation range are used). z goes to `out`, unless sums_only; the NPU
@@ -1093,7 +1116,9 @@ static inline bool npu_fc_resadd_supported(const NpuFcJob& j, const void* res,
 static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
                                      const int8_t* res, const int32_t* t_y,
                                      const int32_t* t_res, const NpuStage& add,
-                                     int8_t* out, bool sums_only) {
+                                     int8_t* out, bool sums_only,
+                                     bool res_in_store = false) {
+  if (NPU_REV < 11) res_in_store = false;
   const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
   const size_t out_bytes = (size_t)j.rows * j.out_depth;
   // x before anything is dropped from the cache (out may lie over it)
@@ -1101,18 +1126,20 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
   if (j.bias == nullptr) {
     npu_clean_range(bias, sizeof(int32_t) * NPU_FC_MAX_OUTC);
   }
-  npu_clean_range(res, out_bytes);
+  if (!res_in_store) npu_clean_range(res, out_bytes);
   if (!sums_only) npu_prepare_output(out, out_bytes);
 
-  // 1. the residual into the Y store
-  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YLOAD);
-  cfu_op5(0, NPU_FC_FLAGS, 0);
+  // 1. the residual into the residual store
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_ROWS, j.rows);
-  cfu_op5(0, NPU_FC_ACCUM, j.out_depth);
-  cfu_op5(0, NPU_FC_X_PTR, res);
-  cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)out_bytes / 4u);
-  npu_go(1);
+  if (!res_in_store) {
+    cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YLOAD);
+    cfu_op5(0, NPU_FC_FLAGS, 0);
+    cfu_op5(0, NPU_FC_ACCUM, j.out_depth);
+    cfu_op5(0, NPU_FC_X_PTR, res);
+    cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)out_bytes / 4u);
+    npu_go(1);
+  }
 
   // 2. the ADD's tables and requantisation
   npu_vec_load_words(NPU_VEC_TAB1, t_y, 256);

@@ -415,6 +415,9 @@ inline void Finish(const gplan::LnChain& c, int rows, bool full, bool mean_use,
   if (Run(c, rows, add_params, out, &to_x)) {
     if (full) gplan::SetInDdr(out_index);
     if (to_x) gplan::SetXCopy(out_index, rows, c.cols, NPU_LN_X_BASE);
+    // (rev 11) and into the residual store, for the FC + ADD it is the
+    // residual of
+    if (NPU_REV >= 11) gplan::SetResCopy(out_index, rows, c.cols);
     if (mean_use && rows <= gplan::kMaxRowSums) {
       // the NPU summed every output row on the side
       gplan::SetRowSumsInNpu(out_index, rows, c.cols);

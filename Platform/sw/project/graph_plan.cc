@@ -66,6 +66,7 @@ uint8_t in_ddr[kMaxTensors];
 uint8_t consumers_aware[kMaxTensors];
 uint8_t consumers_all_add[kMaxTensors];
 uint8_t ystore_ok[kMaxTensors];        // FC output read only by the next ADD
+uint8_t ystore_keep_ok[kMaxTensors];   // ADD output followed by MEAN, SQDIFF (rev 12)
 uint8_t xstore_ok[kMaxTensors];        // FC output only the next FC's x
 int16_t skip_end_plus1[kMaxTensors];   // RESHAPE/TRANSPOSE output -> chain end
 int16_t merge_end_plus1[kMaxTensors];  // BATCH_MATMUL output -> chain end
@@ -95,9 +96,13 @@ int xcopy_rows = 0;
 int xcopy_cols = 0;
 int xcopy_base = 0;
 uint32_t xcopy_job = 0;                // npu_job_counter() it is good for
+int rescopy_tensor = -1;               // SetResCopy
+int rescopy_rows = 0;
+int rescopy_cols = 0;
 int ystore_rows = 0;
 int ystore_cols = 0;
 bool ystore_deferred = false;          // SetYStoreDeferred: not run yet
+bool ystore_shared = false;            // SetYStoreShared: must reach memory
 NpuFcJob ystore_job;
 bool ystore_x_in_store = false;
 bool ystore_input_in_ddr = false;
@@ -155,6 +160,7 @@ void Reset() {
   memset(consumers_aware, 0, sizeof(consumers_aware));
   memset(consumers_all_add, 0, sizeof(consumers_all_add));
   memset(ystore_ok, 0, sizeof(ystore_ok));
+  memset(ystore_keep_ok, 0, sizeof(ystore_keep_ok));
   memset(xstore_ok, 0, sizeof(xstore_ok));
   memset(skip_end_plus1, 0, sizeof(skip_end_plus1));
   memset(merge_end_plus1, 0, sizeof(merge_end_plus1));
@@ -171,6 +177,7 @@ void Reset() {
   ystore_tensor = -1;
   xstore_tensor = -1;
   xcopy_tensor = -1;
+  rescopy_tensor = -1;
   fastnode::Reset();
 }
 
@@ -527,6 +534,34 @@ void Finalize(TfLiteContext* context) {
     ystore_ok[t] = 1;
   }
 
+  // ---- ADD results a LayerNorm reads from the NPU (rev 12) --------------------
+  // The output y of ADD node n qualifies when node n + 1 is the MEAN over the
+  // last axis of y and node n + 2 the SQUARED_DIFFERENCE of y and that mean:
+  // no other node runs between the ADD and the pass that writes y to memory.
+  for (uint32_t n = 0; n + 2 < ops->size(); ++n) {
+    const tflite::Operator* add = ops->Get(n);
+    const tflite::Operator* mean = ops->Get(n + 1);
+    const tflite::Operator* sq = ops->Get(n + 2);
+    if (code_of(add) != tflite::BuiltinOperator_ADD ||
+        code_of(mean) != tflite::BuiltinOperator_MEAN ||
+        code_of(sq) != tflite::BuiltinOperator_SQUARED_DIFFERENCE ||
+        add->outputs() == nullptr || add->outputs()->size() != 1 ||
+        mean->inputs() == nullptr || mean->inputs()->size() != 2 ||
+        mean->outputs() == nullptr || mean->outputs()->size() != 1 ||
+        sq->inputs() == nullptr || sq->inputs()->size() != 2) {
+      continue;
+    }
+    const int y = add->outputs()->Get(0);
+    const int m = mean->outputs()->Get(0);
+    const int s0 = sq->inputs()->Get(0), s1 = sq->inputs()->Get(1);
+    if (!InRange(y) || !InRange(m) || dead[y] || !is_int8(y) || !is_int8(m) ||
+        mean->inputs()->Get(0) != y || mean_use[y] != 1 ||
+        !((s0 == y && s1 == m) || (s0 == m && s1 == y))) {
+      continue;
+    }
+    ystore_keep_ok[y] = 1;
+  }
+
   // ---- reshape / transpose chains around BATCH_MATMUL ----------------------
   auto dims_of = [&](int t, int* dims) -> int {
     const tflite::Tensor* tensor = graph->tensors()->Get(t);
@@ -861,6 +896,7 @@ void ResetForm(int tensor) {
   if (ystore_tensor == tensor) ystore_tensor = -1;
   if (xstore_tensor == tensor) xstore_tensor = -1;
   if (xcopy_tensor == tensor) xcopy_tensor = -1;
+  if (rescopy_tensor == tensor) rescopy_tensor = -1;
 }
 
 void FreshOutput(int tensor, bool is_virtual) {
@@ -908,6 +944,22 @@ void SetYStore(int tensor, int rows, int cols) {
   ystore_rows = rows;
   ystore_cols = cols;
   ystore_deferred = false;
+  ystore_shared = false;
+}
+bool YStoreKeepCandidate(TfLiteContext* context, int add_output) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(add_output) && ystore_keep_ok[add_output] != 0;
+}
+void SetYStoreShared(int tensor, int rows, int cols) {
+  SetYStore(tensor, rows, cols);
+  ystore_shared = true;
+}
+bool YStoreShared() { return ystore_tensor >= 0 && ystore_shared; }
+void YStoreWritten(int tensor) {
+  if (!InRange(tensor) || ystore_tensor != tensor) return;
+  ystore_tensor = -1;
+  virtual_now[tensor] = 0;
+  in_ddr[tensor] = 1;
 }
 void SetYStoreDeferred(int tensor, const NpuFcJob& job, bool x_in_store,
                        bool input_in_ddr) {
@@ -987,6 +1039,16 @@ void KeepXCopy() {
 #if NPU_ENABLE
   if (xcopy_tensor >= 0) xcopy_job = *npu_job_counter();
 #endif
+}
+
+void SetResCopy(int tensor, int rows, int cols) {
+  rescopy_tensor = InRange(tensor) ? tensor : -1;
+  rescopy_rows = rows;
+  rescopy_cols = cols;
+}
+bool ResCopy(int tensor, int rows, int cols) {
+  return tensor >= 0 && tensor == rescopy_tensor && rows <= rescopy_rows &&
+         cols == rescopy_cols;
 }
 
 const RowSource* RowSourceOf(int tensor) {

@@ -841,7 +841,7 @@ Writeback m_WB(
 // (drain buffer or EX) and Writeback's reg_wr_en gating.
 ForwardUnit m_Forward(
     .clk (clk), .rst_n (rst_n),
-    .EX_en  (EX_en),  .EX_clear  (EX_clear),
+    .EX_en  (EX_en),  .EX_clear_nf (ras_clear_nf), .redirect_flush (redirect_flush),
     .ID_rs1 (decode_rs1), .ID_rs2 (decode_rs2), .EX_rs1 (EX_rs1_out), .EX_rs2 (EX_rs2_out),
     .MEM_en (MEM_en), .MEM_clear (MEM_clear),
     .MEM_rd_d (buffer_valid ? pending_rd : EX_rd_out),

@@ -207,10 +207,14 @@ inline void FillNpuJob(const fastops::MulOp& f, NpuEwJob* job) {
 // on the side, 2 = fetch them and do not write the tensor at all.
 template <typename F>
 // store_operand (1 or 2): that operand is in the NPU's Y store (graph_plan.h).
+// store_writeback (rev 12): the store operand has other readers; only a
+// SQUARED_DIFFERENCE of which the row sums alone are wanted is done, the
+// store is left as it is and the NPU writes that operand to `out`, its own
+// memory, during the pass.
 inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
                          const int8_t* in1, const int8_t* in2, int8_t* out,
                          const F& f, int out_index, int mean_use,
-                         int store_operand = 0) {
+                         int store_operand = 0, bool store_writeback = false) {
   if (rows * g.cols < kNpuMinElements) return false;
   NpuEwJob job;
   FillNpuJob(f, &job);
@@ -233,6 +237,14 @@ inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
   }
   const bool sums = NPU_REV >= 2 && mean_use != 0 && rows <= gplan::kMaxRowSums;
   job.sums_only = sums && mean_use == 2;
+  if (store_writeback) {
+    if (NPU_REV < 12 || !job.sums_only || job.op != NPU_OP_SQDIFF ||
+        store_operand == 0 || rows != g.rows ||
+        (store_operand == 1 ? g.kind2 : g.kind1) != fastops::kRow) {
+      return false;
+    }
+    job.store_writeback = true;
+  }
   npu_ew_run(job);
   if (sums) {
     // left in the NPU: a MEAN right after uses them there (graph_plan.h)
@@ -263,13 +275,15 @@ inline int ForcedResAddFallback() {
 // the NPU runs the layer with this ADD in its epilogue (npu_fc_run_resadd).
 // False = nothing was done.
 inline bool TryNpuFcResAdd(const fastops::MulOp&, const NpuFcJob&, bool, bool,
-                           bool, const int8_t*, int8_t*, int, int, int, int) {
+                           bool, const int8_t*, int8_t*, int, int, int, int,
+                           int, bool) {
   return false;
 }
 inline bool TryNpuFcResAdd(const fastops::AddLike& f, const NpuFcJob& fc,
                            bool x_in_store, bool input_in_ddr, bool fc_first,
                            const int8_t* res, int8_t* out, int rows, int cols,
-                           int out_index, int mean_use) {
+                           int out_index, int mean_use, int res_index,
+                           bool keep_candidate) {
   if (ForcedResAddFallback() != 0) return false;
   if (f.combine != fastops::kAdd || fc.rows != rows ||
       fc.out_depth != cols || !npu_fc_resadd_supported(fc, res, out)) {
@@ -286,12 +300,25 @@ inline bool TryNpuFcResAdd(const fastops::AddLike& f, const NpuFcJob& fc,
   if (!npu_stage_ok(add)) return false;
   const bool sums = mean_use != 0 && rows <= gplan::kMaxRowSums;
   const bool sums_only = sums && mean_use == 2;
+  // rev 12: a LayerNorm reads the result next (MEAN from the row sums, then
+  // the SQUARED_DIFFERENCE): it stays in the Y store, not written back here.
+  const bool keep_y = NPU_REV >= 12 && sums && !sums_only && keep_candidate;
   NpuPromiseScope promises;
   if (input_in_ddr && !x_in_store) npu_promise_in_ddr(fc.input);
+  // the residual is often the LayerNorm output the NPU still has (rev 11)
+  const bool res_in_store = gplan::ResCopy(res_index, rows, cols);
   npu_fc_run_resadd(fc, x_in_store, res, fc_first ? f.t.t1 : f.t.t2,
-                    fc_first ? f.t.t2 : f.t.t1, add, out, sums_only);
+                    fc_first ? f.t.t2 : f.t.t1, add, out, sums_only || keep_y,
+                    res_in_store);
+  if (!res_in_store) gplan::SetResCopy(res_index, rows, cols);  // just loaded
   if (sums) gplan::SetRowSumsInNpu(out_index, rows, cols);
   if (sums_only) gplan::SetVirtual(out_index);
+  if (keep_y) {
+    // in the Y store only: the SQUARED_DIFFERENCE of the LayerNorm that
+    // follows has it written to memory (RunBinary below)
+    gplan::SetVirtual(out_index);
+    gplan::SetYStoreShared(out_index, rows, cols);
+  }
   return true;
 }
 
@@ -436,8 +463,10 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
         if (gplan::InDdr(t_other)) npu_promise_in_ddr(other);
         if (TryNpuFcResAdd(f, *fc, x_in_store, input_in_ddr, s1, other,
                            out->data.int8, rows, g.cols, out_index,
-                           gplan::MeanUse(context, out_index))) {
-          gplan::ConsumeYStore(ys);
+                           gplan::MeanUse(context, out_index), t_other,
+                           gplan::YStoreKeepCandidate(context, out_index))) {
+          // (with keep_y the result is the Y store tensor now: ys is gone)
+          if (gplan::YStoreTensor() == ys) gplan::ConsumeYStore(ys);
           if (!gplan::IsVirtual(out_index)) gplan::SetInDdr(out_index);
           return true;
         }
@@ -447,6 +476,20 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
       if (other_kind == fastops::kFull && gplan::InDdr(t_other)) {
         npu_promise_in_ddr(other);
       }
+      if (gplan::YStoreTensor() == ys && gplan::YStoreShared()) {
+        // rev 12: the tensor has other readers. A SQUARED_DIFFERENCE that
+        // only feeds a MEAN reads it in the store while the NPU writes it to
+        // its own memory; anything else falls through, and the calls below
+        // have it written out first.
+        const TfLiteEvalTensor* e_store = s1 ? in1 : in2;
+        if (TryNpuBinary(g, rows, s1 ? nullptr : other, s1 ? other : nullptr,
+                         e_store->data.int8, f, out_index,
+                         gplan::MeanUse(context, out_index), s1 ? 1 : 2,
+                         /*store_writeback=*/true)) {
+          gplan::YStoreWritten(ys);
+          return true;
+        }
+      } else
       // (the other operand went through PrefixOf / FullDataOf: never ys)
       if (gplan::YStoreTensor() == ys &&
           TryNpuBinary(g, rows, s1 ? nullptr : other, s1 ? other : nullptr,

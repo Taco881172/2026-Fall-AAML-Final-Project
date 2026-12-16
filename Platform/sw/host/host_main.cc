@@ -564,12 +564,25 @@ int NpuFcSelfTest(int count) {
           }
         }
         static int32_t rs[125];
-        for (int only = 0; only < 2 && what == nullptr; ++only) {
+        // Passes 2 and 3 (rev 11): the residual is taken from the residual
+        // store, where the first pass loaded it; its bytes in memory are
+        // overwritten first, to see that they are not read again.
+        const int passes = NPU_REV >= 11 ? 4 : 2;
+        for (int pass = 0; pass < passes && what == nullptr; ++pass) {
+          const int only = pass & 1;
+          const bool in_store = pass >= 2;
+          if (pass == 2) {
+            for (int i = 0; i < n; ++i) res[i] = (int8_t)Rng();
+          }
           memset(pool_y, 0x5A, sizeof(pool_y));
           run_bcast([&] {
-            npu_fc_run_resadd(j, false, res, t_y, t_res, add, y, only != 0);
+            npu_fc_run_resadd(j, false, res, t_y, t_res, add, y, only != 0,
+                              in_store);
           });
-          if (!only && memcmp(y, want_z, (size_t)n) != 0) what = "residual ADD";
+          if (!only && memcmp(y, want_z, (size_t)n) != 0) {
+            what = in_store ? "residual ADD, residual from its store"
+                            : "residual ADD";
+          }
           for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
             if ((only || p < y || p >= y + n) && *p != 0x5A && what == nullptr) {
               what = "residual ADD wrote outside the output";
@@ -581,6 +594,94 @@ int NpuFcSelfTest(int count) {
                         : "residual ADD row sums";
           }
         }
+#if NPU_REV >= 12
+        // rev 12: z is kept in the Y store (nothing written), then a
+        // SQUARED_DIFFERENCE of z and one value per row, row sums only, reads
+        // it there (store_writeback): the NPU writes z to memory during that
+        // pass, the sums are those of the squares, and z is still in the
+        // store afterwards.
+        if (what == nullptr) {
+          static int8_t rowv[125 + 3] __attribute__((aligned(32)));
+          static int8_t want_sq[125 * 512];
+          static fastops::ScaleTables sq_tables;
+          for (int r = 0; r < j.rows; ++r) rowv[r] = (int8_t)Rng();
+          tflite::ArithmeticParams sp = {};
+          sp.input1_offset = (int32_t)(Rng() % 257u) - 128;
+          sp.input2_offset = (int32_t)(Rng() % 257u) - 128;
+          sp.output_offset = (int32_t)(Rng() % 256u) - 128;
+          sp.quantized_activation_min = -128;
+          sp.quantized_activation_max = 127;
+          sp.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+          sp.left_shift = 7;
+          sp.input1_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+          sp.input2_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+          sp.input1_shift = -(int)(Rng() % 3u);
+          sp.input2_shift = -(int)(Rng() % 3u);
+          sp.output_shift = -(int)(Rng() % 20u);
+          fastops::BuildScaleTables(sp, &sq_tables);
+          const bool z_first = (Rng() & 1u) != 0;
+          fastops::Geometry sg;
+          sg.rows = j.rows;
+          sg.cols = j.out_depth;
+          sg.kind1 = z_first ? fastops::kFull : fastops::kRow;
+          sg.kind2 = z_first ? fastops::kRow : fastops::kFull;
+          const fastops::AddLike sf = {sp, sq_tables, fastops::kSquaredDifference};
+          fastops::Run(sg, j.rows, z_first ? want_z : rowv, false,
+                       z_first ? rowv : want_z, false, want_sq, sf);
+          NpuEwJob e;
+          e.op = NPU_OP_SQDIFF;
+          e.in1 = z_first ? nullptr : rowv;
+          e.kind1 = static_cast<int>(sg.kind1);
+          e.in2 = z_first ? rowv : nullptr;
+          e.kind2 = static_cast<int>(sg.kind2);
+          e.out = y;
+          e.rows = j.rows;
+          e.cols = j.out_depth;
+          e.table1 = sq_tables.t1;
+          e.table2 = sq_tables.t2;
+          e.mul_off1 = 0;
+          e.mul_off2 = 0;
+          e.output_multiplier = sp.output_multiplier;
+          e.output_shift = sp.output_shift;
+          e.output_offset = sp.output_offset;
+          e.activation_min = -128;
+          e.activation_max = 127;
+          e.sums_only = true;
+          e.store_operand = z_first ? 1 : 2;
+          e.store_writeback = true;
+          if (npu_ew_supported(e)) {
+            memset(pool_y, 0x5A, sizeof(pool_y));
+            run_bcast([&] {
+              npu_fc_run_resadd(j, false, res, t_y, t_res, add, y, true,
+                                /*res_in_store=*/true);
+            });
+            for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+              if (*p != 0x5A && what == nullptr) what = "kept z, yet memory written";
+            }
+            npu_ew_run(e);
+            if (what == nullptr && memcmp(y, want_z, (size_t)n) != 0) {
+              what = "z written during the SQDIFF pass";
+            }
+            for (int8_t* p = pool_y; p < pool_y + sizeof(pool_y); ++p) {
+              if ((p < y || p >= y + n) && *p != 0x5A && what == nullptr) {
+                what = "SQDIFF from the store wrote outside z";
+              }
+            }
+            npu_read_rowsums(j.rows, rs);
+            for (int r = 0; r < j.rows && what == nullptr; ++r) {
+              int32_t sum = 0;
+              for (int c = 0; c < j.out_depth; ++c) sum += want_sq[r * j.out_depth + c];
+              if (sum != rs[r]) what = "SQDIFF from the store, row sums";
+            }
+            // z must still be in the store
+            memset(pool_y, 0x5A, sizeof(pool_y));
+            npu_ystore_flush(y, j.rows, j.out_depth);
+            if (what == nullptr && memcmp(y, want_z, (size_t)n) != 0) {
+              what = "SQDIFF from the store changed the store";
+            }
+          }
+        }
+#endif
       }
     }
 #endif  // NPU_REV >= 6
@@ -1070,6 +1171,81 @@ int NpuLnTailSelfTest(int count) {
         }
       }
     }
+#if NPU_REV >= 11
+    // The tail's output is also in the residual store: a FULLY_CONNECTED with
+    // its residual ADD finds the residual there (res_in_store). The pointer
+    // it is given for the residual is to other bytes, which must not be read.
+    if (what == nullptr) {
+      static int8_t rw[512 * 8] __attribute__((aligned(32)));
+      static int8_t rx[125 * 8 + 32] __attribute__((aligned(32)));
+      static int8_t rz[125 * 512 + 64] __attribute__((aligned(32)));
+      static int8_t rbad[125 * 512 + 64] __attribute__((aligned(32)));
+      static int32_t rt_y[256] __attribute__((aligned(32)));
+      static int32_t rt_res[256] __attribute__((aligned(32)));
+      static int32_t rb[512] __attribute__((aligned(32)));
+      NpuFcJob rj;
+      rj.input = rx;
+      rj.filter = rw;
+      rj.bias = rb;
+      rj.output = rz;
+      rj.rows = rows;
+      rj.accum_depth = 8;
+      rj.out_depth = cols;
+      rj.input_offset = (int32_t)(Rng() % 257u) - 128;
+      rj.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      rj.output_shift = -(int)(4 + Rng() % 8u);
+      rj.output_offset = (int32_t)(Rng() % 256u) - 128;
+      rj.activation_min = -128;
+      rj.activation_max = 127;
+      if (npu_fc_supported(rj) && npu_fc_resadd_supported(rj, rbad, rz)) {
+        for (int i = 0; i < cols * 8; ++i) rw[i] = (int8_t)Rng();
+        for (int i = 0; i < rows * 8; ++i) rx[i] = (int8_t)Rng();
+        for (int i = 0; i < cols; ++i) rb[i] = (int32_t)(Rng() % 20001u) - 10000;
+        for (int i = 0; i < n; ++i) rbad[i] = (int8_t)Rng();
+        const int32_t range = 1 << (10 + Rng() % 12u);
+        for (int i = 0; i < 256; ++i) {
+          rt_y[i] = (int32_t)(Rng() % (uint32_t)(2 * range)) - range;
+          rt_res[i] = (int32_t)(Rng() % (uint32_t)(2 * range)) - range;
+        }
+        NpuStage radd;
+        radd.multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+        radd.shift = -(int)(Rng() % 20u);
+        radd.output_offset = (int32_t)(Rng() % 256u) - 128;
+        radd.activation_min = -128;
+        radd.activation_max = 127;
+        radd.off_a = radd.off_b = 0;
+        memset(rz, 0x5A, sizeof(rz));
+        npu_fc_run_resadd(rj, false, rbad, rt_y, rt_res, radd, rz, false,
+                          /*res_in_store=*/true);
+        for (int rr = 0; rr < rows && what == nullptr; ++rr) {
+          for (int c = 0; c < cols; ++c) {
+            int32_t acc = 0;
+            for (int d = 0; d < 8; ++d) {
+              acc += rw[c * 8 + d] * (rx[rr * 8 + d] + rj.input_offset);
+            }
+            acc += rb[c];
+            acc = tflite::MultiplyByQuantizedMultiplier(
+                acc, rj.output_multiplier, rj.output_shift);
+            acc += rj.output_offset;
+            acc = acc < -128 ? -128 : acc > 127 ? 127 : acc;
+            int32_t v = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                            rt_y[(uint8_t)acc] +
+                                rt_res[(uint8_t)want[rr * cols + c]],
+                            radd.multiplier, radd.shift) +
+                        radd.output_offset;
+            v = v < -128 ? -128 : v > 127 ? 127 : v;
+            if (rz[rr * cols + c] != (int8_t)v) {
+              what = "residual ADD after the tail (residual store)";
+              break;
+            }
+          }
+        }
+        for (int q = n; q < (int)sizeof(rz) && what == nullptr; ++q) {
+          if (rz[q] != 0x5A) what = "residual ADD after the tail wrote too far";
+        }
+      }
+    }
+#endif
     if (what != nullptr) {
       ++fail;
       int first = 0;

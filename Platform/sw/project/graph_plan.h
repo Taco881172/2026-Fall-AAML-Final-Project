@@ -182,6 +182,20 @@ void SetYStore(int tensor, int rows, int cols);
 int YStoreTensor();                        // -1 = none
 void YStoreShape(int* rows, int* cols);
 void ConsumeYStore(int tensor);            // the ADD has overwritten the store
+// rev 12: the result of an ADD (a FULLY_CONNECTED with its residual ADD in
+// one pass) that a LayerNorm reads next may stay in the Y store as well,
+// although it has several readers: the MEAN right after it works from the row
+// sums, the SQUARED_DIFFERENCE after that reads the tensor in the store and
+// has the NPU write it to memory during that pass (fast_kernel.h), and the
+// LayerNorm tail then finds it in memory. YStoreKeepCandidate: the graph has
+// exactly that shape after this ADD. SetYStoreShared: as SetYStore, and the
+// store must not be consumed without the tensor reaching memory
+// (YStoreShared). YStoreWritten: the NPU has written the tensor to its own
+// memory; it is a normal tensor again.
+bool YStoreKeepCandidate(TfLiteContext* context, int add_output);
+void SetYStoreShared(int tensor, int rows, int cols);
+bool YStoreShared();
+void YStoreWritten(int tensor);
 // rev 6: the FULLY_CONNECTED does not even run; it leaves its job here and the
 // ADD runs both in one pass (npu_api.h, npu_fc_run_resadd). x_in_store: x is
 // in the X store (graph_plan X store, already consumed); input_in_ddr: the
@@ -221,6 +235,16 @@ void ConsumeXStore(int tensor);            // the next layer has used it
 void SetXCopy(int tensor, int rows, int cols, int base);
 bool XCopy(int tensor, int rows, int cols, int* base);
 void KeepXCopy();
+
+// ---- a tensor that is also in the residual store (rev 11) -------------------
+// The LayerNorm tail writes its output into the NPU's residual store as well,
+// and so does the load of a residual (npu_fc_run_resadd): the first `rows`
+// rows of the tensor, `cols` wide. A FULLY_CONNECTED with its residual ADD
+// whose residual is that tensor skips the load. Only those two jobs write
+// the store, so the copy is good until the next of them, or until the tensor
+// is produced again (ResetForm).
+void SetResCopy(int tensor, int rows, int cols);
+bool ResCopy(int tensor, int rows, int cols);
 
 // ---- reshape / transpose chains around BATCH_MATMUL -------------------------
 // Split:  FULLY_CONNECTED [N, H*D] -> RESHAPE [1,N,H,D] -> TRANSPOSE(0,2,1,3)

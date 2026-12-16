@@ -13,57 +13,64 @@ module ALU(
     output        Ofl,
     output        Zero
 );
-
-wire [31:0] shift_out; 
-wire [31:0] invertA, invertB, A, B;
-wire signA, signB, sign_result;
-wire sign_ofl, unsign_ofl;
-
-reg [31:0] result;
-reg Ofl_result, Zero_result;
+// The only user is ALU_top, which ties invA and Cin to 0, asks for invB only
+// together with Oper = 100 (subtract), and does not use Ofl / Zero. Written
+// for that use (100 MHz):
+//   - A - B is one adder, A + ~B + 1, not a negation followed by an addition
+//     (two carry chains in a row on the path forward mux -> ALU -> EX/MEM);
+//   - the shifter and the logic operations take InB as it is, so the shift
+//     amount does not pass through the negation and its mux.
+// Ofl and Zero keep their old expressions. A simulation-only check compares
+// Out with the previous formulation on every evaluation.
+wire [31:0] shift_out;
+reg  [31:0] result;
+reg         Ofl_result;
 
 ALU_barrel_shifter shifter(
-    .In(A),
-    .ShAmt(B[4:0]),
+    .In(InA),
+    .ShAmt(InB[4:0]),
     .Oper(Oper[1:0]),
     .Out(shift_out)
 );
 
-// First Bit of A, B, result
-assign signA = A[31];
-assign signB = B[31];
-assign sign_result = result[31];
+wire [31:0] Bx  = invB ? ~InB : InB;
+wire [31:0] sum = InA + Bx + {31'h0, invB} + {31'h0, Cin};
 
-// Inverter
-assign invertA = ~InA + 1;
-assign invertB = ~InB + 1;
-assign A = (invA)?invertA:InA;
-assign B = (invB)?invertB:InB;
+// what the previous formulation called A and B (for Ofl, and the check below)
+wire [31:0] A_old = invA ? (~InA + 32'd1) : InA;
+wire [31:0] B_old = invB ? (~InB + 32'd1) : InB;
+wire sign_ofl   = (~A_old[31] & ~B_old[31] & result[31]) | (A_old[31] & B_old[31] & ~result[31]);
+wire unsign_ofl = (A_old[31] & B_old[31]) | (A_old[31] & ~result[31]) | (B_old[31] & ~result[31]);
 
-// Overflow Detection
-assign sign_ofl = (~signA & ~signB & sign_result) | (signA & signB & ~sign_result);
-assign unsign_ofl = (signA & signB) | (signA & ~sign_result) | (signB & ~sign_result); 
-
-// Result Assign
-assign Out = result;
-assign Ofl = Ofl_result; 
-assign Zero = Zero_result;
-
-always @(*)begin
-    case(Oper)
-        3'b100: result = A + B + {31'h0, Cin};
-        3'b101: result = A & B;
-        3'b110: result = A | B;
-        3'b111: result = A ^ B;
+always @(*) begin
+    case (Oper)
+        3'b100: result = sum;
+        3'b101: result = InA & InB;
+        3'b110: result = InA | InB;
+        3'b111: result = InA ^ InB;
         default: result = shift_out;
     endcase
-
     case (Oper)
-        3'b100:  Ofl_result = (Sign)?sign_ofl:unsign_ofl;
+        3'b100:  Ofl_result = Sign ? sign_ofl : unsign_ofl;
         default: Ofl_result = 1'b0;
     endcase
-    
-    Zero_result = (Out == 32'b0);
 end
+assign Out  = result;
+assign Ofl  = Ofl_result;
+assign Zero = (result == 32'b0);
 
+// synthesis translate_off
+`ifndef SYNTHESIS
+// simulation only: equal to the previous formulation for the way ALU_top
+// drives this module (no invA, invB only with the adder)
+wire [31:0] old_add = A_old + B_old + {31'h0, Cin};
+always @(*) begin
+    if ((invA !== 1'b0) || (invB === 1'b1 && Oper !== 3'b100) ||
+        (Oper === 3'b100 && sum !== old_add)) begin
+        $display("ALU: not the case it was rewritten for, or sum mismatch, at %0t", $time);
+        $fatal;
+    end
+end
+`endif
+// synthesis translate_on
 endmodule

@@ -23,8 +23,11 @@ module ForwardUnit (
     input  wire       clk,
     input  wire       rst_n,
 
-    // ID/EX: rs1/rs2 now (EX_*) and its input from ID
-    input  wire       EX_en,  input wire EX_clear,
+    // ID/EX: rs1/rs2 now (EX_*) and its input from ID. EX_clear is given in
+    // two parts, EX_clear = redirect_flush | EX_clear_nf (PipelineCtrl): the
+    // redirect comes late in the cycle (forward mux -> compare -> mispredict)
+    // and must only select between two ready results (100 MHz).
+    input  wire       EX_en,  input wire EX_clear_nf, input wire redirect_flush,
     input  wire [4:0] ID_rs1, input wire [4:0] ID_rs2,
     input  wire [4:0] EX_rs1, input wire [4:0] EX_rs2,
     // EX/MEM: rd / reg_wr_en now and their register inputs
@@ -36,8 +39,8 @@ module ForwardUnit (
     input  wire [4:0] WB_rd_d,  input wire WB_wr_d,
     input  wire [4:0] WB_rd,    input wire WB_wr,
 
-    output reg  [1:0] EX_fwd_sel1,   // 0 = WB, 1 = regfile, 2 = MEM
-    output reg  [1:0] EX_fwd_sel2
+    (* max_fanout = 12 *) output reg [1:0] EX_fwd_sel1,   // 0 = WB, 1 = regfile, 2 = MEM
+    (* max_fanout = 12 *) output reg [1:0] EX_fwd_sel2
 );
 
 localparam SEL_WB = 2'd0, SEL_REG = 2'd1, SEL_MEM = 2'd2;
@@ -53,8 +56,11 @@ function [1:0] sel;   // same priority as the original same-cycle ForwardUnit
 endfunction
 
 // ---- 1. what each register will hold after this clock edge ----
-wire [4:0] rs1_n    = EX_en  ? (EX_clear  ? 5'd0 : ID_rs1)   : EX_rs1;
-wire [4:0] rs2_n    = EX_en  ? (EX_clear  ? 5'd0 : ID_rs2)   : EX_rs2;
+// without a redirect / with one (then ID/EX is cleared if enabled, else holds)
+wire [4:0] rs1_n    = EX_en  ? (EX_clear_nf ? 5'd0 : ID_rs1) : EX_rs1;
+wire [4:0] rs2_n    = EX_en  ? (EX_clear_nf ? 5'd0 : ID_rs2) : EX_rs2;
+wire [4:0] rs1_f    = EX_en  ? 5'd0 : EX_rs1;
+wire [4:0] rs2_f    = EX_en  ? 5'd0 : EX_rs2;
 wire [4:0] mem_rd_n = MEM_en ? (MEM_clear ? 5'd0 : MEM_rd_d) : MEM_rd;
 wire       mem_wr_n = MEM_en ? (MEM_clear ? 1'b0 : MEM_wr_d) : MEM_wr;
 wire [4:0] wb_rd_n  = WB_en  ? (WB_clear  ? 5'd0 : WB_rd_d)  : WB_rd;
@@ -66,8 +72,10 @@ always @(posedge clk or negedge rst_n) begin
         EX_fwd_sel1 <= SEL_REG;
         EX_fwd_sel2 <= SEL_REG;
     end else begin
-        EX_fwd_sel1 <= sel(rs1_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
-        EX_fwd_sel2 <= sel(rs2_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+        EX_fwd_sel1 <= redirect_flush ? sel(rs1_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
+                                      : sel(rs1_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+        EX_fwd_sel2 <= redirect_flush ? sel(rs2_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
+                                      : sel(rs2_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
     end
 end
 
