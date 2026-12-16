@@ -737,13 +737,18 @@ reg  [31:0] npu_dcache_addr_r;
 reg         npu_dcache_wb_r; 
 reg         npu_dcache_invalidate_r;
 reg         npu_dcache_flush_r;
+// = npu_dcache_wb_r | npu_dcache_invalidate_r | npu_dcache_flush_r, as one
+// register: it selects the address the D-cache compares its tags with
+reg npu_dcache_sel_q;
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         npu_dcache_addr_r       <= 32'd0;
         npu_dcache_wb_r         <= 1'b0;
         npu_dcache_invalidate_r <= 1'b0;
         npu_dcache_flush_r      <= 1'b0;
+        npu_dcache_sel_q        <= 1'b0;
     end else begin
+        npu_dcache_sel_q        <= npu_dcache_wb_i | npu_dcache_invalidate_i | npu_dcache_flush_i;
         npu_dcache_addr_r       <= npu_dcache_addr_i;
         npu_dcache_wb_r         <= npu_dcache_wb_i;
         npu_dcache_invalidate_r <= npu_dcache_invalidate_i;
@@ -754,7 +759,7 @@ end
 // handle npu/mem dcache requests
 // npu/mem dccache requests are mutually exclusive
 wire        npu_dcache_sel     = npu_dcache_wb_r | npu_dcache_invalidate_r | npu_dcache_flush_r;
-wire [31:0] d_cache_daddr      = ( npu_dcache_sel ) ? npu_dcache_addr_r : mem_dcache_daddr;
+wire [31:0] d_cache_daddr      = ( npu_dcache_sel_q ) ? npu_dcache_addr_r : mem_dcache_daddr;
 wire        d_cache_writeback  = ( mem_dcache_writeback | npu_dcache_wb_r );
 wire        d_cache_invalidate = ( mem_dcache_invalidate | npu_dcache_invalidate_r );
 wire        d_cache_flush      = ( mem_dcache_flush | npu_dcache_flush_r );

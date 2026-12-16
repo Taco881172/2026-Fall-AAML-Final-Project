@@ -294,10 +294,10 @@ int NpuFcSelfTest(int count) {
       j.accum_depth = 64;
       j.out_depth = 640;
     }
-    if (t == 2 && !SmallJobs()) {  // four blocks (X store chain below)
-      j.rows = 13;
+    if (t == 2) {  // SmallJobs: > 256 and <= 512 so rev 13 FLAGS.tbl runs too
+      j.rows = SmallJobs() ? 5 : 13;
       j.accum_depth = 16;
-      j.out_depth = 2048;
+      j.out_depth = SmallJobs() ? 280 : 2048;
     }
     if (t == 3 && !SmallJobs()) {  // three blocks, the last one partial
       j.rows = 60;   // (rows x out_depth must fit want[] and pool_y)

@@ -306,13 +306,80 @@ inline void WarmBeta(const gplan::LnChain& c,
   }
 }
 
+// Prepare time (fast_node.cc, PlanFinished): builds the NPU job for n5 from
+// the parameters and constant operands recorded by PlanLn / PlanLnTail. The
+// arena pointers (x, r, mean, out) are filled in on first use, after
+// AllocateTensors has placed the tensors.
+inline bool BuildJob(const gplan::LnChain& c, int rows,
+                     const tflite::ArithmeticParams p[5], const int8_t* gamma,
+                     const int8_t* beta, NpuLnTailJob* job) {
+#if LN_CHAIN_VERIFY
+  (void)c, (void)rows, (void)p, (void)gamma, (void)beta, (void)job;
+  return false;
+#else
+  if (c.rows > kMaxRows || c.rows * c.cols > kMaxBytes || c.cols < 4 ||
+      c.cols > NPU_EW_MAX_COLS || (c.cols & 3) != 0 || rows < 1 ||
+      rows > NPU_EW_MAX_ROWS || gamma == nullptr || beta == nullptr ||
+      ForcedCpu() != 0) {
+    return false;
+  }
+  fastops::ScaleTables scratch_sub, scratch_add;
+  const fastops::ScaleTables& t_sub =
+      fastkernel::ScaleTablesFor(c.d, p[3], &scratch_sub);
+  const fastops::ScaleTables& t_add =
+      fastkernel::ScaleTablesFor(c.y, p[4], &scratch_add);
+  if (&t_sub == &scratch_sub || &t_add == &scratch_add) return false;
+
+  const int32_t off_a[3] = {
+      c.r_first ? p[0].input1_offset : p[0].input2_offset,
+      c.x_first ? p[1].input1_offset : p[1].input2_offset,
+      c.mean_first ? p[2].input1_offset : p[2].input2_offset};
+  const int32_t off_b[3] = {
+      c.r_first ? p[0].input2_offset : p[0].input1_offset,
+      c.x_first ? p[1].input2_offset : p[1].input1_offset,
+      c.mean_first ? p[2].input2_offset : p[2].input1_offset};
+
+  NpuLnTailJob j = {};
+  j.rows = rows;
+  j.cols = c.cols;
+  j.gamma = gamma;
+  j.sub_table2 = t_sub.t2;
+  j.add_table_a = c.a_first ? t_add.t1 : t_add.t2;
+  j.add_table_d = c.a_first ? t_add.t2 : t_add.t1;
+  for (int k = 0; k < 5; ++k) {
+    j.stage[k].multiplier = p[k].output_multiplier;
+    j.stage[k].shift = p[k].output_shift;
+    j.stage[k].output_offset = p[k].output_offset;
+    j.stage[k].activation_min = p[k].quantized_activation_min;
+    j.stage[k].activation_max = p[k].quantized_activation_max;
+    j.stage[k].off_a = k < 3 ? off_a[k] : 0;
+    j.stage[k].off_b = k < 3 ? off_b[k] : 0;
+    if (!npu_stage_ok(j.stage[k])) return false;
+  }
+  bool* beta_in_ddr = nullptr;
+  int32_t* beta_scaled = BetaScaled(t_sub, p[3], beta, c.cols, &beta_in_ddr);
+  if (!*beta_in_ddr) {
+    npu_clean_range(beta_scaled, sizeof(int32_t) * c.cols);
+    *beta_in_ddr = true;
+  }
+  j.beta_scaled = beta_scaled;
+  *job = j;
+  return true;
+#endif
+}
+
 // n5: computes the first `rows` rows of Y. `add_params` are n5's own.
 // Returns true when the NPU did it (its row sums of Y are then available).
 // *to_x: in, Y may also go into the X store (npu_lntail_run, to_x); out,
 // it went there.
+// captured (optional): the job the NPU ran, when everything it points to is
+// kept (tables and the scaled beta from the caches, not from the stack), so
+// that the same job can be run again without this function (fast_node.h, the
+// LayerNorm group); captured->rows == 0 otherwise.
 inline bool Run(const gplan::LnChain& c, int rows,
                 const tflite::ArithmeticParams& add_params, int8_t* out,
-                bool* to_x) {
+                bool* to_x, NpuLnTailJob* captured = nullptr) {
+  if (captured != nullptr) captured->rows = 0;
   const bool want_x = *to_x;
   *to_x = false;
   (void)want_x;
@@ -384,6 +451,10 @@ inline bool Run(const gplan::LnChain& c, int rows,
 #else
     *to_x = want_x && npu_lntail_to_x_supported(job);
     npu_lntail_run(job, *to_x);
+    if (captured != nullptr && &t_sub != &scratch_sub &&
+        &t_add != &scratch_add && *beta_in_ddr) {
+      *captured = job;
+    }
     return true;
 #endif
   }
@@ -400,9 +471,41 @@ inline bool Run(const gplan::LnChain& c, int rows,
 // n5 的整段（add.cc 的正常路徑與 fast_node.cc 的 kLnTail 紀錄共用）：
 // 算 Y 的前 rows 列到 out，並登記 Y 現在在哪裡（DDR、X store、NPU 的列總和）。
 // full：rows 是全部的列；mean_use：Y 之後有 MEAN 要用列總和。
+// What follows the job in Finish(): where Y is now.
+inline void Finished(const gplan::LnChain& c, int rows, bool full,
+                     bool mean_use, bool to_x, int out_index) {
+  if (full) gplan::SetInDdr(out_index);
+  if (to_x) gplan::SetXCopy(out_index, rows, c.cols, NPU_LN_X_BASE);
+  // (rev 11) and into the residual store, for the FC + ADD it is the
+  // residual of
+  if (NPU_REV >= 11) gplan::SetResCopy(out_index, rows, c.cols);
+  if (mean_use && rows <= gplan::kMaxRowSums) {
+    // the NPU summed every output row on the side
+    gplan::SetRowSumsInNpu(out_index, rows, c.cols);
+  }
+}
+
+// Finish() with a job captured from an earlier Run() of the same node
+// (fast_node.h, the LayerNorm group): the same job, the same bookkeeping,
+// without n1..n4 having recorded anything this time.
+inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
+                      bool full, bool mean_use, int out_index) {
+  gplan::ClearRowSums(out_index);
+  gplan::SetPeriod(out_index, 0);
+  NpuPromiseScope promises;
+  if (gplan::InDdr(c.x)) npu_promise_in_ddr(job.x);
+  npu_promise_in_ddr(job.beta_scaled);   // written back before the capture
+  bool x_unused = false;
+  const bool to_x = gplan::XStoreTensor() < 0 &&
+                    gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr &&
+                    npu_lntail_to_x_supported(job);
+  npu_lntail_run(job, to_x);
+  Finished(c, job.rows, full, mean_use, to_x, out_index);
+}
+
 inline void Finish(const gplan::LnChain& c, int rows, bool full, bool mean_use,
                    const tflite::ArithmeticParams& add_params, int out_index,
-                   int8_t* out) {
+                   int8_t* out, NpuLnTailJob* captured = nullptr) {
   gplan::ClearRowSums(out_index);
   gplan::SetPeriod(out_index, 0);
   NpuPromiseScope promises;
@@ -412,16 +515,8 @@ inline void Finish(const gplan::LnChain& c, int rows, bool full, bool mean_use,
   bool x_unused = false;
   bool to_x = gplan::XStoreTensor() < 0 &&
               gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr;
-  if (Run(c, rows, add_params, out, &to_x)) {
-    if (full) gplan::SetInDdr(out_index);
-    if (to_x) gplan::SetXCopy(out_index, rows, c.cols, NPU_LN_X_BASE);
-    // (rev 11) and into the residual store, for the FC + ADD it is the
-    // residual of
-    if (NPU_REV >= 11) gplan::SetResCopy(out_index, rows, c.cols);
-    if (mean_use && rows <= gplan::kMaxRowSums) {
-      // the NPU summed every output row on the side
-      gplan::SetRowSumsInNpu(out_index, rows, c.cols);
-    }
+  if (Run(c, rows, add_params, out, &to_x, captured)) {
+    Finished(c, rows, full, mean_use, to_x, out_index);
   }
 }
 

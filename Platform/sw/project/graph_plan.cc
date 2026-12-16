@@ -121,6 +121,7 @@ gplan::LnChain ln_chain[kMaxLnChains];
 int ln_chains = 0;
 uint8_t ln_role[kMaxTensors];          // 0, or 1..5
 uint8_t ln_index[kMaxTensors];         // which chain
+uint8_t ln_group_ok[kMaxTensors];      // LnGroupStart, by the first MEAN's output
 void* transposed_ptr[kMaxTensors];
 uint32_t transposed_bytes[kMaxTensors];
 uint8_t transposed_ready[kMaxTensors];
@@ -167,6 +168,7 @@ void Reset() {
   memset(split_role, 0, sizeof(split_role));
   memset(mean_use, 0, sizeof(mean_use));
   memset(ln_role, 0, sizeof(ln_role));
+  memset(ln_group_ok, 0, sizeof(ln_group_ok));
   ln_chains = 0;
   memset(transposed_ptr, 0, sizeof(transposed_ptr));
   memset(transposed_bytes, 0, sizeof(transposed_bytes));
@@ -532,6 +534,60 @@ void Finalize(TfLiteContext* context) {
       continue;
     }
     ystore_ok[t] = 1;
+  }
+
+  // ---- whole LayerNorm groups (ten consecutive nodes) -------------------------
+  for (uint32_t n = 0; n + 9 < ops->size(); ++n) {
+    const tflite::Operator* o[10];
+    bool shaped = true;
+    for (int k = 0; k < 10; ++k) {
+      o[k] = ops->Get(n + k);
+      if (o[k]->inputs() == nullptr || o[k]->outputs() == nullptr ||
+          o[k]->outputs()->size() != 1) {
+        shaped = false;
+      }
+    }
+    if (!shaped || code_of(o[0]) != tflite::BuiltinOperator_MEAN ||
+        code_of(o[1]) != tflite::BuiltinOperator_SQUARED_DIFFERENCE ||
+        code_of(o[2]) != tflite::BuiltinOperator_MEAN ||
+        code_of(o[3]) != tflite::BuiltinOperator_ADD ||
+        code_of(o[4]) != tflite::BuiltinOperator_RSQRT ||
+        o[0]->inputs()->size() != 2 || o[1]->inputs()->size() != 2 ||
+        o[2]->inputs()->size() != 2 || o[3]->inputs()->size() != 2 ||
+        o[4]->inputs()->size() != 1) {
+      continue;
+    }
+    const int x = o[0]->inputs()->Get(0);
+    const int mean = o[0]->outputs()->Get(0);
+    const int sq = o[1]->outputs()->Get(0);
+    const int var = o[2]->outputs()->Get(0);
+    const int ve = o[3]->outputs()->Get(0);
+    const int r = o[4]->outputs()->Get(0);
+    const int q0 = o[1]->inputs()->Get(0), q1 = o[1]->inputs()->Get(1);
+    const int e0 = o[3]->inputs()->Get(0), e1 = o[3]->inputs()->Get(1);
+    if (!InRange(x) || !InRange(mean) || !InRange(sq) || !InRange(var) ||
+        !InRange(ve) || !InRange(r) ||
+        !((q0 == x && q1 == mean) || (q0 == mean && q1 == x)) ||
+        o[2]->inputs()->Get(0) != sq || (e0 == var) == (e1 == var) ||
+        o[4]->inputs()->Get(0) != ve || consumers[mean] != 2 ||
+        consumers[sq] != 1 || consumers[var] != 1 || consumers[ve] != 1 ||
+        consumers[r] != 1) {
+      continue;
+    }
+    // the five nodes after them: the tail n1..n5 of one chain, in order
+    bool tail = true;
+    int chain_index = -1;
+    for (int k = 0; k < 5 && tail; ++k) {
+      const int t = o[5 + k]->outputs()->Get(0);
+      if (!InRange(t) || ln_role[t] != k + 1) { tail = false; break; }
+      if (k == 0) chain_index = ln_index[t];
+      else if (ln_index[t] != chain_index) tail = false;
+      // S, A, M, D are read only inside the tail (that is what makes it one)
+    }
+    if (!tail) continue;
+    const gplan::LnChain& ch = ln_chain[chain_index];
+    if (ch.r != r || ch.mean != mean || ch.x != x) continue;
+    ln_group_ok[mean] = 1;
   }
 
   // ---- ADD results a LayerNorm reads from the NPU (rev 12) --------------------
@@ -1264,6 +1320,11 @@ bool Provided(int tensor) {
 int8_t* SlotBuffer(int slot, size_t bytes) {
   if (slot < 0 || slot > 3 || bytes > kSlotBytes) return nullptr;
   return slot_buffer[slot];
+}
+
+bool LnGroupStart(TfLiteContext* context, int mean_tensor) {
+  if (!finalized) Finalize(context);
+  return usable && InRange(mean_tensor) && ln_group_ok[mean_tensor] != 0;
 }
 
 int LnRoleOf(TfLiteContext* context, int tensor, LnChain* chain) {

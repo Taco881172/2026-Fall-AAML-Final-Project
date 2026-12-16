@@ -53,6 +53,10 @@
 //        store without overwriting it, and that operand is written to memory
 //        during the pass (FLAGS.ysrc): the FC + ADD before a LayerNorm leaves
 //        its result in the store instead of writing it back first
+//   13 + that SQDIFF builds, per row, a table of its 256 possible results
+//        (the other operand is one value per row) and sums the row by
+//        looking the bytes up as they are written back (FLAGS.tbl): 256
+//        requantizations per row instead of one per element
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -63,7 +67,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 12
+#define NPU_REV 13
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -141,6 +145,7 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_X_BCAST 512u     // FC: x is one row, for every lane (rev 8)
 #define NPU_FLAG_TWO 1024u        // SQDIFF (row sums only, rev 9) / LNTAIL (rev 10): two elements per cycle
 #define NPU_FLAG_YSRC 2048u       // SQDIFF (row sums only, rev 12): keep the STORE operand, write it back
+#define NPU_FLAG_TBL 4096u        // with YSRC and TWO (rev 13): per-row result table, rows summed at write-back
 
 // OP_MODE values.
 enum {
@@ -844,8 +849,11 @@ static inline void npu_ew_run(const NpuEwJob& j) {
                     (sel[0] == NPU_SRC_ROW && sel[1] == NPU_SRC_STREAM) ||
                     (ysrc && ((sel[0] == NPU_SRC_STORE && sel[1] == NPU_SRC_ROW) ||
                               (sel[0] == NPU_SRC_ROW && sel[1] == NPU_SRC_STORE))));
+  // rev 13: worth it when a row has more elements than the table has entries
+  const bool tbl = NPU_REV >= 13 && ysrc && two && j.cols > 256;
   cfu_op5(0, NPU_FC_FLAGS,
-          ysrc ? NPU_FLAG_YSRC | NPU_FLAG_WB_OVERLAP | (two ? NPU_FLAG_TWO : 0)
+          ysrc ? NPU_FLAG_YSRC | NPU_FLAG_WB_OVERLAP | (two ? NPU_FLAG_TWO : 0) |
+                     (tbl ? NPU_FLAG_TBL : 0)
           : j.sums_only ? NPU_FLAG_KEEP_Y | (two ? NPU_FLAG_TWO : 0)
           : overlap     ? NPU_FLAG_WB_OVERLAP : 0);
 

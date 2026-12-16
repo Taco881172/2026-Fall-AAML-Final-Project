@@ -308,6 +308,13 @@ struct LnChain {
 };
 // 0 = `tensor` is not the output of such a node, else 1..5 (n1..n5).
 int LnRoleOf(TfLiteContext* context, int tensor, LnChain* chain);
+// A whole layer normalisation as ten consecutive nodes (fast_node.h, the
+// LayerNorm group): true when `mean_tensor` is the output of node n and
+//   n    MEAN(X)              n+1  SQUARED_DIFFERENCE(X, mean)
+//   n+2  MEAN(of n+1)         n+3  ADD(n+2, a constant)
+//   n+4  RSQRT(n+3)           n+5 .. n+9  the tail n1..n5 with this R, Mean, X
+// and the tensors in between are read by nothing outside these nodes.
+bool LnGroupStart(TfLiteContext* context, int mean_tensor);
 
 // The transposed copy of its rhs that a BATCH_MATMUL keeps (registered at
 // Prepare). The FULLY_CONNECTED at the head of the split chain may fill it
@@ -379,6 +386,7 @@ inline void SetInDdr(int) {}
 inline bool InDdr(int) { return false; }
 struct LnChain {};
 inline int LnRoleOf(TfLiteContext*, int, LnChain*) { return 0; }
+inline bool LnGroupStart(TfLiteContext*, int) { return false; }
 inline int MeanUse(TfLiteContext*, int) { return 0; }
 inline int32_t* RowSumBuffer() { return nullptr; }
 inline void SetRowSums(int, int, int) {}

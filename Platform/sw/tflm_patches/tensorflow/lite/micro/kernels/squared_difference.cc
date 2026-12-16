@@ -214,6 +214,10 @@ void EvalSquaredDifference(TfLiteContext* context, TfLiteNode* node,
 }
 
 TfLiteStatus SquaredDifferenceEval(TfLiteContext* context, TfLiteNode* node) {
+#if GRAPH_OPT_ENABLE
+  // done already, with the rest of its LayerNorm (fast_node.h)
+  if (fastnode::Absorbed(node)) return kTfLiteOk;
+#endif
   OpData* data = reinterpret_cast<OpData*>(node->user_data);
 
   const TfLiteEvalTensor* input1 =
@@ -252,6 +256,9 @@ TfLiteStatus SquaredDifferenceEval(TfLiteContext* context, TfLiteNode* node) {
             });
 #endif
         fastkernel::RunBinary(context, node, input1, input2, output, f);
+        // (the LayerNorm group: the job it may have recorded is good for
+        // another run only with tables that are kept)
+        fastnode::GroupSqKept(out_index, &tables != &scratch_tables);
         return kTfLiteOk;
       }
     }
@@ -277,9 +284,10 @@ TfLiteStatus SquaredDifferencePrepareWithPlan(TfLiteContext* context,
   fastkernel::DeclareBinary(context, node);
   if (node->user_data != nullptr) {
     // Build this node's scale tables now, outside Invoke.
-    fastkernel::WarmScaleTables(
-        node->outputs->data[kOutputTensor],
-        static_cast<const OpData*>(node->user_data)->arithmetic_params);
+    const ArithmeticParams& p =
+        static_cast<const OpData*>(node->user_data)->arithmetic_params;
+    fastkernel::WarmScaleTables(node->outputs->data[kOutputTensor], p);
+    fastnode::PlanSqDiff(node, p);
   }
 #endif
   return kTfLiteOk;

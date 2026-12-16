@@ -184,6 +184,51 @@ struct Report {
 
 bool InRange(int tensor) { return tensor >= 0 && tensor < kMaxTensors; }
 
+// ---- the LayerNorm group (fast_node.h) ---------------------------------------
+#define FAST_NODE_GROUP (FAST_NODE_LN && NPU_ENABLE && NPU_REV >= 12)
+uint8_t absorbed[kMaxTensors];   // by output tensor: GroupRun did this node
+#if FAST_NODE_GROUP
+struct LnGroup {
+  uint8_t stage;     // 0 nothing, 1 first MEAN, 2 + SQDIFF, 3 + second MEAN,
+                     // 4 complete: GroupRun may use it
+  bool sq_kept;
+  bool bound;
+  bool sq_x_first;
+  int x, mean, sq, var, ve, r, y;
+  int cols;
+  const int32_t* thr1;
+  const int32_t* thr2;
+  int8_t* out1;
+  int8_t* out2;
+  const TfLiteEvalTensor *e_x, *e_mean, *e_var, *e_r, *e_y;
+  int rows1, rows2;
+  NpuEwJob sqjob;
+  int eps_slot, rsqrt_slot;
+  gplan::LnChain chain;
+  NpuLnTailJob tail;
+  bool full, mean_use;
+};
+struct MeanCand {
+  const TfLiteNode* node;
+  const int32_t* thr;
+  const TfLiteEvalTensor* e_out;
+  int rows, cols;
+};
+struct SqCand {
+  const TfLiteNode* node;
+  tflite::ArithmeticParams params;
+};
+const int kGroupPool = 24;
+const int kMeanCands = 64;
+const int kSqCands = 32;
+LnGroup group_pool[kGroupPool];
+MeanCand mean_cand[kMeanCands];
+SqCand sq_cand[kSqCands];
+int group_used = 0, mean_cands = 0, sq_cands = 0;
+uint8_t group_of[kMaxTensors];   // by the first MEAN's output: slot + 1
+int group_open = -1;             // the group being recorded
+#endif
+
 // The pool slot for a recording of this kind for `out`: its own one again,
 // or a new one (nullptr when the pool is full: the node is then not
 // repeated). Whatever `out` had is off until the new recording is complete.
@@ -259,6 +304,10 @@ inline bool LutBytes(const int8_t* in, int8_t* o, const int8_t* lut, int count,
 bool Run(const TfLiteNode* node) {
   const int out = node->outputs->data[0];
   if (!InRange(out)) return false;
+  if (absorbed[out]) {      // the LayerNorm group did this node already
+    absorbed[out] = 0;
+    return true;
+  }
   const int slot = slot_of[out];
   switch (kind_of[out]) {
 #if FAST_NODE_LN
@@ -281,8 +330,10 @@ bool Run(const TfLiteNode* node) {
       // what EvalAddQuantized does before its LayerNorm path
       gplan::ResetForm(out);
       attn::MarkVirtual(out, false);
+      NpuLnTailJob captured;
       lnchain::Finish(r.chain, r.rows, r.full, r.mean_use, r.params, out,
-                      r.e_out->data.int8);
+                      r.e_out->data.int8, &captured);
+      GroupTail(nullptr, r.chain, captured, out, r.full, r.mean_use);
       FAST_NODE_COUNT(hits, kLnTail);
       return true;
     }
@@ -497,6 +548,178 @@ void PlanFinished(TfLiteContext* context) {
     FAST_NODE_COUNT(turned_on, kLnTail);
   }
   ln_tail_cands = 0;
+#if FAST_NODE_GROUP
+  // Assemble complete LayerNorm groups at Prepare so even the first Invoke
+  // runs the fused group without per-node recording overhead or layout skew.
+  for (int i = 0; i < ln_tail_used; ++i) {
+    const LnTailRec& tr = ln_tail_pool[i];
+    const gplan::LnChain& ch = tr.chain;
+    const int out = tr.node->outputs->data[0];
+    if (!InRange(out) || !InRange(ch.mean) || !InRange(ch.x) ||
+        !InRange(ch.r) || !InRange(ch.s) || !InRange(ch.a) ||
+        !InRange(ch.m) || !InRange(ch.d) ||
+        !gplan::LnGroupStart(context, ch.mean) || group_of[ch.mean] != 0 ||
+        group_used >= kGroupPool) {
+      continue;
+    }
+    if (kind_of[ch.r] != kRsqrt || kind_of[out] != kLnTail ||
+        kind_of[ch.s] != kLn || kind_of[ch.a] != kLn ||
+        kind_of[ch.m] != kLn || kind_of[ch.d] != kLn) {
+      continue;
+    }
+    const MeanCand* m1 = nullptr;
+    for (int j = 0; j < mean_cands; ++j) {
+      if (mean_cand[j].node->outputs->data[0] == ch.mean &&
+          mean_cand[j].node->inputs->data[0] == ch.x &&
+          mean_cand[j].cols == ch.cols) {
+        m1 = &mean_cand[j];
+        break;
+      }
+    }
+    if (m1 == nullptr || m1->e_out == nullptr) continue;
+    int rows1 = m1->rows;
+    const uint32_t p1 = gplan::NeededPrefix(context, m1->node);
+    if (p1 != 0 && p1 < static_cast<uint32_t>(rows1)) {
+      rows1 = static_cast<int>(p1);
+    }
+
+    const SqCand* sc = nullptr;
+    bool s1 = false;
+    int sq = -1;
+    for (int j = 0; j < sq_cands; ++j) {
+      const int q0 = sq_cand[j].node->inputs->data[0];
+      const int q1 = sq_cand[j].node->inputs->data[1];
+      if ((q0 == ch.x && q1 == ch.mean) || (q0 == ch.mean && q1 == ch.x)) {
+        sc = &sq_cand[j];
+        s1 = (q0 == ch.x);
+        sq = sc->node->outputs->data[0];
+        break;
+      }
+    }
+    if (sc == nullptr || !InRange(sq)) continue;
+    fastops::Geometry sg;
+    if (!fastkernel::BinarySupported(Eval(context, sc->node->inputs->data[0]),
+                                     Eval(context, sc->node->inputs->data[1]),
+                                     Eval(context, sq), &sg)) {
+      continue;
+    }
+    const int sq_rows =
+        fastops::RowsForPrefix(sg, gplan::NeededPrefix(context, sc->node));
+    if (gplan::MeanUse(context, sq) != 2 || sg.cols != ch.cols ||
+        sq_rows != sg.rows || sq_rows != rows1 ||
+        sq_rows * sg.cols < fastkernel::kNpuMinElements ||
+        sq_rows > gplan::kMaxRowSums ||
+        (s1 ? sg.kind1 : sg.kind2) != fastops::kFull ||
+        (s1 ? sg.kind2 : sg.kind1) != fastops::kRow) {
+      continue;
+    }
+    fastops::ScaleTables scratch_sq;
+    const fastops::ScaleTables& t_sq =
+        fastkernel::ScaleTablesFor(sq, sc->params, &scratch_sq);
+    if (&t_sq == &scratch_sq) continue;
+
+    const MeanCand* m2 = nullptr;
+    for (int j = 0; j < mean_cands; ++j) {
+      if (mean_cand[j].node->inputs->data[0] == sq &&
+          mean_cand[j].cols == ch.cols) {
+        m2 = &mean_cand[j];
+        break;
+      }
+    }
+    if (m2 == nullptr || m2->e_out == nullptr) continue;
+    const int var = m2->node->outputs->data[0];
+    int rows2 = m2->rows;
+    const uint32_t p2 = gplan::NeededPrefix(context, m2->node);
+    if (p2 != 0 && p2 < static_cast<uint32_t>(rows2)) {
+      rows2 = static_cast<int>(p2);
+    }
+    if (!InRange(var) || rows2 != sq_rows || rows1 < 1 ||
+        rows1 > NPU_EW_MAX_ROWS ||
+        (((reinterpret_cast<uintptr_t>(m1->thr) |
+           reinterpret_cast<uintptr_t>(m2->thr)) &
+          3u) != 0)) {
+      continue;
+    }
+
+    const RsqrtRec& q = rsqrt_pool[slot_of[ch.r]];
+    int ve = -1;
+    for (int j = 0; j < lut_used; ++j) {
+      const LutRec& e = lut_pool[j];
+      if (e.var != var || e.e_out != q.e_in || e.node == nullptr) continue;
+      const int t = e.node->outputs->data[0];
+      if (InRange(t) && kind_of[t] == kScalarLut && slot_of[t] == j) ve = t;
+      break;
+    }
+    if (ve < 0) continue;
+
+    const LnRec& r1 = ln_pool[slot_of[ch.s]];
+    const LnRec& r2 = ln_pool[slot_of[ch.a]];
+    const LnRec& r3 = ln_pool[slot_of[ch.m]];
+    const LnRec& r4 = ln_pool[slot_of[ch.d]];
+    if (r1.role != 1 || r2.role != 2 || r3.role != 3 || r4.role != 4) continue;
+    const TfLiteEvalTensor* e_gamma = ch.r_first ? r1.e2 : r1.e1;
+    const TfLiteEvalTensor* e_beta = r4.e1;
+    if (e_gamma == nullptr || e_beta == nullptr) continue;
+    const tflite::ArithmeticParams p[5] = {r1.params, r2.params, r3.params,
+                                           r4.params, tr.params};
+    NpuLnTailJob tail_job;
+    if (!lnchain::BuildJob(ch, tr.rows, p, e_gamma->data.int8,
+                           e_beta->data.int8, &tail_job)) {
+      continue;
+    }
+
+    NpuEwJob sq_job = {};
+    sq_job.op = NPU_OP_SQDIFF;
+    sq_job.kind1 = static_cast<int>(sg.kind1);
+    sq_job.kind2 = static_cast<int>(sg.kind2);
+    sq_job.rows = sq_rows;
+    sq_job.cols = sg.cols;
+    sq_job.table1 = t_sq.t1;
+    sq_job.table2 = t_sq.t2;
+    sq_job.output_multiplier = sc->params.output_multiplier;
+    sq_job.output_shift = sc->params.output_shift;
+    sq_job.output_offset = sc->params.output_offset;
+    sq_job.activation_min = sc->params.quantized_activation_min;
+    sq_job.activation_max = sc->params.quantized_activation_max;
+    sq_job.sums_only = true;
+    sq_job.store_operand = s1 ? 1 : 2;
+    sq_job.store_writeback = true;
+
+    LnGroup& g = group_pool[group_used];
+    group_of[ch.mean] = static_cast<uint8_t>(++group_used);
+    g.stage = 4;
+    g.sq_kept = true;
+    g.bound = false;
+    g.sq_x_first = s1;
+    g.x = ch.x;
+    g.mean = ch.mean;
+    g.sq = sq;
+    g.var = var;
+    g.ve = ve;
+    g.r = ch.r;
+    g.y = out;
+    g.cols = ch.cols;
+    g.thr1 = m1->thr;
+    g.thr2 = m2->thr;
+    g.out1 = nullptr;
+    g.out2 = nullptr;
+    g.e_x = Eval(context, ch.x);
+    g.e_mean = m1->e_out;
+    g.e_var = m2->e_out;
+    g.e_r = Eval(context, ch.r);
+    g.e_y = tr.e_out;
+    g.rows1 = rows1;
+    g.rows2 = rows2;
+    g.sqjob = sq_job;
+    g.eps_slot = slot_of[ve];
+    g.rsqrt_slot = slot_of[ch.r];
+    g.chain = ch;
+    g.tail = tail_job;
+    g.full = tr.full;
+    g.mean_use = tr.mean_use;
+  }
+  mean_cands = sq_cands = 0;
+#endif
 #endif
 }
 
@@ -510,6 +733,242 @@ void Reset() {
   ln_used = step_used = softmax_used = lut_used = 0;
   uniform_used = rsqrt_used = 0;
   ln_tail_used = ln_tail_cands = 0;
+  memset(absorbed, 0, sizeof(absorbed));
+#if FAST_NODE_GROUP
+  memset(group_of, 0, sizeof(group_of));
+  for (int i = 0; i < kGroupPool; ++i) group_pool[i].stage = 0;
+  group_used = 0;
+  mean_cands = sq_cands = 0;
+  group_open = -1;
+#endif
+}
+
+// ---- the LayerNorm group -----------------------------------------------------
+#if FAST_NODE_GROUP
+void GroupMean(TfLiteContext* context, int in, int out,
+               const int32_t* thresholds, int rows, int cols,
+               int8_t* out_data) {
+  // the second MEAN of the group being recorded?
+  if (group_open >= 0) {
+    LnGroup& g = group_pool[group_open];
+    if (g.stage == 2 && g.sq == in && cols == g.cols) {
+      g.var = out;
+      g.thr2 = thresholds;
+      g.rows2 = rows;
+      g.out2 = out_data;
+      g.stage = 3;
+      return;
+    }
+    if (g.stage != 4) g.stage = 0;   // not the order of a group
+  }
+  group_open = -1;
+  if (!InRange(out) || !gplan::LnGroupStart(context, out)) return;
+  if (group_of[out] == 0) {
+    if (group_used >= kGroupPool) return;
+    group_pool[group_used].stage = 0;
+    group_of[out] = static_cast<uint8_t>(++group_used);
+  }
+  LnGroup& g = group_pool[group_of[out] - 1];
+  if (g.stage == 4) return;   // complete (GroupRun did not start this time)
+  g.stage = 1;
+  g.sq_kept = false;
+  g.var = -1;
+  g.x = in;
+  g.mean = out;
+  g.cols = cols;
+  g.thr1 = thresholds;
+  g.rows1 = rows;
+  g.out1 = out_data;
+  group_open = group_of[out] - 1;
+}
+
+void GroupSq(int x, int row_operand, int out, const NpuEwJob& job) {
+  if (group_open < 0) return;
+  LnGroup& g = group_pool[group_open];
+  if (g.stage != 1 || g.x != x || g.mean != row_operand ||
+      job.cols != g.cols || !job.store_writeback) {
+    g.stage = 0;
+    group_open = -1;
+    return;
+  }
+  g.sq = out;
+  g.sqjob = job;
+  g.stage = 2;
+}
+
+void GroupSqKept(int out, bool kept) {
+  if (group_open < 0) return;
+  LnGroup& g = group_pool[group_open];
+  if (g.stage == 2 && g.sq == out) g.sq_kept = kept;
+}
+
+void GroupTail(TfLiteContext*, const gplan::LnChain& chain,
+               const NpuLnTailJob& job, int out, bool full, bool mean_use) {
+  if (group_open < 0) return;
+  LnGroup& g = group_pool[group_open];
+  group_open = -1;
+  if (g.stage == 4) return;
+  g.stage = 0;
+  if (!g.sq_kept || job.rows == 0 || g.var < 0 || chain.mean != g.mean ||
+      chain.x != g.x || chain.cols != g.cols || !InRange(out) ||
+      !InRange(chain.r) || !InRange(chain.s) || !InRange(chain.a) ||
+      !InRange(chain.m) || !InRange(chain.d)) {
+    return;
+  }
+  // The recordings the nodes in between use: RSQRT (its output is R), the
+  // ADD before it (its output is the RSQRT's input, its input the second
+  // MEAN), n1..n4 as records only, n5 as the tail.
+  if (kind_of[chain.r] != kRsqrt || kind_of[out] != kLnTail ||
+      kind_of[chain.s] != kLn || kind_of[chain.a] != kLn ||
+      kind_of[chain.m] != kLn || kind_of[chain.d] != kLn) {
+    return;
+  }
+  const RsqrtRec& q = rsqrt_pool[slot_of[chain.r]];
+  int ve = -1;
+  for (int i = 0; i < lut_used; ++i) {
+    const LutRec& e = lut_pool[i];
+    if (e.var != g.var || e.e_out != q.e_in || e.node == nullptr) continue;
+    const int t = e.node->outputs->data[0];
+    if (InRange(t) && kind_of[t] == kScalarLut && slot_of[t] == i) ve = t;
+    break;
+  }
+  if (ve < 0) return;
+  g.ve = ve;
+  g.r = chain.r;
+  g.y = out;
+  g.eps_slot = slot_of[ve];
+  g.rsqrt_slot = slot_of[chain.r];
+  g.chain = chain;
+  g.tail = job;
+  g.full = full;
+  g.mean_use = mean_use;
+  g.bound = true;
+  g.stage = 4;
+}
+
+bool GroupRun(const TfLiteNode* node) {
+  if (lnchain::ForcedCpu() != 0) return false;
+  const int mean = node->outputs->data[0];
+  if (!InRange(mean) || group_of[mean] == 0) return false;
+  LnGroup& g = group_pool[group_of[mean] - 1];
+  if (g.stage != 4 || node->inputs->data[0] != g.x) return false;
+  if (!g.bound) {
+    if (g.e_x == nullptr || g.e_mean == nullptr || g.e_var == nullptr ||
+        g.e_r == nullptr || g.e_y == nullptr) {
+      g.stage = 0;
+      return false;
+    }
+    g.out1 = g.e_mean->data.int8;
+    g.out2 = g.e_var->data.int8;
+    if (g.sq_x_first) {
+      g.sqjob.in1 = nullptr;
+      g.sqjob.in2 = g.e_mean->data.int8;
+    } else {
+      g.sqjob.in1 = g.e_mean->data.int8;
+      g.sqjob.in2 = nullptr;
+    }
+    g.sqjob.out = g.e_x->data.int8;
+    g.tail.x = g.e_x->data.int8;
+    g.tail.r = g.e_r->data.int8;
+    g.tail.mean = g.e_mean->data.int8;
+    g.tail.out = g.e_y->data.int8;
+    if (!npu_mean_supported(g.rows1, g.thr1, g.out1) ||
+        !npu_mean_supported(g.rows2, g.thr2, g.out2) ||
+        !npu_ew_supported(g.sqjob) || !npu_lntail_supported(g.tail)) {
+      g.stage = 0;
+      return false;
+    }
+    g.bound = true;
+  }
+  // The state the recording started in: the row sums of X in the NPU, X
+  // itself in the Y store waiting to be written out.
+  int ys_rows = 0, ys_cols = 0;
+  gplan::YStoreShape(&ys_rows, &ys_cols);
+  if (!gplan::RowSumsInNpu(g.x, g.rows1, g.cols) ||
+      gplan::YStoreTensor() != g.x || !gplan::YStoreShared() ||
+      ys_rows != g.sqjob.rows || ys_cols != g.cols) {
+    return false;
+  }
+  group_open = -1;
+
+  // 1. MEAN(X): the NPU, from the row sums (reduce_common.cc, MeanFast)
+  {
+    NpuPromiseScope promises;
+    npu_promise_in_ddr(g.thr1);
+    npu_mean_run(g.thr1, g.rows1, g.out1);
+    gplan::SetPeriod(g.mean, 0);
+  }
+  // 2. SQUARED_DIFFERENCE(X, mean): X in the Y store, written to memory by
+  //    this job; only its row sums are kept (squared_difference.cc,
+  //    fast_kernel.h RunBinary)
+  gplan::ResetForm(g.sq);
+  gplan::SetPeriod(g.sq, 0);
+  {
+    NpuPromiseScope promises;
+    npu_ew_run(g.sqjob);
+  }
+  gplan::SetRowSumsInNpu(g.sq, g.sqjob.rows, g.cols);
+  gplan::SetVirtual(g.sq);
+  gplan::YStoreWritten(g.x);
+  absorbed[g.sq] = 1;
+  // 3. MEAN of it
+  {
+    NpuPromiseScope promises;
+    npu_promise_in_ddr(g.thr2);
+    npu_mean_run(g.thr2, g.rows2, g.out2);
+    gplan::SetPeriod(g.var, 0);
+  }
+  absorbed[g.var] = 1;
+  // 4. ADD(eps): a table over one value per row (Run, kScalarLut). When its
+  //    conditions do not hold, the nodes from here on run as usual.
+  const LutRec& e = lut_pool[g.eps_slot];
+  if (!gplan::PlainTensor(e.var) || !gplan::PlainTensor(e.scalar) ||
+      e.e_scalar->data.int8[0] != e.value || attn::Pending(e.var) ||
+      attn::Pending(e.scalar)) {
+    return true;
+  }
+  attn::MarkVirtual(g.ve, false);
+  gplan::FreshOutput(g.ve, false);
+  LutBytes(e.e_var->data.int8, e.e_out->data.int8, e.lut, e.count, -128);
+  absorbed[g.ve] = 1;
+  // 5. RSQRT: a table again (kRsqrt); a value it is not defined for leaves
+  //    the node to its kernel
+  const RsqrtRec& q = rsqrt_pool[g.rsqrt_slot];
+  if (!LutBytes(q.e_in->data.int8, q.e_out->data.int8, q.lut, q.count,
+                q.min_in)) {
+    return true;
+  }
+  absorbed[g.r] = 1;
+  // 6. n1..n4 write nothing (kLn), n5 is the tail on the NPU (kLnTail)
+  gplan::FreshOutput(g.chain.s, true);
+  gplan::FreshOutput(g.chain.a, true);
+  gplan::FreshOutput(g.chain.m, true);
+  gplan::FreshOutput(g.chain.d, true);
+  absorbed[g.chain.s] = 1;
+  absorbed[g.chain.a] = 1;
+  absorbed[g.chain.m] = 1;
+  absorbed[g.chain.d] = 1;
+  gplan::ResetForm(g.y);
+  attn::MarkVirtual(g.y, false);
+  lnchain::FinishJob(g.chain, g.tail, g.full, g.mean_use, g.y);
+  absorbed[g.y] = 1;
+  FAST_NODE_COUNT(hits, kLnTail);
+  return true;
+}
+#else
+void GroupMean(TfLiteContext*, int, int, const int32_t*, int, int, int8_t*) {}
+void GroupSq(int, int, int, const NpuEwJob&) {}
+void GroupSqKept(int, bool) {}
+void GroupTail(TfLiteContext*, const gplan::LnChain&, const NpuLnTailJob&, int,
+               bool, bool) {}
+bool GroupRun(const TfLiteNode*) { return false; }
+#endif
+
+bool Absorbed(const TfLiteNode* node) {
+  const int out = node->outputs->data[0];
+  if (!InRange(out) || !absorbed[out]) return false;
+  absorbed[out] = 0;
+  return true;
 }
 
 // ---- Prepare ------------------------------------------------------------------
@@ -698,6 +1157,35 @@ void PlanRsqrt(TfLiteContext* context, const TfLiteNode* node,
   r->count = 0;
   r->node = node;
   Planned(out, kRsqrt);
+}
+
+void PlanMean(TfLiteContext* context, const TfLiteNode* node,
+              const int32_t* thresholds, int rows, int cols) {
+#if FAST_NODE_GROUP
+  gplan::NotePrepare();
+  if (mean_cands >= kMeanCands) return;
+  mean_cand[mean_cands].node = node;
+  mean_cand[mean_cands].thr = thresholds;
+  mean_cand[mean_cands].e_out = Eval(context, node->outputs->data[0]);
+  mean_cand[mean_cands].rows = rows;
+  mean_cand[mean_cands].cols = cols;
+  ++mean_cands;
+#else
+  (void)context, (void)node, (void)thresholds, (void)rows, (void)cols;
+#endif
+}
+
+void PlanSqDiff(const TfLiteNode* node,
+                const tflite::ArithmeticParams& params) {
+#if FAST_NODE_GROUP
+  gplan::NotePrepare();
+  if (sq_cands >= kSqCands) return;
+  sq_cand[sq_cands].node = node;
+  sq_cand[sq_cands].params = params;
+  ++sq_cands;
+#else
+  (void)node, (void)params;
+#endif
 }
 
 // ---- Invoke --------------------------------------------------------------------

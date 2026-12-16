@@ -214,7 +214,8 @@ template <typename F>
 inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
                          const int8_t* in1, const int8_t* in2, int8_t* out,
                          const F& f, int out_index, int mean_use,
-                         int store_operand = 0, bool store_writeback = false) {
+                         int store_operand = 0, bool store_writeback = false,
+                         NpuEwJob* ran = nullptr) {
   if (rows * g.cols < kNpuMinElements) return false;
   NpuEwJob job;
   FillNpuJob(f, &job);
@@ -246,6 +247,7 @@ inline bool TryNpuBinary(const fastops::Geometry& g, int rows,
     job.store_writeback = true;
   }
   npu_ew_run(job);
+  if (ran != nullptr) *ran = job;
   if (sums) {
     // left in the NPU: a MEAN right after uses them there (graph_plan.h)
     gplan::SetRowSumsInNpu(out_index, rows, g.cols);
@@ -482,11 +484,14 @@ inline bool RunBinary(TfLiteContext* context, const TfLiteNode* node,
         // its own memory; anything else falls through, and the calls below
         // have it written out first.
         const TfLiteEvalTensor* e_store = s1 ? in1 : in2;
+        NpuEwJob ran;
         if (TryNpuBinary(g, rows, s1 ? nullptr : other, s1 ? other : nullptr,
                          e_store->data.int8, f, out_index,
                          gplan::MeanUse(context, out_index), s1 ? 1 : 2,
-                         /*store_writeback=*/true)) {
+                         /*store_writeback=*/true, &ran)) {
           gplan::YStoreWritten(ys);
+          // (the LayerNorm group, fast_node.h: what this node did)
+          fastnode::GroupSq(ys, t_other, out_index, ran);
           return true;
         }
       } else

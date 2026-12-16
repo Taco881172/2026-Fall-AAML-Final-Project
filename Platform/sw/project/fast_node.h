@@ -59,6 +59,38 @@ void PlanFinished(TfLiteContext* context);
 // The plan starts over (a new interpreter): forget everything.
 void Reset();
 
+// ---- the LayerNorm group -----------------------------------------------------
+// A layer normalisation is ten consecutive nodes (graph_plan.h, LnGroupStart):
+//   MEAN, SQUARED_DIFFERENCE, MEAN, ADD(eps), RSQRT, and the tail n1..n5.
+// Each of them already does little: the NPU finishes the two MEANs from row
+// sums it holds, it does the SQUARED_DIFFERENCE and the tail, the ADD and the
+// RSQRT are table lookups over one value per row, n1..n4 only record. What is
+// left is the cost of ten kernels finding that out again on every Invoke.
+// The first Invoke records what each of the ten did (the Group* calls below,
+// from the paths just named); from the second Invoke on, the first MEAN does
+// all of it in one go (GroupRun) and the other nine nodes return at once
+// (Absorbed). GroupRun starts only in the state the recording started in, and
+// it stops before the ADD or the RSQRT when their own conditions do not hold:
+// the nodes from there on then run as usual. Recorded jobs point only to data
+// that is kept (model data, cached tables, the tensors' own memory).
+//
+// GroupMean: the MEAN `out` of `in` was finished by the NPU from its row sums.
+void GroupMean(TfLiteContext* context, int in, int out,
+               const int32_t* thresholds, int rows, int cols, int8_t* out_data);
+// GroupSq: the SQUARED_DIFFERENCE `out` of x (in the Y store, written to
+// memory by this job) and one value per row was this NPU job. GroupSqKept:
+// whether its tables are kept ones (told by the kernel afterwards).
+void GroupSq(int x, int row_operand, int out, const NpuEwJob& job);
+void GroupSqKept(int out, bool kept);
+// GroupTail: n5 of `chain` was this NPU job (rows == 0: not one that can be
+// run again), with what its Eval looked up.
+void GroupTail(TfLiteContext* context, const gplan::LnChain& chain,
+               const NpuLnTailJob& job, int out, bool full, bool mean_use);
+// At a MEAN: true = the whole group was done (or its first part, see above).
+bool GroupRun(const TfLiteNode* node);
+// At any node of a group: true = GroupRun has done it already.
+bool Absorbed(const TfLiteNode* node);
+
 // ---- Prepare: recordings from the model ------------------------------------
 // The expected contents of a tensor, as far as Prepare can tell:
 //   one value repeated (a uniform MUL, or a node planned below), or
@@ -99,6 +131,12 @@ void PlanUniform(TfLiteContext* context, const TfLiteNode* node,
 // RSQRT: out = lut[in] over the elements needed, every in >= min_in.
 void PlanRsqrt(TfLiteContext* context, const TfLiteNode* node,
                const int8_t* lut, int32_t min_in);
+// MEAN over the last axis with a threshold table, and SQUARED_DIFFERENCE:
+// collected at Prepare so PlanFinished can assemble LayerNorm groups before
+// the first Invoke.
+void PlanMean(TfLiteContext* context, const TfLiteNode* node,
+              const int32_t* thresholds, int rows, int cols);
+void PlanSqDiff(const TfLiteNode* node, const tflite::ArithmeticParams& params);
 
 // ---- Invoke: recordings made by the normal paths ----------------------------
 // LayerNorm tail, n1..n4: lnchain::DeferData(role, chain, params, ...) has
