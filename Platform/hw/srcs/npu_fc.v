@@ -715,7 +715,9 @@ module npu_fc #(
     reg  [7:0]       xr;                 // 目前已存入的列數
     reg  [LANES-1:0] xt_onehot;          // 正在寫入的 token
     wire             x_skipb  = (xskip_cnt != 2'd0);
-    wire             x_all    = (xr == rows);
+    // x_all = (xr == rows), kept in a register next to xr (100 MHz: the
+    // compare was the head of xr -> x_n -> x_take -> hold, nine levels)
+    reg              x_all;
     wire             x_single = x_skipb || x_all;
     wire             x_last   = (x_rem <= 12'd4);
     wire [2:0]       x_n      = x_single ? 3'd1 : x_last ? x_rem[2:0] : 3'd4;
@@ -786,12 +788,14 @@ module npu_fc #(
             xd        <= 11'd0;
             x_rem     <= accum;
             xr        <= 8'd0;
+            x_all     <= (rows == 8'd0);
             xt_onehot <= {{(LANES-1){1'b0}}, 1'b1};
         end else if (x_store) begin
             if (x_last) begin
                 xd        <= 11'd0;
                 x_rem     <= accum;
                 xr        <= xr + 8'd1;
+                x_all     <= (xr + 8'd1 == rows);
                 xt_onehot <= {xt_onehot[LANES-2:0], 1'b0};
             end else begin
                 xd    <= xd + 11'd4;

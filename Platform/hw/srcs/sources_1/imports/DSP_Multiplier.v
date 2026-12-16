@@ -36,20 +36,34 @@ module DSP_Multiplier (
     // report done at start: the product is guaranteed to be in dsp_p on the
     // next cycle, where Backend_top.v's MEM slot picks it up. Vivado absorbs
     // this into the DSP48's own P register, so it costs no fabric flops.
+    //
+    // 100 MHz: two stages. The start cycle only registers the operands (the
+    // DSP48s' A/B registers); the multiply runs on the next cycle into dsp_p,
+    // and MUL_done follows it, one cycle later than before: EX captures
+    // MUL_out on the cycle MUL_done is high. One more cycle per multiply.
+    // (forwarding mux -> 33x33 multiply -> cascade did not fit in 10 ns)
     (* use_dsp = "yes" *) reg signed [65:0] dsp_p;
+    reg signed [32:0] a_q, b_q;
+    reg go;          // a_q / b_q hold a new pair: multiply them this cycle
     reg high;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            a_q      <= 33'sd0;
+            b_q      <= 33'sd0;
+            go       <= 1'b0;
             dsp_p    <= 66'sd0;
             high     <= 1'b0;
             MUL_done <= 1'b0;
-        end else if (start) begin
-            dsp_p    <= a * b;
-            high     <= (MUL_DIV_ctrl != MUL);
-            MUL_done <= 1'b1;
         end else begin
-            MUL_done <= 1'b0;
+            go       <= start;
+            MUL_done <= go;
+            if (go) dsp_p <= a_q * b_q;
+            if (start) begin
+                a_q  <= a;
+                b_q  <= b;
+                high <= (MUL_DIV_ctrl != MUL);
+            end
         end
     end
 

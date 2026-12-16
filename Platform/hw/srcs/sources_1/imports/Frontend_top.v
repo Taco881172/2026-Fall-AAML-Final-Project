@@ -51,6 +51,23 @@ wire        btb_lookup_is_jump;
 wire [31:0] btb_lookup_target;
 wire        prediction_taken = btb_lookup_predict_taken;
 
+// 100 MHz: the BTB learns one cycle after EX resolves. The update came
+// straight off the ALU (forwarding -> adder -> target), one of the longest
+// paths. The BTB is only a predictor and EX still checks every prediction,
+// so the delay can at most cost a misprediction, never a wrong result.
+reg        upd_en_q, upd_is_jump_q, upd_taken_q;
+reg [31:0] upd_pc_q, upd_target_q;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) upd_en_q <= 1'b0;
+    else        upd_en_q <= resolve_valid_i;
+end
+always @(posedge clk) begin
+    upd_pc_q      <= resolve_pc_i;
+    upd_target_q  <= resolve_target_i;
+    upd_is_jump_q <= resolve_is_jump_i;
+    upd_taken_q   <= resolve_taken_i;
+end
+
 BTB #(.ENTRY_NUM(32)) m_btb (
     .clk               (clk),
     .rst_n             (rst_n),
@@ -59,11 +76,11 @@ BTB #(.ENTRY_NUM(32)) m_btb (
     .lookup_predict_taken_o(btb_lookup_predict_taken),
     .lookup_is_jump_o  (btb_lookup_is_jump),
     .lookup_target_o   (btb_lookup_target),
-    .update_en_i       (resolve_valid_i),
-    .update_pc_i       (resolve_pc_i),
-    .update_target_i   (resolve_target_i),
-    .update_is_jump_i  (resolve_is_jump_i),
-    .update_taken_i    (resolve_taken_i)
+    .update_en_i       (upd_en_q),
+    .update_pc_i       (upd_pc_q),
+    .update_target_i   (upd_target_q),
+    .update_is_jump_i  (upd_is_jump_q),
+    .update_taken_i    (upd_taken_q)
 );
 
 // I_bus registers the PC of an accepted request for the returned instruction.
