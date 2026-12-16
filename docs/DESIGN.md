@@ -1,6 +1,6 @@
-# 設計：第 25–34 步改了什麼
+# 設計：第 25–35 步改了什麼
 
-**目標｜在第 24 步（137 ms）之上，再快 22%（107 ms）。**
+**目標｜在第 24 步（137 ms）之上，再快 29%（97 ms）。**
 
 profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板上數字見 [HISTORY.md](../HISTORY.md)。
 
@@ -18,6 +18,7 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 | 32 | LN 佔 CPU 43%，大多是 TFLM 每次重做的參數準備 | LN 尾段 ADD、MEAN 照紀錄重做 | 板上 113.8 ms |
 | 33 | `build_SoC.tcl` 不能改；換回範本後 85、80 MHz 都不過，最差在 D-cache | D-cache index 提前一拍存進暫存器；除法器改迭代式 | 85 MHz，WNS +0.155，板上 113.6 ms |
 | 34 | D-cache 剩下的長路徑是 tag 比對 → 下一拍的 index | index 不等比對結果，miss 時多等兩拍 | 90 MHz，WNS +0.088，板上 107 ms |
+| 35 | FC + residual 的結果先寫回 DDR、LN 再讀回來；residual 每次從 DDR 載入 | residual store；LN 的 SQDIFF 直接讀 Y store、同時寫回 | 95 MHz，WNS +0.041，板上 97 ms |
 
 ## 第 25 步：85 MHz
 
@@ -95,6 +96,19 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 - 在 IDLE 時 index 一律換成下一個位址，不看這一拍的比對結果；miss（或要寫回）時多兩個狀態（`MW1`、`MW2`）把 index 換回來、讓資料 RAM 多讀一拍。
 - 代價：每次 miss 多 2 拍，一次推論多約 9 k cycles（+0.09%）。
 - `dcache_pro.v`。
+
+## 第 35 步：NPU rev 11、rev 12，95 MHz
+
+**看到的**（逐節點的時間分解）：每個「FC + residual ADD」花 16 k cycles 把 residual 從 DDR 載入 Y store、再花 17.5 k 把結果寫回 DDR；接著 LayerNorm 的 SQDIFF 又從 DDR 把同一份資料讀回來。
+
+- **rev 11，residual store**：LN 尾段的輸出就是下一個 FC + residual ADD 的 residual。多一塊 64 KB 的 RAM（`rmem`），LN 尾段寫 Y store 時同時寫一份（`OP_YLOAD` 也寫這裡）；FC 收尾時從 `rmem` 讀 residual。軟體用 `gplan::SetResCopy / ResCopy` 記住 `rmem` 裡是哪個 tensor，是的話就不載入。一次推論少 14 次載入。
+- **rev 12，SQDIFF 讀 Y store**（`FLAGS.ysrc`）：FC + residual ADD 的結果留在 Y store 不寫回。LN 的 MEAN 用 NPU 裡的列總和；SQDIFF（只要列總和）直接讀 Y store、結果不寫進 store，同一趟由寫回器把這個 tensor 寫到 DDR；LN 尾段照常從 DDR 讀。計畫在 Prepare 時確認圖的形狀是 ADD → MEAN → SQUARED_DIFFERENCE（`YStoreKeepCandidate`）；其他讀這個 tensor 的路徑會先叫 NPU 寫回（`FlushYStore`）。一次推論少 14 次寫回。
+- 模擬：每筆 9.47 M → 9.07 M cycles（含重新產生的 `hot_text.ld`）。
+- **時序**：加了 16 塊 BRAM 之後 95 MHz 差 1.4 ns。修了四處：
+  - `ALU.v`：減法是 `A + ~B + 1` 一個加法器（原本先算 `-B` 再加，兩條進位鏈）；位移量直接取 `InB`。
+  - `ForwardUnit.v`：`redirect_flush`（分支比較的結果，很晚才到）只用來在兩個算好的選擇之間挑一個。
+  - `npu_fc.v`：requant 每列的右移量和捨入遮罩提前一級查好；`rsum` 晚一拍從暫存器寫入（同一列連續寫入時旁路）。
+- `npu_fc.v`、`npu_api.h`、`graph_plan.cc/.h`、`fast_kernel.h`、`ln_chain.h`、`ALU.v`、`ForwardUnit.v`、`Backend_top.v`、`hot_text.ld`；selftest 在 `sw/host/host_main.cc`（各有一個故意改壞 RTL 的檢查確認測得到）。
 
 ## 驗證
 

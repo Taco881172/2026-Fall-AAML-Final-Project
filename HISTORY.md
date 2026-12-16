@@ -43,10 +43,11 @@ Every step was measured on the board.
 | 32   | `6fecb93` | LayerNorm tail ADD and MEAN replayed from a recording                   | 85 MHz | 9.67 M   | 113.8 ms  |
 | 33   | `8b353f0` | Template `build_SoC.tcl` again; D-cache index in registers, iterative divider | 85 MHz | 9.66 M | 113.6 ms |
 | 34   | `70e8883` | D-cache index registers do not wait for the tag compare                 | 90 MHz | 9.69 M   | 107.7 ms  |
+| 35   | `02bb697` | NPU: residual store, LayerNorm variance from the Y store; timing fixes  | 95 MHz | 9.27 M   | 97.6 ms   |
 
 ## Final
 
-The submitted build has no tracer: **9.69 M cycles, 107 ms** per sample at 90 MHz (539 ms for the 5 samples).
+The submitted build has no tracer: **9.27 M cycles, 97 ms** per sample at 95 MHz (488 ms for the 5 samples).
 
 ## Notes
 
@@ -57,5 +58,6 @@ The submitted build has no tracer: **9.69 M cycles, 107 ms** per sample at 90 MH
 - Step 29 alone fails timing (WNS -0.127 ns). Step 30 fixes it and uses the `Performance_NetDelay_high` strategy.
 - Steps 28 to 32 were built with an implementation strategy set in `build_SoC.tcl`. That file may not be changed, so step 33 puts the template file back. With it the step 32 design fails timing at 85 MHz (WNS -0.231 ns) and at 80 MHz (-0.208 ns), on the D-cache: address select, index mux, tag read, compare, write enables, all in one cycle. Step 33 keeps the index in registers, loaded one cycle ahead, and frees 4 k LUTs (divider): WNS +0.155 ns at 85 MHz.
 - Step 34: 90 MHz, WNS +0.088 ns. A D-cache miss costs two cycles more.
-- Steps 33 and 34: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace`).
-- Total: about 810 s to 107 ms, about 7500 times faster.
+- Steps 33 to 35: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace`, `26_95mhz_rev12.trace`).
+- Step 35: 14 residual loads and 14 write-backs less per inference (-0.40 M cycles in the SoC simulation). 95 MHz: WNS +0.041 ns. The same design without the timing fixes of this step fails at 95 MHz (WNS -1.4 ns), and an earlier build of it without the one-adder subtract ended at -0.337 ns.
+- Total: about 810 s to 97 ms, about 8300 times faster.
