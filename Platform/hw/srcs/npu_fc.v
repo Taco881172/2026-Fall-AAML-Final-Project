@@ -1119,11 +1119,24 @@ module npu_fc #(
     reg [6:0]  er;
     reg [8:0]  ec;
     assign er_q = er;
-    wire [7:0] er_n = (e_take && e_row_last) ? {1'b0, er} + 8'd1 : {1'b0, er};
+    wire [7:0] er_n     = (e_take && e_row_last) ? {1'b0, er} + 8'd1 : {1'b0, er};
+    wire       tbl_lt1  = ({1'b0, er} < tap_rows + 8'd1);
+    wire       tbl_lt2  = ({1'b0, er} < tap_rows + 8'd2);
+    wire       tbl_step = e_take && (ec == 9'd254);
+    wire       tbl_room_n = !f_tbl || (tbl_step ? tbl_lt1 : tbl_lt2);
     always @(posedge clk) begin
         if (e_start || state == S_IDLE) tbl_room <= 1'b1;
-        else                            tbl_room <= !f_tbl || (er_n < tap_rows + 8'd2);
+        else                            tbl_room <= tbl_room_n;
     end
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && !(e_start || state == S_IDLE) && (state == S_EW) &&
+            (tbl_room_n !== (!f_tbl || (er_n < tap_rows + 8'd2)))) begin
+            $display("npu_fc: tbl_room_n mismatch at %0t", $time);
+            $fatal;
+        end
+    end
+`endif
     wire [8:0] oc_last    = f_tbl ? 9'd254
                           : f_2x  ? outc_m1[8:0] - 9'd1 : outc_m1[8:0];  // lane 1 的最後一個 column
     wire       e_row_last = (ec == oc_last);

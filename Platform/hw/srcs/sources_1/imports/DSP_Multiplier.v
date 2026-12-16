@@ -37,19 +37,28 @@ module DSP_Multiplier (
     // next cycle, where Backend_top.v's MEM slot picks it up. Vivado absorbs
     // this into the DSP48's own P register, so it costs no fabric flops.
     (* use_dsp = "yes" *) reg signed [65:0] dsp_p;
-    reg high;
+    reg signed [32:0] a_reg, b_reg;
+    reg               high_s1, high, s1;
+
+    always @(posedge clk) begin
+        if (start) begin
+            a_reg   <= a;
+            b_reg   <= b;
+            high_s1 <= (MUL_DIV_ctrl != MUL);
+        end
+        if (s1) begin
+            dsp_p <= a_reg * b_reg;
+            high  <= high_s1;
+        end
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            dsp_p    <= 66'sd0;
-            high     <= 1'b0;
+            s1       <= 1'b0;
             MUL_done <= 1'b0;
-        end else if (start) begin
-            dsp_p    <= a * b;
-            high     <= (MUL_DIV_ctrl != MUL);
-            MUL_done <= 1'b1;
         end else begin
-            MUL_done <= 1'b0;
+            s1       <= start;
+            MUL_done <= s1;
         end
     end
 

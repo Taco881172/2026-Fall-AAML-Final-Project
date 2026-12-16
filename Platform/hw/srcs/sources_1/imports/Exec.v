@@ -66,6 +66,10 @@ module Exec(
     // forwarding
     ,input [1:0]  fwd_sel1_i        // registered select from ForwardUnit (Backend_top)
     ,input [1:0]  fwd_sel2_i
+    ,input [1:0]  fwd_sel1_shf_i
+    ,input [1:0]  fwd_sel2_shf_i
+    ,input [1:0]  fwd_sel1_br_i
+    ,input [1:0]  fwd_sel2_br_i
     ,input [31:0] MEM_fwd_data_i
     ,input [31:0] wb_data_i
 //=================================
@@ -106,6 +110,9 @@ module Exec(
     ,output wire [31:0] ALU_o
     // Branch
     ,output wire        br_taken_o
+    ,output wire        br_lt_o
+    ,output wire        br_eq_o
+    ,output wire [2:0]  cmp_op_o
 
     // load/store address + mask + rotated store-data, computed here instead of lsu.v (Phase 1 roadmap)
     ,output wire [31:0] mem_addr_o
@@ -147,7 +154,6 @@ wire [31:0] reg_rd_data2_o;
 wire ALU_sel1_o;
 wire ALU_sel2_o;
 
-wire [2:0] cmp_op_o;
 wire [11:0] csr_addr_o;
 wire is_csr_o;
 wire SYS_done;
@@ -189,7 +195,10 @@ PipelineRegister #(.WIDTH(4))  reg_ALU_ctrl  (.clk(clk), .rst_n(rst_n), .clear(1
 // cmp
 PipelineRegister #(.WIDTH(3))  reg_cmp_op    (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(cmp_op_i), .data_o(cmp_op_o));
 // MUL/DIV
+wire is_mul_o, is_div_o;
 PipelineRegister #(.WIDTH(1))  reg_is_MUL_DIV (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_MUL_DIV_i), .data_o(is_MUL_DIV_o));
+PipelineRegister #(.WIDTH(1))  reg_is_mul     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_MUL_DIV_i & ~MUL_DIV_ctrl_i[2]), .data_o(is_mul_o));
+PipelineRegister #(.WIDTH(1))  reg_is_div     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_MUL_DIV_i &  MUL_DIV_ctrl_i[2]), .data_o(is_div_o));
 PipelineRegister #(.WIDTH(3))  reg_MUL_DIV_ctrl (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(MUL_DIV_ctrl_i), .data_o(MUL_DIV_ctrl_o));
 // csr
 PipelineRegister #(.WIDTH(12)) reg_csr_addr  (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(csr_addr_i), .data_o(csr_addr_o));
@@ -211,33 +220,24 @@ wire [1:0] EX_fwd2_sel = fwd_sel2_i;
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;
 
-// 0 = WB, 1 = register file, 2 = MEM (see ForwardUnit.v)
-reg [31:0] fwd1_r, fwd2_r;
-(* dont_touch = "true" *) reg [31:0] br_fwd1_r, br_fwd2_r;
+// 0 = WB, 1 = register file, 2 = MEM (see ForwardUnit.v).
+// Dedicated registered select copies in ForwardUnit keep fanout <= 8 and give
+// independent LUT5 forward muxes without dont_touch blocking replication (105 MHz).
+wire [31:0] shf_fwd1_w, br_fwd1_w, br_fwd2_w;
+reg  [ 4:0] shf_fwd2_r;
 always @(*) begin
-    case (EX_fwd1_sel)
-        2'd0:    fwd1_r = wb_data_i;
-        2'd2:    fwd1_r = MEM_fwd_data_i;
-        default: fwd1_r = reg_rd_data1_o;
-    endcase
-    case (EX_fwd2_sel)
-        2'd0:    fwd2_r = wb_data_i;
-        2'd2:    fwd2_r = MEM_fwd_data_i;
-        default: fwd2_r = reg_rd_data2_o;
-    endcase
-    case (EX_fwd1_sel)
-        2'd0:    br_fwd1_r = wb_data_i;
-        2'd2:    br_fwd1_r = MEM_fwd_data_i;
-        default: br_fwd1_r = reg_rd_data1_o;
-    endcase
-    case (EX_fwd2_sel)
-        2'd0:    br_fwd2_r = wb_data_i;
-        2'd2:    br_fwd2_r = MEM_fwd_data_i;
-        default: br_fwd2_r = reg_rd_data2_o;
+    case (fwd_sel2_shf_i)
+        2'd0:    shf_fwd2_r = wb_data_i[4:0];
+        2'd2:    shf_fwd2_r = MEM_fwd_data_i[4:0];
+        default: shf_fwd2_r = reg_rd_data2_o[4:0];
     endcase
 end
-assign current_fwd_data1 = fwd1_r;
-assign current_fwd_data2 = fwd2_r;
+wire [ 4:0] shamt_w = ALU_sel2_o ? imm_o[4:0] : shf_fwd2_r;
+FwdMux32 u_fwd1_main (.sel(EX_fwd1_sel),    .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data1_o), .y(current_fwd_data1));
+FwdMux32 u_fwd2_main (.sel(EX_fwd2_sel),    .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data2_o), .y(current_fwd_data2));
+FwdMux32 u_fwd1_shf  (.sel(fwd_sel1_shf_i), .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data1_o), .y(shf_fwd1_w));
+FwdMux32 u_fwd1_br   (.sel(fwd_sel1_br_i),  .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data1_o), .y(br_fwd1_w));
+FwdMux32 u_fwd2_br   (.sel(fwd_sel2_br_i),  .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data2_o), .y(br_fwd2_w));
 
 // EX start control
 wire bypass_start;
@@ -372,6 +372,8 @@ wire ALU_done;
 ALU_top m_ALU(
     .ALU_ctrl(ALU_ctrl_o),
     .a(ALU_src1),
+    .raw_a(shf_fwd1_w),
+    .shamt_i(shamt_w),
     .b(ALU_src2),
     .is_imm_i(ALU_sel2_o),
     
@@ -397,10 +399,12 @@ BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(br_fwd1_r),
-    .reg_rd_data2(br_fwd2_r),
+    .reg_rd_data1(br_fwd1_w),
+    .reg_rd_data2(br_fwd2_w),
 
-    .br_taken(br_taken_o)
+    .br_taken(br_taken_o),
+    .lt_o(br_lt_o),
+    .eq_o(br_eq_o)
 );
 assign Br_done = Br_start;
 `ifndef SYNTHESIS
@@ -441,12 +445,29 @@ assign SYS_done = SYS_start;
 // units' done pulses are one cycle wide and are not otherwise tied to who owns
 // them, so an unqualified strobe could retire an unrelated instruction that
 // happened to be sitting in EX.
-wire MUL_done_w = MUL_done_i && is_MUL_DIV_o && ~MUL_DIV_ctrl_o[2];
-wire DIV_done_w = DIV_done_i && is_MUL_DIV_o &&  MUL_DIV_ctrl_o[2];
+wire MUL_done_w = MUL_done_i && is_mul_o;
+wire DIV_done_w = DIV_done_i && is_div_o;
 
 assign EX_done_o = (!pc_valid_o) | (!is_impl_o) |
     ALU_done | Br_done | mem_req_o | MUL_done_w |
     SYS_done | bypass_done | DIV_done_w |
     NPU_done_i;
 
+endmodule
+
+(* keep_hierarchy = "yes" *)
+module FwdMux32 (
+    input  wire [ 1:0] sel,
+    input  wire [31:0] wb,
+    input  wire [31:0] mem,
+    input  wire [31:0] rf,
+    output reg  [31:0] y
+);
+    always @(*) begin
+        case (sel)
+            2'd0:    y = wb;
+            2'd2:    y = mem;
+            default: y = rf;
+        endcase
+    end
 endmodule

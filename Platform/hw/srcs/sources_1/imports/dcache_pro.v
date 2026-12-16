@@ -143,6 +143,7 @@ module dcache_pro(
 	// a read cycle at it, as WM expects.
 	parameter MW1 = 11;
 	parameter MW2 = 12;
+	parameter CL_PREP = 13;     // fence.i walk: register dirty flags before CL_SCAN
 	reg miss_wm;                // WM (1) or RM (0) after the two cycles
 
     reg [3:0]cs, ns;
@@ -151,22 +152,29 @@ module dcache_pro(
 	reg [8:0]walk_idx;
 	reg walk_way;
 	reg [17:0]walk_tag;
+	reg cl_dty0_q, cl_dty1_q;
 	wire walk_dty0 = vld_0 & dty_0;
 	wire walk_dty1 = vld_1 & dty_1;
 	assign clean_done_o = (cs == CL_DONE);
 
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
-			walk_idx <= 0;
-			walk_way <= 0;
-			walk_tag <= 0;
+			walk_idx  <= 0;
+			walk_way  <= 0;
+			walk_tag  <= 0;
+			cl_dty0_q <= 1'b0;
+			cl_dty1_q <= 1'b0;
 		end
 		else if(cs == IDLE)
 			walk_idx <= 0;
+		else if(cs == CL_PREP)begin
+			cl_dty0_q <= walk_dty0;
+			cl_dty1_q <= walk_dty1;
+		end
 		else if(cs == CL_SCAN)begin
-			if(walk_dty0 | walk_dty1)begin
-				walk_way <= ~walk_dty0;
-				walk_tag <= walk_dty0 ? tag_0 : tag_1;
+			if(cl_dty0_q | cl_dty1_q)begin
+				walk_way <= ~cl_dty0_q;
+				walk_tag <= cl_dty0_q ? tag_0 : tag_1;
 			end
 			else
 				walk_idx <= walk_idx + 1;
@@ -221,7 +229,7 @@ module dcache_pro(
         ns = IDLE;
 		case(cs)
 			IDLE :  if(clean_all_i)
-						ns = CL_SCAN;
+						ns = CL_PREP;
 					else if(flush_i | writeback_i)begin
 						ns = (match1 & dty_1 | match0 & dty_0) ? MW1 : IDLE;
 					end
@@ -254,19 +262,20 @@ module dcache_pro(
 						ns = RMEND;
 			RECOMP: begin
 			            ns = IDLE;
-			        end               
-			CL_SCAN:if(walk_dty0 | walk_dty1)
+			        end
+			CL_PREP: ns = CL_SCAN;
+			CL_SCAN:if(cl_dty0_q | cl_dty1_q)
 						ns = CL_WM;
 					else if(walk_idx == 9'd511)
 						ns = CL_DONE;
 					else
-						ns = CL_SCAN;
+						ns = CL_PREP;
 			CL_WM : if(wm_rdy)
 						ns = CL_WMEND;
 					else
 						ns = CL_WM;
 			CL_WMEND: if(wm_complete)   // rescan the same set: the other way may be dirty too
-						ns = CL_SCAN;
+						ns = CL_PREP;
 					else
 						ns = CL_WMEND;
 			CL_DONE: ns = IDLE;
@@ -376,7 +385,7 @@ module dcache_pro(
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
-		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
+		else if(cs == CL_PREP || cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
 			cache_tag_i = walk_tag;
 			cache_idx_i = walk_idx;
 			cache_mask = 0;
@@ -484,11 +493,11 @@ module dcache_pro(
         input [3:0] st;
         input [8:0] i_live, i_hold, i_walk;
         begin
-            if (st == IDLE)                                  idx_of = i_live;
-            else if (st == CL_SCAN || st == CL_WM || st == CL_WMEND) idx_of = i_walk;
+            if (st == IDLE)                                                  idx_of = i_live;
+            else if (st == CL_PREP || st == CL_SCAN || st == CL_WM || st == CL_WMEND) idx_of = i_walk;
             else if (st == WM || st == WMEND || st == RM || st == RMEND || st == RECOMP ||
-                     st == MW2)                              idx_of = i_hold;
-            else                                             idx_of = 9'd0;
+                     st == MW2)                                              idx_of = i_hold;
+            else                                                             idx_of = 9'd0;
         end
     endfunction
     // The index is kept in registers (90 MHz): select -> index mux -> the
@@ -504,25 +513,44 @@ module dcache_pro(
     // Five copies, one per group of arrays, as before. A simulation-only
     // check compares them with idx_of() every cycle but MW1, where the arrays
     // are not used.
-    wire [8:0] walk_idx_n = (cs == IDLE) ? 9'd0
-                          : (cs == CL_SCAN && !(walk_dty0 | walk_dty1)) ? walk_idx + 9'd1
-                          : walk_idx;
-    (* dont_touch = "true" *) reg [8:0] idx_t0, idx_t1, idx_d0, idx_d1, idx_l;
-    reg [8:0] idx_n;
-    always @(*) begin
-        if (cs == IDLE)                     idx_n = clean_all_i ? 9'd0 : idx_live_n_i;
-        else if (cs == MW1 || cs == MW2)    idx_n = hold_idx_i;
-        else if (ns == IDLE)                idx_n = idx_live_n_i;
-        else if (ns == CL_SCAN || ns == CL_WM || ns == CL_WMEND) idx_n = walk_idx_n;
-        else if (ns == WM || ns == WMEND || ns == RM || ns == RMEND || ns == RECOMP)
-                                            idx_n = hold_idx_i;
-        else                                idx_n = 9'd0;
-    end
+    wire [8:0] walk_idx_p1 = walk_idx + 9'd1;
+    wire       cl_dty_any  = cl_dty0_q | cl_dty1_q;
+    function [8:0] calc_idx_n;
+        input [3:0] st;
+        input       clean_all, wm_comp, wm_succ, h_wb, h_fl, rm_comp, rm_succ, cl_dty;
+        input [8:0] i_live_n, i_hold, i_walk, i_walk_p1;
+        begin
+            case (st)
+                IDLE:     calc_idx_n = clean_all ? 9'd0 : i_live_n;
+                MW1, MW2,
+                WM, RM:   calc_idx_n = i_hold;
+                WMEND:    calc_idx_n = (wm_comp & (~wm_succ | h_wb | h_fl)) ? i_live_n : i_hold;
+                RMEND:    calc_idx_n = (rm_comp & ~rm_succ) ? i_live_n : i_hold;
+                RECOMP,
+                CL_DONE:  calc_idx_n = i_live_n;
+                CL_PREP,
+                CL_WM,
+                CL_WMEND: calc_idx_n = i_walk;
+                CL_SCAN:  calc_idx_n = cl_dty ? i_walk : i_walk_p1;
+                default:  calc_idx_n = 9'd0;
+            endcase
+        end
+    endfunction
+    (* dont_touch = "true" *) reg  [8:0] idx_t0, idx_t1, idx_d0, idx_d1, idx_l;
+    (* dont_touch = "true" *) wire [8:0] idx_n_fab = calc_idx_n(
+        cs, clean_all_i, wm_complete, wm_success, hold_wb, hold_flush,
+        rm_complete, rm_success, cl_dty_any, idx_live_n_i, hold_idx_i, walk_idx, walk_idx_p1);
+    (* dont_touch = "true" *) wire [8:0] idx_n_b0 = calc_idx_n(
+        cs, clean_all_i, wm_complete, wm_success, hold_wb, hold_flush,
+        rm_complete, rm_success, cl_dty_any, idx_live_n_i, hold_idx_i, walk_idx, walk_idx_p1);
+    (* dont_touch = "true" *) wire [8:0] idx_n_b1 = calc_idx_n(
+        cs, clean_all_i, wm_complete, wm_success, hold_wb, hold_flush,
+        rm_complete, rm_success, cl_dty_any, idx_live_n_i, hold_idx_i, walk_idx, walk_idx_p1);
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             idx_t0 <= 9'd0; idx_t1 <= 9'd0; idx_d0 <= 9'd0; idx_d1 <= 9'd0; idx_l <= 9'd0;
         end else begin
-            idx_t0 <= idx_n; idx_t1 <= idx_n; idx_d0 <= idx_n; idx_d1 <= idx_n; idx_l <= idx_n;
+            idx_t0 <= idx_n_fab; idx_t1 <= idx_n_fab; idx_d0 <= idx_n_fab; idx_d1 <= idx_n_fab; idx_l <= idx_n_fab;
         end
     end
 // synthesis translate_off
@@ -552,7 +580,7 @@ module dcache_pro(
         .tag_i(cache_tag_i),
 .index(idx_d0),
         .tag_index(idx_t0),
-        .tag_index_n(idx_n),
+        .tag_index_n(idx_n_b0),
         .word_offset(cache_ofs_i),
         .wr_index(st_idx),
         .wr_offset(st_ofs),
@@ -577,7 +605,7 @@ module dcache_pro(
         .tag_i(cache_tag_i),
 .index(idx_d1),
         .tag_index(idx_t1),
-        .tag_index_n(idx_n),
+        .tag_index_n(idx_n_b1),
         .word_offset(cache_ofs_i),
         .wr_index(st_idx),
         .wr_offset(st_ofs),

@@ -39,8 +39,12 @@ module ForwardUnit (
     input  wire [4:0] WB_rd_d,  input wire WB_wr_d,
     input  wire [4:0] WB_rd,    input wire WB_wr,
 
-    (* max_fanout = 12 *) output reg [1:0] EX_fwd_sel1,   // 0 = WB, 1 = regfile, 2 = MEM
-    (* max_fanout = 12 *) output reg [1:0] EX_fwd_sel2
+    (* max_fanout = 8 *) output reg [1:0] EX_fwd_sel1,       // 0 = WB, 1 = regfile, 2 = MEM
+    (* max_fanout = 8 *) output reg [1:0] EX_fwd_sel2,
+    (* max_fanout = 8 *) output reg [1:0] EX_fwd_sel1_shf,
+    (* max_fanout = 8 *) output reg [1:0] EX_fwd_sel2_shf,
+    (* max_fanout = 8 *) output reg [1:0] EX_fwd_sel1_br,
+    (* max_fanout = 8 *) output reg [1:0] EX_fwd_sel2_br
 );
 
 localparam SEL_WB = 2'd0, SEL_REG = 2'd1, SEL_MEM = 2'd2;
@@ -66,16 +70,27 @@ wire       mem_wr_n = MEM_en ? (MEM_clear ? 1'b0 : MEM_wr_d) : MEM_wr;
 wire [4:0] wb_rd_n  = WB_en  ? (WB_clear  ? 5'd0 : WB_rd_d)  : WB_rd;
 wire       wb_wr_n  = WB_en  ? (WB_clear  ? 1'b0 : WB_wr_d)  : WB_wr;
 
+wire [1:0] next_sel1 = redirect_flush ? sel(rs1_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
+                                      : sel(rs1_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+wire [1:0] next_sel2 = redirect_flush ? sel(rs2_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
+                                      : sel(rs2_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+
 // ---- 2. compare now, use next cycle (reset: everything 0 -> regfile) ----
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-        EX_fwd_sel1 <= SEL_REG;
-        EX_fwd_sel2 <= SEL_REG;
+        EX_fwd_sel1     <= SEL_REG;
+        EX_fwd_sel2     <= SEL_REG;
+        EX_fwd_sel1_shf <= SEL_REG;
+        EX_fwd_sel2_shf <= SEL_REG;
+        EX_fwd_sel1_br  <= SEL_REG;
+        EX_fwd_sel2_br  <= SEL_REG;
     end else begin
-        EX_fwd_sel1 <= redirect_flush ? sel(rs1_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
-                                      : sel(rs1_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
-        EX_fwd_sel2 <= redirect_flush ? sel(rs2_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
-                                      : sel(rs2_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+        EX_fwd_sel1     <= next_sel1;
+        EX_fwd_sel2     <= next_sel2;
+        EX_fwd_sel1_shf <= next_sel1;
+        EX_fwd_sel2_shf <= next_sel2;
+        EX_fwd_sel1_br  <= next_sel1;
+        EX_fwd_sel2_br  <= next_sel2;
     end
 end
 

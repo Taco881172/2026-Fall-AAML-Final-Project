@@ -91,11 +91,14 @@ assign mmu_dma_rd_o = (fsm_d_state == FSM_MEM) && (fsm_d_state_pre == FSM_IDLE) 
 assign mmu_dma_wr_o = (fsm_d_state == FSM_MEM) && (fsm_d_state_pre == FSM_IDLE) && dcache_wr_r && ~cachable_r;
 assign dcache_valid_o = (fsm_d_state == FSM_WB);
 
+always @(posedge clk_i) begin
+    dcache_wb_data_o <= dcache_wb_data_i;
+end
+
 always @(posedge clk_i or negedge rst_i)begin
     if(~rst_i)begin
         dcache_rd_r <= 1'b0;
         dcache_wr_r <= 1'b0;
-        dcache_wb_data_o <= 32'b0;
         mmu_dcache_addr_o <= 32'b0;
         mmu_dcache_wr_data_o <= 32'b0;
         mmu_dcache_mask_o <= 4'b0;
@@ -104,7 +107,6 @@ always @(posedge clk_i or negedge rst_i)begin
     end else begin
         dcache_rd_r <= mmu_dcache_rd_i;
         dcache_wr_r <= mmu_dcache_wr_i;
-        dcache_wb_data_o <= dcache_wb_data_i;
         mmu_dcache_addr_o <= mmu_dcache_addr_i;
         mmu_dcache_wr_data_o <= mmu_dcache_wr_data_i;
         mmu_dcache_mask_o <= mmu_dcache_mask_i;

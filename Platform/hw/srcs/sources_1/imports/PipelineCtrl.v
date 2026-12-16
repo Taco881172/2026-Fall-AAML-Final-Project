@@ -15,6 +15,7 @@
 module PipelineCtrl(
     // ---- raw conditions ----
     input  wire redirect_flush,   // branch / jump / fence.i redirect, resolved in EX
+    input  wire redirect_flush_ex,// dedicated copy for EX_clear fanout (105 MHz)
     input  wire inst_rdy_i,       // the frontend FIFO has an instruction to pop
     input  wire EX_done,          // EX has finished its own work (or holds a bubble)
     input  wire EX_has_result,    // ...and it is a real instruction, not a bubble
@@ -151,7 +152,7 @@ wire admit_stall = EX_own_stall |
 // still working on. Deliberately mirrors admit_stall's condition, not plain
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
-assign EX_clear = redirect_flush |
+assign EX_clear = redirect_flush_ex |
     (mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear

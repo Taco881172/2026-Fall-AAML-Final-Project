@@ -89,11 +89,13 @@ end
                    : ((is_return & (sp != {PTR_W{1'b0}})) ? (sp - 1'b1) : sp))
         : sp;
 
+(* dont_touch = "true" *) wire [PTR_W-1:0] sp_next = clear ? sp : sp_nf;
+
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
     end else begin
-        sp <= clear ? sp : sp_nf;
+        sp <= sp_next;
     end
 end
 

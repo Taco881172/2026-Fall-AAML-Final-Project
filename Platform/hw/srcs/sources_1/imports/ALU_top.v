@@ -3,6 +3,8 @@
 module ALU_top(
     input [3:0] ALU_ctrl,
     input [31:0] a,
+    input [31:0] raw_a,
+    input [ 4:0] shamt_i,
     input [31:0] b,
     input        is_imm_i,
     output reg [31:0] out
@@ -17,6 +19,8 @@ reg         Sign;
 
 ALU m_ALU(
     .InA(a),
+    .InA_shift(raw_a),
+    .ShAmt_i(shamt_i),
     .InB(b),
     .Cin(0),
     .Oper(Oper),

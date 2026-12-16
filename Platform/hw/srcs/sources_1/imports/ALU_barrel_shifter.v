@@ -1,127 +1,50 @@
 //-----------------------------------------------------------------
-// Barrel Shifter
+// Radix-4 Barrel Shifter (3 LUT6 levels for RV32I SLL / SRL / SRA, 105 MHz)
 //-----------------------------------------------------------------
 module ALU_barrel_shifter(
-    input [31:0] In,
-    input [4:0] ShAmt,
-    input [1:0] Oper,
+    input  [31:0] In,
+    input  [ 4:0] ShAmt,
+    input  [ 1:0] Oper,
     output [31:0] Out
 );
+    // Oper (from ALU_top when Oper[2]==0): 01 = SLL, 10 = SRA, 11 = SRL
+    wire fill = ~Oper[0] & In[31];
 
-reg [31:0] left_rotate_1, left_rotate_2, left_rotate_4, left_rotate_8, left_rotate_16;
-reg [31:0] shift_left_1, shift_left_2, shift_left_4, shift_left_8, shift_left_16;
-reg [31:0] ari_right_1, ari_right_2, ari_right_4, ari_right_8, ari_right_16;
-reg [31:0] shift_right_1, shift_right_2, shift_right_4, shift_right_8, shift_right_16;
-reg [31:0] result;
+    // Left shift radix-4 stages: 0/1/2/3 then 0/4/8/12
+    wire [31:0] l_s1 = ShAmt[1]
+        ? (ShAmt[0] ? {In[28:0], 3'b0} : {In[29:0], 2'b0})
+        : (ShAmt[0] ? {In[30:0], 1'b0} : In);
+    wire [31:0] l_s2 = ShAmt[3]
+        ? (ShAmt[2] ? {l_s1[19:0], 12'b0} : {l_s1[23:0], 8'b0})
+        : (ShAmt[2] ? {l_s1[27:0],  4'b0} : l_s1);
 
-always @(In or ShAmt or Oper)begin
-    left_rotate_1 = 32'h0;
-    left_rotate_2 = 32'h0;
-    left_rotate_4 = 32'h0;
-    left_rotate_8 = 32'h0;
-    left_rotate_16= 32'h0;
+    // Unified logical/arithmetic right shift radix-4 stages: 0/1/2/3 then 0/4/8/12
+    wire [31:0] r_s1 = ShAmt[1]
+        ? (ShAmt[0] ? {{3{fill}}, In[31:3]} : {{2{fill}}, In[31:2]})
+        : (ShAmt[0] ? {{1{fill}}, In[31:1]} : In);
+    wire [31:0] r_s2 = ShAmt[3]
+        ? (ShAmt[2] ? {{12{fill}}, r_s1[31:12]} : {{8{fill}}, r_s1[31:8]})
+        : (ShAmt[2] ? {{ 4{fill}}, r_s1[31: 4]} : r_s1);
 
-    shift_left_1  = 32'h0;
-    shift_left_2  = 32'h0;
-    shift_left_4  = 32'h0;
-    shift_left_8  = 32'h0;
-    shift_left_16 = 32'h0;
+    // Final stage: shift by 0/16 and select left (Oper[1]=0) vs right (Oper[1]=1) in one LUT6
+    wire [31:0] l_s3 = ShAmt[4] ? {l_s2[15:0], 16'b0}      : l_s2;
+    wire [31:0] r_s3 = ShAmt[4] ? {{16{fill}}, r_s2[31:16]} : r_s2;
+    assign Out = Oper[1] ? r_s3 : l_s3;
 
-    ari_right_1   = 32'h0;
-    ari_right_2   = 32'h0;
-    ari_right_4   = 32'h0;
-    ari_right_8   = 32'h0;
-    ari_right_16  = 32'h0;
-
-    shift_right_1 = 32'h0;
-    shift_right_2 = 32'h0;
-    shift_right_4 = 32'h0;
-    shift_right_8 = 32'h0;
-    shift_right_16= 32'h0;
-
-    result = 32'h0;
-
-    case(Oper)
-        2'b00: // Left Rotate
-        begin
-            if (ShAmt[0])   left_rotate_1 = {In[30:0],In[31]};
-            else    left_rotate_1 = In;
-            
-            if (ShAmt[1])   left_rotate_2 = {left_rotate_1[29:0],left_rotate_1[31:30]};
-            else    left_rotate_2 = left_rotate_1;
-
-            if (ShAmt[2])   left_rotate_4 = {left_rotate_2[27:0],left_rotate_2[31:28]};
-            else    left_rotate_4 = left_rotate_2;
-
-            if (ShAmt[3])   left_rotate_8 = {left_rotate_4[23:0],left_rotate_4[31:24]};
-            else    left_rotate_8 = left_rotate_4;
-
-            if (ShAmt[4]) left_rotate_16 = {left_rotate_8[15:0], left_rotate_8[31:16]};
-            else left_rotate_16 = left_rotate_8;
-
-            result = left_rotate_16;
+`ifndef SYNTHESIS
+    reg [31:0] ref_out;
+    always @(*) begin
+        case (Oper)
+            2'b01:   ref_out = In << ShAmt;
+            2'b10:   ref_out = $signed(In) >>> ShAmt;
+            2'b11:   ref_out = In >> ShAmt;
+            default: ref_out = Out;
+        endcase
+        if ((Oper !== 2'b00) && (^In !== 1'bx) && (^ShAmt !== 1'bx) && (^Oper !== 1'bx) && (Out !== ref_out)) begin
+            $display("ALU_barrel_shifter: mismatch Oper=%b ShAmt=%0d In=%08x got=%08x ref=%08x",
+                     Oper, ShAmt, In, Out, ref_out);
+            $fatal;
         end
-        2'b01: // shift left logical
-        begin 
-            if (ShAmt[0]) shift_left_1 = {In[30:0], 1'b0};
-            else          shift_left_1 = In;
-
-            if (ShAmt[1]) shift_left_2 = {shift_left_1[29:0], 2'h0};
-            else          shift_left_2 = shift_left_1;
-
-            if (ShAmt[2]) shift_left_4 = {shift_left_2[27:0], 4'h0};
-            else          shift_left_4 = shift_left_2;
-
-            if (ShAmt[3]) shift_left_8 = {shift_left_4[23:0], 8'h00};
-            else          shift_left_8 = shift_left_4;
-
-            if (ShAmt[4]) shift_left_16 = {shift_left_8[15:0], 16'h0};
-            else          shift_left_16 = shift_left_8;
-
-            result = shift_left_16;
-        end
-        2'b10: // shift right arithmetic
-        begin
-            if (ShAmt[0]) ari_right_1 = {In[31], In[31:1]};
-            else          ari_right_1 = In;
-
-            if (ShAmt[1]) ari_right_2 = {{2{ari_right_1[31]}}, ari_right_1[31:2]};
-            else          ari_right_2 = ari_right_1;
-
-            if (ShAmt[2]) ari_right_4 = {{4{ari_right_2[31]}}, ari_right_2[31:4]};
-            else          ari_right_4 = ari_right_2;
-
-            if (ShAmt[3]) ari_right_8 = {{8{ari_right_4[31]}}, ari_right_4[31:8]};
-            else          ari_right_8 = ari_right_4;
-
-            if (ShAmt[4]) ari_right_16 = {{16{ari_right_8[31]}}, ari_right_8[31:16]};
-            else          ari_right_16 = ari_right_8;
-
-            result = ari_right_16;
-        end
-        2'b11: // shift right
-        begin
-            if (ShAmt[0]) shift_right_1 = {1'b0, In[31:1]};
-            else          shift_right_1 = In;
-
-            if (ShAmt[1]) shift_right_2 = {2'h0, shift_right_1[31:2]};
-            else          shift_right_2 = shift_right_1;
-
-            if (ShAmt[2]) shift_right_4 = {4'h0, shift_right_2[31:4]};
-            else          shift_right_4 = shift_right_2;
-
-            if (ShAmt[3]) shift_right_8 = {8'h00, shift_right_4[31:8]};
-            else          shift_right_8 = shift_right_4;
-
-            if (ShAmt[4]) shift_right_16 = {16'h0, shift_right_8[31:16]};
-            else          shift_right_16 = shift_right_8;
-
-            result = shift_right_16;
-        end
-        default: result = In;
-    endcase
-end
-
-assign Out = result;
-
+    end
+`endif
 endmodule

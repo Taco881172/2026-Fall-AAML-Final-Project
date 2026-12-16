@@ -74,7 +74,7 @@ module Backend_top (
     output        npu_dcache_done_o        // 1-cycle pulse: the requested operation has finished    
 );
 
-wire EX_done, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
+wire EX_done, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, br_lt, br_eq, EX_fetch_invalid_out;
 wire [31:0] ALU_out, EX_pc_out, EX_pc_p4_out;
 wire        ID_pred_taken_out, EX_pred_taken_out;
 wire EX_ras_predicted_out;
@@ -137,8 +137,20 @@ wire        control_resolved = EX_pc_valid_out && EX_done &&
 wire        EX_is_jalr = EX_is_j_out &&
                          ((EX_inst_out & `INST_JALR_MASK) == `INST_JALR);
 wire        control_taken = EX_is_j_out || (EX_is_br_out && br_taken);
-wire [31:0] control_target = {ALU_out[31:2], 2'b00};
+// Compute branch/jump target directly off (EX_is_jalr ? EX_fwd_data1 : EX_pc_out) + EX_imm_out
+// instead of ALU_out so EX_fwd_sel2 and ALU's 10-way result mux stay completely off
+// redirect_pc_q and BTB's update_target_q (105 MHz).
+wire [31:0] control_sum    = (EX_is_jalr ? EX_fwd_data1 : EX_pc_out) + EX_imm_out;
+wire [31:0] control_target = {control_sum[31:2], 2'b00};
 wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
+`ifndef SYNTHESIS
+always @(posedge clk) begin
+    if (rst_n && control_resolved && control_taken && (control_target !== {ALU_out[31:2], 2'b00})) begin
+        $display("Backend_top: control_target %08x != ALU %08x at %0t", control_target, {ALU_out[31:2], 2'b00}, $time);
+        $fatal;
+    end
+end
+`endif
 
 // Conditional branches compare only the predicted and resolved directions.
 // Direct JAL targets are invariant, so a BTB hit needs no EX target compare.
@@ -157,7 +169,39 @@ wire control_mispredict = control_resolved &&
 
 wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
-wire redirect_flush = control_mispredict | fencei_flush;
+// Shannon-expand redirect_flush on the late BranchUnit outputs (br_lt, br_eq):
+// precompute the four EX-registered control terms in parallel with the 33-bit
+// subtractor carry chain so redirect_flush resolves in a single 6-input LUT6
+// after (br_lt, br_eq), replicated per fanout group (105 MHz).
+wire br_valid_cmp = ~EX_cmp_op_out[2] | ~EX_cmp_op_out[1];
+(* keep = "true" *) wire flush_non_br = fencei_flush | (control_resolved & (
+    (EX_is_j_out & ~EX_is_jalr & ~EX_pred_taken_out) |
+    EX_jalr_needs_flush |
+    (EX_is_br_out & ~EX_is_j_out & ~br_valid_cmp & EX_pred_taken_out) |
+    (EX_is_br_out & EX_is_j_out & (EX_pred_taken_out ^ br_valid_cmp))
+));
+(* keep = "true" *) wire br_cmp_en = control_resolved & EX_is_br_out & ~EX_is_j_out & br_valid_cmp;
+(* keep = "true" *) wire br_use_lt = EX_cmp_op_out[2] | EX_cmp_op_out[1];
+(* keep = "true" *) wire br_inv    = EX_cmp_op_out[0] ^ EX_pred_taken_out;
+
+(* dont_touch = "true" *) wire redirect_flush =
+    flush_non_br | (br_cmp_en & ((br_use_lt ? br_lt : br_eq) ^ br_inv));
+(* dont_touch = "true" *) wire redirect_flush_ex =
+    flush_non_br | (br_cmp_en & ((br_use_lt ? br_lt : br_eq) ^ br_inv));
+(* dont_touch = "true" *) wire redirect_flush_fwd =
+    flush_non_br | (br_cmp_en & ((br_use_lt ? br_lt : br_eq) ^ br_inv));
+
+`ifndef SYNTHESIS
+wire redirect_flush_ref = control_mispredict | fencei_flush;
+always @(posedge clk) begin
+    if (rst_n && ((redirect_flush !== redirect_flush_ref) ||
+                  (redirect_flush_ex !== redirect_flush_ref) ||
+                  (redirect_flush_fwd !== redirect_flush_ref))) begin
+        $display("Backend_top: redirect_flush Shannon expansion mismatch at %0t", $time);
+        $fatal;
+    end
+end
+`endif
 
 // RAS speculative redirect -- see RAS.v's header comment for why this is
 // guaranteed mutually exclusive with redirect_flush firing the same cycle.
@@ -227,7 +271,7 @@ assign resolve_pc_o        = EX_pc_out;
 assign resolve_target_o    = control_target;
 
 PipelineCtrl m_PipelineCtrl(
-    .redirect_flush (redirect_flush), .inst_rdy_i     (inst_rdy_i),
+    .redirect_flush (redirect_flush), .redirect_flush_ex (redirect_flush_ex), .inst_rdy_i     (inst_rdy_i),
     .EX_done        (EX_done), .EX_has_result  (EX_has_result),
     .mem_busy_i     (mem_pending_now_or_soon), .mem_busy_reg_i (mem_busy),
     .mem_writeback_valid_i (mem_writeback_valid),
@@ -258,7 +302,7 @@ wire [1:0]  bypass_sel;
 wire [31:0] inst_pc_p4 = inst_pc_i + 32'd4;
 
 Decode m_ID(
-    .clk             (clk), .rst_n           (rst_n), .en              (ID_en), .clear           (ID_clear),
+    .clk             (clk), .rst_n           (rst_n), .en              (ID_en), .payload_en      (pc_en), .clear           (ID_clear),
     .inst_valid_i    (inst_rdy_i), .pc_i            (inst_pc_i), .pc_p4_i         (inst_pc_p4), .inst_i          (inst_i),
     .pc_valid_o      (ID_pc_valid_out), .pc_o            (ID_pc_out), .pc_p4_o         (ID_pc_p4_out), .inst_o          (ID_inst_out),
     .rs1_o           (decode_rs1), .rs2_o           (decode_rs2), .rs3_o           (decode_rs3), .rd_o            (decode_rd),
@@ -291,7 +335,7 @@ RAS m_RAS(
 // itself through ID and EX.  The EX copy is therefore the prediction that was
 // actually made when this exact control-flow instruction was fetched.
 PipelineRegister #(.WIDTH(1)) m_ID_pred_taken (
-    .clk(clk), .rst_n(rst_n), .clear(ID_clear), .en(ID_en),
+    .clk(clk), .rst_n(rst_n), .clear(1'b0), .en(pc_en),
     .data_i(inst_pred_taken_i), .data_o(ID_pred_taken_out)
 );
 
@@ -347,7 +391,7 @@ PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
     .data_i(ID_pred_taken_out), .data_o(EX_pred_taken_out)
 );
 
-wire [1:0] EX_fwd_sel1, EX_fwd_sel2;   // from ForwardUnit (end of file)
+wire [1:0] EX_fwd_sel1, EX_fwd_sel2, EX_fwd_sel1_shf, EX_fwd_sel2_shf, EX_fwd_sel1_br, EX_fwd_sel2_br;   // from ForwardUnit (end of file)
 
 Exec m_EX(
     .clk              (clk), .rst_n            (rst_n), .en               (EX_en), .clear            (EX_clear),
@@ -364,6 +408,8 @@ Exec m_EX(
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
     .fwd_sel1_i       (EX_fwd_sel1), .fwd_sel2_i      (EX_fwd_sel2),
+    .fwd_sel1_shf_i   (EX_fwd_sel1_shf), .fwd_sel2_shf_i (EX_fwd_sel2_shf),
+    .fwd_sel1_br_i    (EX_fwd_sel1_br),  .fwd_sel2_br_i  (EX_fwd_sel2_br),
     .MEM_fwd_data_i   (MEM_result), .wb_data_i        (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
@@ -374,7 +420,8 @@ Exec m_EX(
     .mem_ctrl_o       (EX_mem_ctrl_out), .is_j_o           (EX_is_j_out), .is_br_o          (EX_is_br_out),
     .ras_predicted_o  (EX_ras_predicted_out), .ras_predicted_pc_o (EX_ras_predicted_pc_out),
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
-    .br_taken_o       (br_taken), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
+    .br_taken_o       (br_taken), .br_lt_o          (br_lt), .br_eq_o          (br_eq), .cmp_op_o         (EX_cmp_op_out),
+    .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
@@ -593,7 +640,7 @@ EX_MEM_Reg m_EX_MEM(
 // existing blocking-stall interlock absorbs it transparently.
 // rs2 carries the NPU config data into ~40 config registers spread over the
 // NPU; replicate it so each copy only has to reach nearby ones (85 MHz).
-(* max_fanout = 16 *) reg [31:0] npu_rs2_r;
+(* max_fanout = 8 *) reg [31:0] npu_rs2_r;
 reg [31:0] npu_rs1_r, npu_funct7_r;
 reg [ 3:0] npu_funct3_r;
 reg        npu_start_r;
@@ -776,6 +823,24 @@ wire [31:0] d_cache_daddr_n    = npu_dcache_sel_n     ? npu_dcache_addr_i
                                : mem_dcache_sel_mmu_n ? mem_dcache_mmu_addr_n
                                : ex_mem_addr_n;
 
+// Pre-register the full 32-bit D-cache address from d_cache_daddr_n (105 MHz):
+// removes both 32-bit combinational muxes (sel_mmu in MEM.v and
+// npu_dcache_sel_q here) from the tag-compare -> data-select cone.
+(* max_fanout = 16 *) reg [31:0] d_cache_daddr_r;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) d_cache_daddr_r <= 32'd0;
+    else        d_cache_daddr_r <= d_cache_daddr_n;
+end
+`ifndef SYNTHESIS
+always @(posedge clk) begin
+    if (rst_n && (d_cache_daddr_r !== d_cache_daddr)) begin
+        $display("Backend_top: d_cache_daddr_r %08x != %08x at %0t",
+                 d_cache_daddr_r, d_cache_daddr, $time);
+        $fatal;
+    end
+end
+`endif
+
 // handshake between npu and dcache
 wire dcache_rdy;
 assign npu_dcache_idle_o = dcache_rdy & ~mem_pending_now_or_soon;
@@ -784,7 +849,7 @@ assign npu_dcache_done_o = dcache_in_valid_i;
 dcache_pro m_dcache (
     .clk               (clk), 
     .rst_n             (rst_n), 
-    .cpu_daddr_i       (d_cache_daddr),
+    .cpu_daddr_i       (d_cache_daddr_r),
     .idx_live_n_i      (d_cache_daddr_n[13:5]),
     .cpu_data_i        (mem_dcache_data), 
     .mask_i            (mem_dcache_mask), 
@@ -846,7 +911,7 @@ Writeback m_WB(
 // (drain buffer or EX) and Writeback's reg_wr_en gating.
 ForwardUnit m_Forward(
     .clk (clk), .rst_n (rst_n),
-    .EX_en  (EX_en),  .EX_clear_nf (ras_clear_nf), .redirect_flush (redirect_flush),
+    .EX_en  (EX_en),  .EX_clear_nf (ras_clear_nf), .redirect_flush (redirect_flush_fwd),
     .ID_rs1 (decode_rs1), .ID_rs2 (decode_rs2), .EX_rs1 (EX_rs1_out), .EX_rs2 (EX_rs2_out),
     .MEM_en (MEM_en), .MEM_clear (MEM_clear),
     .MEM_rd_d (buffer_valid ? pending_rd : EX_rd_out),
@@ -855,6 +920,8 @@ ForwardUnit m_Forward(
     .WB_en  (WB_en),  .WB_clear  (WB_clear),
     .WB_rd_d (wb_rd), .WB_wr_d (wb_reg_wr_en & wb_pc_valid & wb_is_impl),
     .WB_rd  (WB_rd_out), .WB_wr (WB_reg_wr_en_out),
-    .EX_fwd_sel1 (EX_fwd_sel1), .EX_fwd_sel2 (EX_fwd_sel2)
+    .EX_fwd_sel1     (EX_fwd_sel1),     .EX_fwd_sel2     (EX_fwd_sel2),
+    .EX_fwd_sel1_shf (EX_fwd_sel1_shf), .EX_fwd_sel2_shf (EX_fwd_sel2_shf),
+    .EX_fwd_sel1_br  (EX_fwd_sel1_br),  .EX_fwd_sel2_br  (EX_fwd_sel2_br)
 );
 endmodule

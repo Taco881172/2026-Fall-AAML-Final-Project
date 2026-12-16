@@ -2,6 +2,7 @@ module Decode (
     input clk,
     input rst_n,
     input en,
+    input payload_en,
     input clear,
 
     input inst_valid_i,
@@ -120,12 +121,14 @@ wire        is_csr;
 wire [11:0] csr_addr;
 wire [1:0]  bypass_sel;
 wire        fetch_invalid;
+wire        is_npu;
 
 ID_Reg m_ID_Reg(
     .clk(clk),
     .rst_n(rst_n),
 
     .en(en),
+    .payload_en(payload_en),
     .clear(clear),
 
     .pc_valid_i(inst_valid_i),
@@ -165,30 +168,31 @@ Control m_Control(
     .is_csr_o(is_csr),
     .csr_addr_o(csr_addr),
 
-    .is_npu_o(is_npu_o),
+    .is_npu_o(is_npu),
 
     .bypass_sel_o(bypass_sel),
 
     .fetch_invalid_o(fetch_invalid)
 );
-assign is_impl_o = is_impl;
-assign reg_wr_en_o = reg_wr_en;
+assign is_impl_o = ID_pc_valid_out & is_impl;
+assign reg_wr_en_o = ID_pc_valid_out & reg_wr_en;
 assign reg_w_sel_o = reg_w_sel;
-assign mem_wr_en_o = mem_wr_en;
-assign mem_rd_en_o = mem_rd_en;
-assign mem_ctrl_o = mem_ctrl;
-assign is_j_o = is_j;
-assign is_br_o = is_br;
+assign mem_wr_en_o = ID_pc_valid_out & mem_wr_en;
+assign mem_rd_en_o = ID_pc_valid_out & mem_rd_en;
+assign mem_ctrl_o = ID_pc_valid_out ? mem_ctrl : 4'd0;
+assign is_j_o = ID_pc_valid_out & is_j;
+assign is_br_o = ID_pc_valid_out & is_br;
 assign cmp_op_o = cmp_op;
 assign ALU_sel1_o = ALU_sel1;
 assign ALU_sel2_o = ALU_sel2;
 assign ALU_ctrl_o = ALU_ctrl;
-assign is_MUL_DIV_o = is_MUL_DIV;
+assign is_MUL_DIV_o = ID_pc_valid_out & is_MUL_DIV;
 assign MUL_DIV_ctrl_o = MUL_DIV_ctrl;
-assign is_csr_o = is_csr;
+assign is_csr_o = ID_pc_valid_out & is_csr;
 assign csr_addr_o = csr_addr;
+assign is_npu_o = ID_pc_valid_out & is_npu;
 assign bypass_sel_o = bypass_sel;
-assign fetch_invalid_o = fetch_invalid;
+assign fetch_invalid_o = ID_pc_valid_out & fetch_invalid;
 assign pc_valid_o = ID_pc_valid_out;
 assign pc_o = ID_pc_out;
 assign pc_p4_o = ID_pc_p4_out;
@@ -196,6 +200,6 @@ assign inst_o = ID_inst_out;
 assign rs1_o = ID_inst_out[19:15];
 assign rs2_o = ID_inst_out[24:20];
 assign rs3_o = ID_inst_out[31:27];
-assign rd_o  = ID_inst_out[11:07];
+assign rd_o  = ID_pc_valid_out ? ID_inst_out[11:07] : 5'd0;
 
 endmodule

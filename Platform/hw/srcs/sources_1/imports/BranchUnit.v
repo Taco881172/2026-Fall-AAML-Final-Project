@@ -6,7 +6,9 @@ module BranchUnit (
     input signed [31:0] reg_rd_data1,
     input signed [31:0] reg_rd_data2,
 
-    output br_taken // inst br taken
+    output br_taken, // inst br taken
+    output lt_o,
+    output eq_o
 );
 // 0 beq
 // 1 bne
@@ -36,6 +38,8 @@ end
 
 wire valid_cmp = ~cmp_op[2] | ~cmp_op[1];
 assign br_taken = (is_br & cmp_match) | (is_j & valid_cmp);
+assign lt_o     = lt;
+assign eq_o     = eq;
 
 `ifndef SYNTHESIS
 reg ref_taken;

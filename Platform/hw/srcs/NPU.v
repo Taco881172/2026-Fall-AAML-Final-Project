@@ -207,9 +207,12 @@ module NPU (
     reg  [31:0] c_h1, c_h2;   // 一個與兩個 cycle 前請求的 line
     reg         c_v1, c_v2;   // ……以及當時是否真的有請求
     reg         c_prepare;    // 1：這段範圍將被 NPU 寫入
+    reg         c_is_head;    // c_addr == c_head（提前一拍算好，105 MHz）
+    reg         c_is_last;    // c_addr == c_last（提前一拍算好，105 MHz）
     reg         cache_done;
     wire [31:0] c_end   = rs1_i + rs2_i - 32'd1;
-    wire        c_edge  = (c_addr == c_head) || (c_addr == c_last);
+    wire [31:0] c_next  = c_addr + 32'd32;
+    wire        c_edge  = c_is_head || c_is_last;
     wire        c_req   = (c_state == C_ISSUE);
     wire        c_lost  = c_v2 && !dcache_done_i;   // c_h2 沒有及時完成
 
@@ -218,6 +221,8 @@ module NPU (
             c_state    <= C_IDLE;
             c_v1       <= 1'b0;
             c_v2       <= 1'b0;
+            c_is_head  <= 1'b0;
+            c_is_last  <= 1'b0;
             cache_done <= 1'b0;
         end else begin
             cache_done <= 1'b0;
@@ -226,6 +231,8 @@ module NPU (
                     c_addr    <= {rs1_i[31:5], 5'd0};
                     c_head    <= {rs1_i[31:5], 5'd0};
                     c_last    <= {c_end[31:5], 5'd0};
+                    c_is_head <= 1'b1;
+                    c_is_last <= (rs1_i[31:5] == c_end[31:5]);
                     c_prepare <= funct7_i[0];
                     c_v1      <= 1'b0;
                     c_v2      <= 1'b0;
@@ -237,18 +244,25 @@ module NPU (
                     if (dcache_idle_i) c_state <= C_ISSUE;
                 end
                 C_ISSUE, C_DRAIN: if (c_lost) begin
-                    c_addr  <= c_h2;              // 從較慢的那條 line 重來
-                    c_v1    <= 1'b0;
-                    c_v2    <= 1'b0;
-                    c_state <= C_WAIT_IDLE;
+                    c_addr    <= c_h2;              // 從較慢的那條 line 重來
+                    c_is_head <= (c_h2 == c_head);
+                    c_is_last <= (c_h2 == c_last);
+                    c_v1      <= 1'b0;
+                    c_v2      <= 1'b0;
+                    c_state   <= C_WAIT_IDLE;
                 end else begin
                     c_h2 <= c_h1;
                     c_v2 <= c_v1;
                     c_h1 <= c_addr;
                     c_v1 <= (c_state == C_ISSUE);
                     if (c_state == C_ISSUE) begin
-                        if (c_addr == c_last) c_state <= C_DRAIN;
-                        else                  c_addr  <= c_addr + 32'd32;
+                        if (c_is_last) begin
+                            c_state <= C_DRAIN;
+                        end else begin
+                            c_addr    <= c_next;
+                            c_is_head <= 1'b0;
+                            c_is_last <= (c_next == c_last);
+                        end
                     end else if (!c_v1) begin
                         c_state <= C_FIN;         // 最後一條 line 已完成
                     end
@@ -261,6 +275,15 @@ module NPU (
             endcase
         end
     end
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && (c_state == C_ISSUE) &&
+            ((c_is_head !== (c_addr == c_head)) || (c_is_last !== (c_addr == c_last)))) begin
+            $display("NPU: c_is_head/c_is_last mismatch at %0t", $time);
+            $fatal;
+        end
+    end
+`endif
     assign dcache_addr_o       = c_addr;
     assign dcache_wb_o         = c_req && !c_prepare;
     assign dcache_flush_o      = c_req && c_prepare && c_edge;
