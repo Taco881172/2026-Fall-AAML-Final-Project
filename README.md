@@ -63,7 +63,7 @@ make run    # then press t
 ## More
 
 - [HISTORY.md](HISTORY.md): every optimization step with its board result.
-- [docs/PROFILING.md](docs/PROFILING.md): full profiling of the team version (step 24) and the final version, side by side, with the roofline and time-breakdown charts.
+- [docs/PROFILING.md](docs/PROFILING.md): profiling of steps 24, 32 and 35 side by side (time per group, roofline, cycle breakdown, CPU profile, timing), and what is left.
 - [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 35 changed, and in which files.
 - `Platform/sw/host/`: host tools (golden model, NPU co-simulation).
 - `Platform/tools/`: SoC simulation, netlist replay, D-cache walker and divider testbenches, board traces (`profiles/`), `board_run.py` (program and run the test without a keyboard).
