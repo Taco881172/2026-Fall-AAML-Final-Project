@@ -152,17 +152,17 @@ wire [11:0] csr_addr_o;
 wire is_csr_o;
 wire SYS_done;
 
-// data
+// data (pure payload buses need no synchronous clear: control/valid bits define bubbles)
 PipelineRegister #(.WIDTH( 1)) reg_is_impl   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(is_impl_i),   .data_o(is_impl_o));
 PipelineRegister #(.WIDTH( 1)) reg_pc_valid  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),   .data_o(pc_valid_o));
-PipelineRegister #(.WIDTH(32)) reg_inst      (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(inst_i),     .data_o(inst_o));
-PipelineRegister #(.WIDTH(32)) reg_pc        (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(pc_i),      .data_o(pc_o));
-PipelineRegister #(.WIDTH(32)) reg_pc_p4     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(pc_p4_i),   .data_o(pc_p4_o));
+PipelineRegister #(.WIDTH(32)) reg_inst      (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(inst_i),     .data_o(inst_o));
+PipelineRegister #(.WIDTH(32)) reg_pc        (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(pc_i),      .data_o(pc_o));
+PipelineRegister #(.WIDTH(32)) reg_pc_p4     (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(pc_p4_i),   .data_o(pc_p4_o));
 
-PipelineRegister #(.WIDTH(32)) reg_rd_data1  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(reg_rd_data1_i), .data_o(reg_rd_data1_o));
-PipelineRegister #(.WIDTH(32)) reg_rd_data2  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(reg_rd_data2_i), .data_o(reg_rd_data2_o));
+PipelineRegister #(.WIDTH(32)) reg_rd_data1  (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(reg_rd_data1_i), .data_o(reg_rd_data1_o));
+PipelineRegister #(.WIDTH(32)) reg_rd_data2  (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(reg_rd_data2_i), .data_o(reg_rd_data2_o));
 
-PipelineRegister #(.WIDTH(32)) reg_imm       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(imm_i),      .data_o(imm_o));
+PipelineRegister #(.WIDTH(32)) reg_imm       (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(imm_i),      .data_o(imm_o));
 PipelineRegister #(.WIDTH(5))  reg_rd        (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(rd_i),       .data_o(rd_o));
 PipelineRegister #(.WIDTH(5))  reg_rs1       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(rs1_i),      .data_o(rs1_o));
 PipelineRegister #(.WIDTH(5))  reg_rs2       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(rs2_i),      .data_o(rs2_o));
@@ -170,7 +170,7 @@ PipelineRegister #(.WIDTH(5))  reg_rs3       (.clk(clk), .rst_n(rst_n), .clear(c
 
 // control
 PipelineRegister #(.WIDTH(1))  reg_reg_wr_en (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(reg_wr_en_i), .data_o(reg_wr_en_o));
-PipelineRegister #(.WIDTH(3))  reg_reg_w_sel (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(reg_w_sel_i), .data_o(reg_w_sel_o));
+PipelineRegister #(.WIDTH(3))  reg_reg_w_sel (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(reg_w_sel_i), .data_o(reg_w_sel_o));
 // mem
 PipelineRegister #(.WIDTH(1))  reg_mem_rd_en (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(mem_rd_en_i), .data_o(mem_rd_en_o));
 PipelineRegister #(.WIDTH(1))  reg_mem_wr_en (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(mem_wr_en_i), .data_o(mem_wr_en_o));
@@ -179,26 +179,26 @@ PipelineRegister #(.WIDTH(4))  reg_mem_ctrl  (.clk(clk), .rst_n(rst_n), .clear(c
 PipelineRegister #(.WIDTH(1))  reg_is_j      (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_j_i), .data_o(is_j_o));
 PipelineRegister #(.WIDTH(1))  reg_is_br     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_br_i), .data_o(is_br_o));
 PipelineRegister #(.WIDTH(1))  reg_ras_predicted    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ras_predicted_i),    .data_o(ras_predicted_o));
-PipelineRegister #(.WIDTH(32)) reg_ras_predicted_pc (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ras_predicted_pc_i), .data_o(ras_predicted_pc_o));
+PipelineRegister #(.WIDTH(32)) reg_ras_predicted_pc (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(ras_predicted_pc_i), .data_o(ras_predicted_pc_o));
 PipelineRegister #(.WIDTH(1))  reg_jalr_target_valid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(jalr_target_valid_i), .data_o(jalr_target_valid_o));
-PipelineRegister #(.WIDTH(32)) reg_jalr_target       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(jalr_target_i),       .data_o(jalr_target_o));
+PipelineRegister #(.WIDTH(32)) reg_jalr_target       (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en), .data_i(jalr_target_i),       .data_o(jalr_target_o));
 // ALU
-PipelineRegister #(.WIDTH(1))  reg_ALU_sel1  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ALU_sel1_i), .data_o(ALU_sel1_o));
-PipelineRegister #(.WIDTH(1))  reg_ALU_sel2  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ALU_sel2_i), .data_o(ALU_sel2_o));
-PipelineRegister #(.WIDTH(4))  reg_ALU_ctrl  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ALU_ctrl_i), .data_o(ALU_ctrl_o));
+PipelineRegister #(.WIDTH(1))  reg_ALU_sel1  (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(ALU_sel1_i), .data_o(ALU_sel1_o));
+PipelineRegister #(.WIDTH(1))  reg_ALU_sel2  (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(ALU_sel2_i), .data_o(ALU_sel2_o));
+PipelineRegister #(.WIDTH(4))  reg_ALU_ctrl  (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(ALU_ctrl_i), .data_o(ALU_ctrl_o));
 // cmp
-PipelineRegister #(.WIDTH(3))  reg_cmp_op    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(cmp_op_i), .data_o(cmp_op_o));
+PipelineRegister #(.WIDTH(3))  reg_cmp_op    (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(cmp_op_i), .data_o(cmp_op_o));
 // MUL/DIV
 PipelineRegister #(.WIDTH(1))  reg_is_MUL_DIV (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_MUL_DIV_i), .data_o(is_MUL_DIV_o));
-PipelineRegister #(.WIDTH(3))  reg_MUL_DIV_ctrl (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(MUL_DIV_ctrl_i), .data_o(MUL_DIV_ctrl_o));
+PipelineRegister #(.WIDTH(3))  reg_MUL_DIV_ctrl (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(MUL_DIV_ctrl_i), .data_o(MUL_DIV_ctrl_o));
 // csr
-PipelineRegister #(.WIDTH(12)) reg_csr_addr  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(csr_addr_i), .data_o(csr_addr_o));
+PipelineRegister #(.WIDTH(12)) reg_csr_addr  (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(csr_addr_i), .data_o(csr_addr_o));
 PipelineRegister #(.WIDTH(1))  reg_is_csr    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_csr_i), .data_o(is_csr_o));
 
 // vpu
 PipelineRegister #(.WIDTH(1))  reg_is_npu    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_npu_i), .data_o(is_npu_o));
 // bypass
-PipelineRegister #(.WIDTH(2))  reg_bypass_sel (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(bypass_sel_i), .data_o(bypass_sel_o));
+PipelineRegister #(.WIDTH(2))  reg_bypass_sel (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en),  .data_i(bypass_sel_i), .data_o(bypass_sel_o));
 // Fence
 PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(fetch_invalid_i), .data_o(fetch_invalid_o));
 
@@ -213,6 +213,7 @@ wire [31:0] current_fwd_data2;
 
 // 0 = WB, 1 = register file, 2 = MEM (see ForwardUnit.v)
 reg [31:0] fwd1_r, fwd2_r;
+(* dont_touch = "true" *) reg [31:0] br_fwd1_r, br_fwd2_r;
 always @(*) begin
     case (EX_fwd1_sel)
         2'd0:    fwd1_r = wb_data_i;
@@ -223,6 +224,16 @@ always @(*) begin
         2'd0:    fwd2_r = wb_data_i;
         2'd2:    fwd2_r = MEM_fwd_data_i;
         default: fwd2_r = reg_rd_data2_o;
+    endcase
+    case (EX_fwd1_sel)
+        2'd0:    br_fwd1_r = wb_data_i;
+        2'd2:    br_fwd1_r = MEM_fwd_data_i;
+        default: br_fwd1_r = reg_rd_data1_o;
+    endcase
+    case (EX_fwd2_sel)
+        2'd0:    br_fwd2_r = wb_data_i;
+        2'd2:    br_fwd2_r = MEM_fwd_data_i;
+        default: br_fwd2_r = reg_rd_data2_o;
     endcase
 end
 assign current_fwd_data1 = fwd1_r;
@@ -253,20 +264,11 @@ always @(posedge clk or negedge rst_n) begin
 end
 assign EX_start_o = (!started) && (pc_valid_o && is_impl_o);
 
-reg [31:0] held_fwd_data1;
-reg [31:0] held_fwd_data2;
-always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-        held_fwd_data1 <= 32'd0;
-        held_fwd_data2 <= 32'd0;
-    end else if (!started) begin
-        held_fwd_data1 <= current_fwd_data1;
-        held_fwd_data2 <= current_fwd_data2;
-    end
-end
-
-assign reg_fwd_data1_o = started ? held_fwd_data1 : current_fwd_data1;
-assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
+// Every multi-cycle unit (DSP_Multiplier, Divider, NPU) latches its own
+// operands on its first cycle (started == 0), and every single-cycle unit
+// retires on started == 0, so reg_fwd_data1/2_o need no started mux.
+assign reg_fwd_data1_o = current_fwd_data1;
+assign reg_fwd_data2_o = current_fwd_data2;
 // ====================================================================
 
 // ALU src
@@ -388,17 +390,27 @@ BypassUnit m_BypassUnit(
 assign bypass_done = bypass_start;
 
 // Branch Unit =================
+// Branches and jumps always retire in a single EX cycle (started == 0), so
+// feeding current_fwd_data1/2 directly removes the started mux + ALU/LSU fanout.
 wire Br_done;
 BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(reg_fwd_data1_o),
-    .reg_rd_data2(reg_fwd_data2_o),
+    .reg_rd_data1(br_fwd1_r),
+    .reg_rd_data2(br_fwd2_r),
 
     .br_taken(br_taken_o)
 );
 assign Br_done = Br_start;
+`ifndef SYNTHESIS
+always @(posedge clk) begin
+    if (rst_n && pc_valid_o && is_impl_o && (is_br_o || is_j_o) && started) begin
+        $display("Exec: branch/jump observed started=1 at %0t", $time);
+        $fatal;
+    end
+end
+`endif
 
 // CSR =========================
 CSR m_CSR(

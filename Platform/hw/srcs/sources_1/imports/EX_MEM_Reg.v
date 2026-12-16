@@ -70,7 +70,7 @@ PipelineRegister #(.WIDTH( 1)) r_is_impl    (.clk(clk), .rst_n(rst_n), .clear(cl
 PipelineRegister #(.WIDTH(32)) r_pc_p4      (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_p4_i),       .data_o(pc_p4_o));
 PipelineRegister #(.WIDTH( 5)) r_rd         (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(rd_i),          .data_o(rd_o));
 PipelineRegister #(.WIDTH( 1)) r_reg_wr_en  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(reg_wr_en_i),   .data_o(reg_wr_en_o));
-PipelineRegister #(.WIDTH(32)) r_result     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(result_i),     .data_o(result_o));
+PipelineRegister #(.WIDTH(32)) r_result     (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en), .data_i(result_i),     .data_o(result_o));
 
 PipelineRegister #(.WIDTH( 1)) r_mem_rd_en  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_rd_en_i),   .data_o(mem_rd_en_o));
 PipelineRegister #(.WIDTH( 1)) r_mem_wr_en  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_wr_en_i),   .data_o(mem_wr_en_o));
@@ -80,6 +80,6 @@ PipelineRegister #(.WIDTH( 4)) r_mem_mask   (.clk(clk), .rst_n(rst_n), .clear(cl
 PipelineRegister #(.WIDTH(32)) r_mem_dwr    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_data_wr_i), .data_o(mem_data_wr_o));
 PipelineRegister #(.WIDTH(32)) r_inst       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(inst_i),        .data_o(inst_o));
 PipelineRegister #(.WIDTH(32)) r_rb_data    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(rb_data_i),     .data_o(rb_data_o));
-PipelineRegister #(.WIDTH( 1)) r_mem_fast (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_fast_i), .data_o(mem_fast_o));
+PipelineRegister #(.WIDTH( 1)) r_mem_fast   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_fast_i),    .data_o(mem_fast_o));
 
 endmodule

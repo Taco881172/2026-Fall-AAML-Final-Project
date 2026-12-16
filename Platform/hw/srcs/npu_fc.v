@@ -719,11 +719,13 @@ module npu_fc #(
     reg  [10:0]      xd;                 // 正在寫入的 column（4 的倍數）
     reg  [11:0]      x_rem;              // 該列剩餘的 byte 數
     reg  [7:0]       xr;                 // 目前已存入的列數
+    reg              x_all_q;            // xr == rows（提前一拍算好，105 MHz）
+    reg              x_last_q;           // x_rem <= 4（提前一拍算好，105 MHz）
     reg  [LANES-1:0] xt_onehot;          // 正在寫入的 token
     wire             x_skipb  = (xskip_cnt != 2'd0);
-    wire             x_all    = (xr == rows);
+    wire             x_all    = x_all_q;
     wire             x_single = x_skipb || x_all;
-    wire             x_last   = (x_rem <= 12'd4);
+    wire             x_last   = x_last_q;
     wire [2:0]       x_n      = x_single ? 3'd1 : x_last ? x_rem[2:0] : 3'd4;
     wire             x_take   = (state == S_XLOAD) && (bcnt >= {1'b0, x_n});
     wire             x_store  = x_take && !x_single;
@@ -776,20 +778,34 @@ module npu_fc #(
         if (state != S_XLOAD) begin
             xd        <= 11'd0;
             x_rem     <= accum;
+            x_last_q  <= (accum <= 12'd4);
             xr        <= 8'd0;
+            x_all_q   <= (rows == 8'd0);
             xt_onehot <= {{(LANES-1){1'b0}}, 1'b1};
         end else if (x_store) begin
             if (x_last) begin
                 xd        <= 11'd0;
                 x_rem     <= accum;
+                x_last_q  <= (accum <= 12'd4);
                 xr        <= xr + 8'd1;
+                x_all_q   <= (xr + 8'd1 == rows);
                 xt_onehot <= {xt_onehot[LANES-2:0], 1'b0};
             end else begin
-                xd    <= xd + 11'd4;
-                x_rem <= x_rem - 12'd4;
+                xd       <= xd + 11'd4;
+                x_rem    <= x_rem - 12'd4;
+                x_last_q <= (x_rem <= 12'd8);
             end
         end
     end
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && state == S_XLOAD &&
+            (x_all_q !== (xr == rows) || x_last_q !== (x_rem <= 12'd4))) begin
+            $display("npu_fc: x_all_q/x_last_q mismatch at %0t", $time);
+            $fatal;
+        end
+    end
+`endif
 
     // X store 中每一列的總和（權重 offset 在 lane 之外處理：
     // sum (w + w_off) * x = sum w * x + w_off * sum x）。
@@ -1034,15 +1050,26 @@ module npu_fc #(
     reg         ya_v, yd_v;           // 寫回的讀取 pipeline：位址已設定、資料在 yq*
 
     // 全部共用一個寫入埠：來源是 CPU（VEC 指令），或在從記憶體載入
-    // 期間來自讀取 FIFO。
+    // 期間來自讀取 FIFO。打一拍再寫入各表（100 MHz：切斷 beat_fire -> 全晶片 WEBWE）。
     reg  [3:0]  vl_sel_r;
     reg  [9:0]  vl_idx;
-    wire        vl_fire = (state == S_VLOAD) && beat_fire;
-    wire        vw_we   = vec_we || vl_fire;
-    wire [3:0]  vw_sel  = vl_fire ? vl_sel_r : vec_sel;
-    wire [9:0]  vw_idx  = vl_fire ? vl_idx   : vec_idx;
-    wire [31:0] vw_data = vl_fire ? rf_data  : vec_data;
+    wire        vl_fire   = (state == S_VLOAD) && beat_fire;
+    wire        vw_we_d   = vec_we || vl_fire;
+    wire [3:0]  vw_sel_d  = vl_fire ? vl_sel_r : vec_sel;
+    wire [9:0]  vw_idx_d  = vl_fire ? vl_idx   : vec_idx;
+    wire [31:0] vw_data_d = vl_fire ? rf_data  : vec_data;
+    reg         vw_we;
+    reg  [3:0]  vw_sel;
+    reg  [9:0]  vw_idx;
+    reg  [31:0] vw_data;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) vw_we <= 1'b0;
+        else        vw_we <= vw_we_d;
+    end
     always @(posedge clk) begin
+        vw_sel  <= vw_sel_d;
+        vw_idx  <= vw_idx_d;
+        vw_data <= vw_data_d;
         if (state == S_IDLE) begin
             vl_idx   <= 10'd0;
             vl_sel_r <= vl_sel;
@@ -1493,6 +1520,9 @@ module npu_fc #(
     reg  [31:0] tp_w;
     reg  [6:0]  tp_row;
     reg  [7:0]  tp_cnt;
+    reg         tp_s_v, tp_s_last;
+    reg  [6:0]  tp_s_row;
+    reg  signed [10:0] tp_sum4_q;
     reg  signed [31:0] tp_acc;
     wire [7:0]  tp_words_m1 = outc[9:2] - 8'd1;
     wire [7:0]  tg0 = tp_w[0]  ? gto[{tp_par, tp_w[7:1]}]   : gte[{tp_par, tp_w[7:1]}];
@@ -1501,7 +1531,7 @@ module npu_fc #(
     wire [7:0]  tg3 = tp_w[24] ? gto[{tp_par, tp_w[31:25]}] : gte[{tp_par, tp_w[31:25]}];
     wire signed [10:0] tp_sum4 = {{3{tg0[7]}}, tg0} + {{3{tg1[7]}}, tg1} +
                                  {{3{tg2[7]}}, tg2} + {{3{tg3[7]}}, tg3};
-    wire signed [31:0] tp_next = tp_acc + {{21{tp_sum4[10]}}, tp_sum4};
+    wire signed [31:0] tp_next = tp_acc + {{21{tp_sum4_q[10]}}, tp_sum4_q};
     always @(posedge clk) begin
         if (q8_v && f_tbl) begin
             gte[{q8_t[0], q8_oc[7:1]}] <= q8_y;
@@ -1514,16 +1544,21 @@ module npu_fc #(
             tp_row  <= y_row[6:0];
             tp_last <= (tp_cnt == tp_words_m1);
         end
+        if (tp_v) begin
+            tp_sum4_q <= tp_sum4;
+            tp_s_row  <= tp_row;
+            tp_s_last <= tp_last;
+        end
         if (state == S_IDLE || e_start) begin
             tp_cnt   <= 8'd0;
+            tp_s_v   <= 1'b0;
             tp_acc   <= 32'sd0;
             tap_rows <= 8'd0;
         end else begin
+            tp_s_v <= tp_v;
             if (yd_v && f_tbl) tp_cnt <= (tp_cnt == tp_words_m1) ? 8'd0 : tp_cnt + 8'd1;
-            if (tp_v) begin
-                tp_acc <= tp_last ? 32'sd0 : tp_next;
-                if (tp_last) tap_rows <= tap_rows + 8'd1;
-            end
+            if (tp_v && tp_last) tap_rows <= tap_rows + 8'd1;
+            if (tp_s_v) tp_acc <= tp_s_last ? 32'sd0 : tp_next;
         end
     end
 
@@ -1537,9 +1572,9 @@ module npu_fc #(
         end
         rsum_we_q <= (e_take && op_mode == OP_ROWSUM && e_row_last) ||
                      (e4_v && op_mode == OP_SMSUM && e4_rl) || rw_wr || ra_we ||
-                     (tp_v && tp_last);
-        if (tp_v && tp_last) begin
-            rsum_wa_q <= tp_row;  rsum_wd_q <= tp_next;
+                     (tp_s_v && tp_s_last);
+        if (tp_s_v && tp_s_last) begin
+            rsum_wa_q <= tp_s_row;  rsum_wd_q <= tp_next;
         end else if (e_take && op_mode == OP_ROWSUM && e_row_last) begin
             rsum_wa_q <= er;    rsum_wd_q <= rs_next;
         end else if (e4_v && op_mode == OP_SMSUM && e4_rl) begin
@@ -1569,7 +1604,7 @@ module npu_fc #(
     end
 
     wire ew_busy = e_active || e_start || e0_v || e1_v || e2_v || e3_v ||
-                   e4_v || e5_v || e6_v || (|t_v);
+                   e4_v || e5_v || e6_v || (|t_v) || tp_v || tp_s_v;
 
     // requantize 的 pipeline
     reg               q0_v;
@@ -1852,6 +1887,14 @@ module npu_fc #(
     wire        e_rd_next = (state == S_EW) && e_take && e_uses_y && (ec[1:0] == 2'd0);
     wire        mean_wr   = (op_mode == OP_MEAN);
     wire [8:0]  mean_words = ({1'b0, rows} + 9'd3) >> 2;
+    reg  [14:0] y_contig_words;
+    always @(posedge clk) begin
+        y_contig_words <= rows * outc[9:2];
+    end
+    wire        y_contig  = !ov_run && !f_flat && !mean_wr && !ew_mode &&
+                            (y_contig_words != 15'd0) &&
+                            (y_stride == {22'd0, outc});
+    reg  [6:0]  y_iss_r;
 
     wire [10:0] y_to_4k   = 11'd1024 - {1'b0, y_addr[11:2]};
     wire [10:0] y_cap     = (y_to_4k > 11'd256) ? 11'd256 : y_to_4k;
@@ -1890,10 +1933,21 @@ module npu_fc #(
             ya_v <= y_issue;
             yd_v <= ya_v;
             if (y_issue) begin
-                y_raddr <= f_flat ? y_k : mean_wr ? {7'd127, y_k[6:0]}
-                         : {y_row[6:0], y_k[6:0]};
-                y_k     <= y_k + 14'd1;
-                y_iss   <= y_iss - 9'd1;
+                y_raddr <= f_flat   ? y_k
+                         : mean_wr  ? {7'd127, y_k[6:0]}
+                         : y_contig ? {y_iss_r, y_k[6:0]}
+                         :            {y_row[6:0], y_k[6:0]};
+                if (y_contig) begin
+                    if ({1'b0, y_k[6:0]} + 8'd1 == outc[9:2]) begin
+                        y_k     <= 14'd0;
+                        y_iss_r <= y_iss_r + 7'd1;
+                    end else begin
+                        y_k     <= y_k + 14'd1;
+                    end
+                end else begin
+                    y_k <= y_k + 14'd1;
+                end
+                y_iss <= y_iss - 9'd1;
             end
             if (y_push) yf_wr <= yf_wr + 2'd1;
             if (y_pop) begin
@@ -1916,10 +1970,12 @@ module npu_fc #(
                 end
                 Y_ROW: if (!ov_run || rows_done > y_row || (f_ysrc && !f_tbl)) begin
                     y_addr  <= y_row_addr;
-                    y_left  <= f_flat  ? flat_n[16:2]
-                             : mean_wr ? {6'd0, mean_words}
-                             : {7'd0, outc[9:2]};
+                    y_left  <= f_flat   ? flat_n[16:2]
+                             : y_contig ? y_contig_words
+                             : mean_wr  ? {6'd0, mean_words}
+                             :            {7'd0, outc[9:2]};
                     y_k     <= 14'd0;
+                    y_iss_r <= 7'd0;
                     y_state <= Y_CALC;
                 end
                 Y_CALC: begin
@@ -1943,7 +1999,7 @@ module npu_fc #(
                 Y_RESP: if (m_bvalid) begin
                     if (y_left != 15'd0) begin
                         y_state <= Y_CALC;            // 該列還沒結束
-                    end else if (f_flat || mean_wr || y_row + 8'd1 == rows) begin
+                    end else if (f_flat || y_contig || mean_wr || y_row + 8'd1 == rows) begin
                         yw_done <= 1'b1;
                         y_state <= Y_IDLE;
                     end else begin
@@ -2076,7 +2132,7 @@ module npu_fc #(
                         state <= S_YWRITE;
                     end
                 end
-                S_YWRITE: if (yw_done || (yw_fin && !yw_go)) begin
+                S_YWRITE: if ((yw_done || (yw_fin && !yw_go)) && !tp_v && !tp_s_v && !rsum_we_q) begin
                     ov_run <= 1'b0;
                     state  <= S_DONE;
                 end
@@ -2088,7 +2144,7 @@ module npu_fc #(
                         state <= S_YWRITE;
                     end
                 end
-                S_VLOAD:  if (rd_idle) state <= S_DONE;
+                S_VLOAD:  if (rd_idle && !vw_we) state <= S_DONE;
                 // 最後一個 word 在發出後三個 cycle 寫入
                 S_YTOX:   if (cp_end && !cp_v && !cp1_v && !cp2_v && !xw_en) state <= S_DONE;
                 S_DONE: begin

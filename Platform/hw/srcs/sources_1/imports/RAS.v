@@ -80,22 +80,35 @@ always @(posedge clk) begin
         stack[sp] <= id_pc_p4;
 end
 
+// Late select on `clear` (= clear_nf | redirect_flush): compute the next sp
+// using clear_nf early in the cycle, so the late redirect_flush from EX only
+// drives a single 2:1 select at sp_reg/D (100 MHz).
+(* keep = "true" *) wire [PTR_W-1:0] sp_nf =
+    (en & ~clear_nf)
+        ? (is_call ? ((sp != DEPTH[PTR_W-1:0]) ? (sp + 1'b1) : sp)
+                   : ((is_return & (sp != {PTR_W{1'b0}})) ? (sp - 1'b1) : sp))
+        : sp;
+
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
-    end else if (fire) begin
-        if (is_call) begin
-            // Silently saturate on overflow (deeper call nesting than
-            // DEPTH): the newest call's return address is simply not
-            // tracked, so its eventual return falls back to the normal
-            // EX-verified flush -- a missed prediction opportunity, not a
-            // correctness risk.
-            if (sp != DEPTH[PTR_W-1:0])
-                sp <= sp + 1'b1;
-        end else if (is_return & (sp != {PTR_W{1'b0}})) begin
-            sp <= sp - 1'b1;
-        end
+    end else begin
+        sp <= clear ? sp : sp_nf;
     end
 end
+
+`ifndef SYNTHESIS
+wire [PTR_W-1:0] sp_old =
+    ~fire ? sp
+          : is_call ? ((sp != DEPTH[PTR_W-1:0]) ? (sp + 1'b1) : sp)
+                    : ((is_return & (sp != {PTR_W{1'b0}})) ? (sp - 1'b1) : sp);
+always @(posedge clk) begin
+    if (rst_n && ((clear && !clear_nf) ? 1'b0 : 1'b0) === 1'bx) ;
+    if (rst_n && ((clear ? sp : sp_nf) !== sp_old)) begin
+        $display("RAS: late-select sp mismatch at %0t", $time);
+        $fatal;
+    end
+end
+`endif
 
 endmodule

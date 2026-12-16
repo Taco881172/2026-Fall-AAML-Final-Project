@@ -345,59 +345,52 @@ module dcache_pro(
     
 	// Define cache input
 	always@(*)begin
+		cache_ofs_i = (cs == IDLE) ? word_ofs_i : hold_word_ofs;
 		if(cs == IDLE)begin
 			cache_tag_i = tag_i;
 			cache_idx_i = idx_i;
-			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = cpu_data_i;end
 		else if(cs == WM || cs == MW1 || cs == MW2)begin //RO cache, tag & data
 			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == WMEND)begin
 			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RM)begin
 			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RMEND)begin
 			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
 		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
 			cache_tag_i = walk_tag;
 			cache_idx_i = walk_idx;
-			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == RECOMP)begin
 			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
-			cache_ofs_i = hold_word_ofs;
 			cache_mask = hold_mask;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = hold_data_i;end
 		else begin
 			cache_tag_i = 0;
 			cache_idx_i = 0;
-			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
@@ -559,6 +552,7 @@ module dcache_pro(
         .tag_i(cache_tag_i),
 .index(idx_d0),
         .tag_index(idx_t0),
+        .tag_index_n(idx_n),
         .word_offset(cache_ofs_i),
         .wr_index(st_idx),
         .wr_offset(st_ofs),
@@ -583,6 +577,7 @@ module dcache_pro(
         .tag_i(cache_tag_i),
 .index(idx_d1),
         .tag_index(idx_t1),
+        .tag_index_n(idx_n),
         .word_offset(cache_ofs_i),
         .wr_index(st_idx),
         .wr_offset(st_ofs),
@@ -594,4 +589,17 @@ module dcache_pro(
         .dty_o(dty_1),
         .tag_o(tag_1)
     );
+// synthesis translate_off
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && cs != MW1 &&
+            ((vld_0 && tag_0 !== way0.t_arr.ref_ram[idx_t0]) ||
+             (vld_1 && tag_1 !== way1.t_arr.ref_ram[idx_t1]))) begin
+            $display("dcache_pro: BRAM tag mismatch at idx=%0d cs=%0d time=%0t",
+                     idx_t0, cs, $time);
+            $fatal;
+        end
+    end
+`endif
+// synthesis translate_on
 endmodule

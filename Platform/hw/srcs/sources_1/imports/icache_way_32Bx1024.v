@@ -1,13 +1,15 @@
 `timescale 1ns / 1ps
-// One way of the 64 KB I-cache: 1024 sets x 32 B. Same behaviour as way_32Bx256,
-// with a 10-bit index and a 17-bit tag (85 MHz build: the per-layer code no
-// longer fits 32 KB, see analysis/report_v2.md).
+// One way of the 64 KB I-cache: 1024 sets x 32 B.
+// {vld, tag[16:0]} is stored in one 18-bit x 1024 SDPBRAM (1 RAMB18E1 per way),
+// matching the 1-cycle synchronous read of the data SDPBRAMs (sram_ready in
+// icache_plus). Reset and fence.i clear all 1024 entries via a sweep in
+// icache_plus, freeing ~1.7k LUTs and ~2k FFs and removing the DistributedRAM
+// tag + 1024:1 valid-mux critical path for 100 MHz.
 module icache_way_32Bx1024(
     input clk,
     input rst_n,
-    input invalidate,
     input write,
-    input wr_vld,
+    input tv_we,
     input [16:0] tag_i,
     input [9:0] index,
     input [2:0] word_offset,
@@ -17,17 +19,13 @@ module icache_way_32Bx1024(
     output [31:0] cpu_inst_o,
     output vld_o
 );
-    // valid bits: registers, cleared by reset and by invalidate
-    reg [1023:0] valid_array;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)          valid_array <= 1024'b0;
-        else if (invalidate) valid_array <= 1024'b0;
-        else if (wr_vld)     valid_array[index] <= vld_i;
-    end
-    assign vld_o = valid_array[index];
-
-    DistributedRAM #(.DATA_WIDTH(17), .ADDR_WIDTH(10)) tag_arr (
-        .a(index), .d(tag_i), .clk(clk), .we(write), .spo(tag_o));
+    wire [17:0] tv_o;
+    SDPBRAM #(.DATA_WIDTH(18), .ADDR_WIDTH(10)) tv_bram (
+        .clk(clk), .we(tv_we), .waddr(index),
+        .din({vld_i, tag_i}),
+        .raddr(index), .dout(tv_o));
+    assign vld_o = tv_o[17];
+    assign tag_o = tv_o[16:0];
 
     wire [31:0] data_o [0:7];
     genvar j;

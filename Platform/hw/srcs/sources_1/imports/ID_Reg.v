@@ -13,7 +13,7 @@ module ID_Reg (
     output wire [31:0] inst_o
 );
     PipelineRegister #(.WIDTH( 1)) reg_pc_valid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),   .data_o(pc_valid_o));
-    PipelineRegister #(.WIDTH(32)) reg_pc       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_i),   .data_o(pc_o));
-    PipelineRegister #(.WIDTH(32)) reg_pc4      (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_p4_i), .data_o(pc_p4_o));
+    PipelineRegister #(.WIDTH(32)) reg_pc       (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en), .data_i(pc_i),   .data_o(pc_o));
+    PipelineRegister #(.WIDTH(32)) reg_pc4      (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(en), .data_i(pc_p4_i), .data_o(pc_p4_o));
     PipelineRegister #(.WIDTH(32)) reg_inst     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(inst_i), .data_o(inst_o));
 endmodule

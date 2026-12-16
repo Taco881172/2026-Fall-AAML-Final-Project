@@ -388,6 +388,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                   gplan::SetTransposedReady(split.end_tensor);
                 } else {
                   gplan::SetAlias(split.end_tensor, dst);
+                  gplan::SetInDdrPrefix(split.end_tensor,
+                                        static_cast<uint32_t>(out_bytes));
                 }
                 gplan::SetProvided(split.end_tensor);
                 gplan::SetVirtual(out_index);

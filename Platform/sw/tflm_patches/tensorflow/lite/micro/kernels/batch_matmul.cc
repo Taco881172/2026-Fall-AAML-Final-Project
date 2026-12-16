@@ -672,11 +672,16 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
                                        : const_cast<TfLiteEvalTensor*>(lhs);
   TF_LITE_ENSURE(context, rhs_tensor != nullptr);
   TF_LITE_ENSURE(context, lhs_tensor != nullptr);
+#if GRAPH_OPT_ENABLE
+  bool rhs_in_ddr = false;
+  bool lhs_in_ddr = false;
+#endif
   if (!adj_y) {
 #if GRAPH_OPT_ENABLE
     // The producer of the rhs wrote the transposed copy itself (graph_plan.h).
     const bool ready =
         gplan::TransposedReady(node->inputs->data[kInputRhsTensor]);
+    rhs_in_ddr = ready;
 #else
     const bool ready = false;
 #endif
@@ -688,9 +693,23 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
       op_data->rhs_is_transposed = true;
     }
   }
+#if GRAPH_OPT_ENABLE
+  else {
+    rhs_in_ddr = gplan::InDdrPrefix(
+        node->inputs->data[kInputRhsTensor],
+        static_cast<size_t>(orig_rhs_shape.FlatSize()));
+  }
+#endif
   if (adj_x) {
     TransposeRowsColumns(*lhs, lhs_tensor);
   }
+#if GRAPH_OPT_ENABLE
+  else {
+    lhs_in_ddr = gplan::InDdrPrefix(
+        node->inputs->data[kInputLhsTensor],
+        static_cast<size_t>(orig_lhs_shape.FlatSize()));
+  }
+#endif
   RuntimeShape rhs_shape =
       adj_y ? orig_rhs_shape : SwapRowColumnDims(orig_rhs_shape);
   RuntimeShape lhs_shape =
@@ -715,10 +734,21 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
         if (!adj_x &&
             gplan::RoleOf(context, chain_out) == gplan::kChainScores) {
           attn::BeginCapture();
-          TF_LITE_ENSURE_OK(
-              context, EvalInt8(context, *op_data, lhs_shape, *lhs_tensor,
-                                rhs_shape, *rhs_tensor,
-                                tflite::micro::GetTensorShape(output), output));
+          {
+            NpuPromiseScope promises;
+            if (lhs_in_ddr) {
+              npu_promise_in_ddr(
+                  tflite::micro::GetTensorData<int8_t>(lhs_tensor));
+            }
+            if (rhs_in_ddr) {
+              npu_promise_in_ddr(
+                  tflite::micro::GetTensorData<int8_t>(rhs_tensor));
+            }
+            TF_LITE_ENSURE_OK(
+                context, EvalInt8(context, *op_data, lhs_shape, *lhs_tensor,
+                                  rhs_shape, *rhs_tensor,
+                                  tflite::micro::GetTensorShape(output), output));
+          }
           // In the reference call the operands are swapped: see EvalInt8.
           const int8_t* q = tflite::micro::GetTensorData<int8_t>(lhs_tensor);
           const int8_t* k = tflite::micro::GetTensorData<int8_t>(rhs_tensor);
@@ -756,16 +786,25 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
                                         ? os.Dims(1) * os.Dims(3)
                                         : 0,
                             static_cast<size_t>(os.FlatSize()));
-            TF_LITE_ENSURE_OK(
-                context,
-                EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
-                         *rhs_tensor, tflite::micro::GetTensorShape(output),
-                         output));
+            {
+              NpuPromiseScope promises;
+              if (rhs_in_ddr) {
+                npu_promise_in_ddr(
+                    tflite::micro::GetTensorData<int8_t>(rhs_tensor));
+              }
+              TF_LITE_ENSURE_OK(
+                  context,
+                  EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
+                           *rhs_tensor, tflite::micro::GetTensorShape(output),
+                           output));
+            }
             if (attn::EndExec()) {
               gplan::SetPeriod(chain_out, 0);
               gplan::SetGroupRep(chain_out, 0, 0);
               if (attn::ExecWasMerged()) {
                 gplan::SetAlias(merge_end, merged);
+                gplan::SetInDdrPrefix(merge_end,
+                                      static_cast<uint32_t>(os.FlatSize()));
                 gplan::SetProvided(merge_end);
                 gplan::SetVirtual(chain_out);
               }
@@ -776,6 +815,7 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
           attn::MaterializeProbs(
               tflite::micro::GetTensorData<int8_t>(lhs_tensor),
               static_cast<size_t>(lhs_shape.FlatSize()));
+          lhs_in_ddr = false;
         }
       }
 #endif  // GRAPH_OPT_ENABLE && NPU_ENABLE
@@ -806,9 +846,22 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
           out_one.SetDim(out_rank - 2, 1);
           TfLiteEvalTensor out_tensor = *output;
           out_tensor.data.int8 = one_row;
-          TF_LITE_ENSURE_OK(
-              context, EvalInt8(context, *op_data, lhs_one, *lhs_tensor,
-                                rhs_shape, *rhs_tensor, out_one, &out_tensor));
+          {
+#if NPU_ENABLE
+            NpuPromiseScope promises;
+            if (lhs_in_ddr) {
+              npu_promise_in_ddr(
+                  tflite::micro::GetTensorData<int8_t>(lhs_tensor));
+            }
+            if (rhs_in_ddr) {
+              npu_promise_in_ddr(
+                  tflite::micro::GetTensorData<int8_t>(rhs_tensor));
+            }
+#endif
+            TF_LITE_ENSURE_OK(
+                context, EvalInt8(context, *op_data, lhs_one, *lhs_tensor,
+                                  rhs_shape, *rhs_tensor, out_one, &out_tensor));
+          }
           int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
           const size_t matrices = out_total / rows_a / cols_c;
           for (size_t m = 0; m < matrices; ++m) {
@@ -823,6 +876,15 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
         }
       }
 #endif  // GRAPH_OPT_ENABLE
+#if GRAPH_OPT_ENABLE && NPU_ENABLE
+      NpuPromiseScope promises;
+      if (lhs_in_ddr) {
+        npu_promise_in_ddr(tflite::micro::GetTensorData<int8_t>(lhs_tensor));
+      }
+      if (rhs_in_ddr) {
+        npu_promise_in_ddr(tflite::micro::GetTensorData<int8_t>(rhs_tensor));
+      }
+#endif
       return EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
                       *rhs_tensor, tflite::micro::GetTensorShape(output),
                       output);

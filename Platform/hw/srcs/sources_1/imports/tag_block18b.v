@@ -1,42 +1,52 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 
-// Engineer: 
-// 
-// Create Date: 02/09/2026 08:56:36 PM
-// Design Name: 
-// Module Name: tag_block18b
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
-// Description: 
-// 
-// Dependencies: 
-// 
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
-// 
-//////////////////////////////////////////////////////////////////////////////////
-
 
 module tag_block18b(
-    input clk,
-    input write,
-    input [8:0]index,
-    input [17:0]tag_i,
-    output [17:0]tag_o
+    input         clk,
+    input         write,
+    input  [8:0]  index,
+    input  [8:0]  r_index_n,
+    input  [17:0] tag_i,
+    output [17:0] tag_o
 );
-    
-    DistributedRAM #(
+
+    wire [17:0] ram_dout;
+
+    SDPBRAM #(
         .DATA_WIDTH(18),
         .ADDR_WIDTH(9)
     ) tag_arr (
-        .a(index),
-        .d(tag_i),
-        .clk(clk),
-        .we(write),
-        .spo(tag_o)
+        .clk  (clk),
+        .we   (write),
+        .waddr(index),
+        .din  (tag_i),
+        .raddr(r_index_n),
+        .dout (ram_dout)
     );
-    
+
+    reg        bypass_we;
+    reg [17:0] bypass_din;
+    initial begin
+        bypass_we  = 1'b0;
+        bypass_din = 18'd0;
+    end
+    always @(posedge clk) begin
+        bypass_we  <= write;
+        bypass_din <= tag_i;
+    end
+
+    assign tag_o = bypass_we ? bypass_din : ram_dout;
+
+// synthesis translate_off
+`ifndef SYNTHESIS
+    reg [17:0] ref_ram [0:511];
+    integer k;
+    initial begin
+        for (k = 0; k < 512; k = k + 1) ref_ram[k] = 18'd0;
+    end
+    always @(posedge clk) begin
+        if (write) ref_ram[index] <= tag_i;
+    end
+`endif
+// synthesis translate_on
+
 endmodule
