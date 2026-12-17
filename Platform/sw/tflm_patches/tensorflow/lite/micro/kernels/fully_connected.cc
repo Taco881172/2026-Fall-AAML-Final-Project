@@ -244,6 +244,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.output_offset = op_params.output_offset;
               job.activation_min = op_params.quantized_activation_min;
               job.activation_max = op_params.quantized_activation_max;
+              job.x_compacted = gplan::XStoreCompacted();
               if (x_rows == rows && x_cols == accum_depth &&
                   npu_fc_supported(job)) {
                 // also read only by the ADD after it? (Y store, below)
@@ -419,10 +420,14 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.activation_min = op_params.quantized_activation_min;
               job.activation_max = op_params.quantized_activation_max;
               if (npu_fc_supported(job) && npu_fc_to_x_supported(job)) {
-                npu_fc_run_to_x(job, x_base >= 0 &&
-                                         x_base == npu_fc_to_x_base(job));
+                int8_t zval = -128;
+                const bool want_compact =
+                    gplan::XStoreCompactInfo(context, out_index, &zval);
+                const bool did_compact = npu_fc_run_to_x(
+                    job, x_base >= 0 && x_base == npu_fc_to_x_base(job),
+                    want_compact, zval);
                 gplan::SetVirtual(out_index);
-                gplan::SetXStore(out_index, job);
+                gplan::SetXStore(out_index, job, did_compact);
                 break;
               }
             }

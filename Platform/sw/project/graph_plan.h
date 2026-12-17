@@ -226,8 +226,10 @@ void RunYStoreDeferred();
 // computed again, normally, from the job kept here. One at a time; nothing
 // may use the NPU between the two nodes.
 bool XStoreCandidate(TfLiteContext* context, int fc_output);
-void SetXStore(int tensor, const ::NpuFcJob& job);
+bool XStoreCompactInfo(TfLiteContext* context, int fc_output, int8_t* zero_val);
+void SetXStore(int tensor, const ::NpuFcJob& job, bool compacted = false);
 int XStoreTensor();                        // -1 = none
+bool XStoreCompacted();
 void XStoreShape(int* rows, int* cols);    // rows x cols bytes of x
 void ConsumeXStore(int tensor);            // the next layer has used it
 

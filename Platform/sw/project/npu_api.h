@@ -69,6 +69,8 @@
 //        on-chip (colsum[c] + v_term) * p_term requantization for uniform BMM
 //   17 + 4-lane parallel Canonical Huffman lossless FC weight stream decoder
 //        (FLAGS.wcomp, VEC 10 codebook, 64-word elastic read FIFO)
+//   18 + FFN1 non-zero channel compaction (FLAGS.outer + to_x, CFG_X_ZERO) and
+//        FFN2 d-major outer-product dynamic zero-channel skipping (FLAGS.outer)
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -79,7 +81,7 @@
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
 #ifndef NPU_REV
-#define NPU_REV 17
+#define NPU_REV 18
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -145,6 +147,7 @@ enum {
 #define NPU_FC_EW_RBASE 39 // row offset in Y store / rsum for EW jobs (rev 16)
 #define NPU_FC_CS_VTERM 40 // signed 20-bit v_term for OP_CSREQ (rev 16)
 #define NPU_FC_CS_PTERM 41 // signed 10-bit p_term for OP_CSREQ (rev 16)
+#define NPU_FC_X_ZERO 42   // zero-value byte (-next_in_off) for compact_x (rev 18)
 static inline void npu_set_read_ahead(bool on) {
   cfu_op5(0, NPU_FC_RD_MODE, on ? 1u : 0u);
 }
@@ -163,6 +166,8 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_YSRC 2048u       // SQDIFF (row sums only, rev 12): keep the STORE operand, write it back
 #define NPU_FLAG_TBL 4096u        // with YSRC and TWO (rev 13): per-row result table, rows summed at write-back
 #define NPU_FLAG_WCOMP 8192u      // FC (rev 17): 4-lane Canonical Huffman compressed weight stream
+#define NPU_FLAG_OUTER 16384u     // FC (rev 18): with TO_X = compact_x; without TO_X = d-major outer-product
+#define NPU_FLAG_ACT_RST 32768u   // FC (rev 18): reset active-channel compaction counter at block 0
 
 // OP_MODE values.
 enum {
@@ -433,6 +438,61 @@ static inline bool npu_wcomp_lookup(const int8_t* raw_ptr, uint32_t raw_bytes,
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Transposed d-major FFN2 weight registry for outer-product skipping (rev 18)
+// ---------------------------------------------------------------------------
+struct NpuOuterSlot {
+  const int8_t* raw_ptr;
+  int out_depth;
+  int accum_depth;
+  const int8_t* wt_ptr;
+};
+enum { NPU_OUTER_SLOTS = 32 };
+
+inline NpuOuterSlot* npu_outer_slots(void) {
+  static NpuOuterSlot slots[NPU_OUTER_SLOTS] = {};
+  return slots;
+}
+static inline void npu_outer_reset(void) {
+  NpuOuterSlot* s = npu_outer_slots();
+  for (int i = 0; i < NPU_OUTER_SLOTS; ++i) s[i].raw_ptr = nullptr;
+}
+static inline bool npu_outer_add(const int8_t* raw_ptr, int out_depth,
+                                 int accum_depth, const int8_t* wt_ptr) {
+  NpuOuterSlot* s = npu_outer_slots();
+  for (int i = 0; i < NPU_OUTER_SLOTS; ++i) {
+    if (s[i].raw_ptr == nullptr ||
+        (s[i].raw_ptr == raw_ptr && s[i].out_depth == out_depth &&
+         s[i].accum_depth == accum_depth)) {
+      s[i].raw_ptr = raw_ptr;
+      s[i].out_depth = out_depth;
+      s[i].accum_depth = accum_depth;
+      s[i].wt_ptr = wt_ptr;
+      return true;
+    }
+  }
+  return false;
+}
+static inline const int8_t* npu_outer_lookup(const int8_t* raw_ptr,
+                                             int out_depth, int accum_depth) {
+#if NPU_REV >= 18
+  const NpuOuterSlot* s = npu_outer_slots();
+  for (int i = 0; i < NPU_OUTER_SLOTS; ++i) {
+    if (s[i].raw_ptr == nullptr) break;
+    if (s[i].raw_ptr == raw_ptr && s[i].out_depth == out_depth &&
+        s[i].accum_depth == accum_depth) {
+      return s[i].wt_ptr;
+    }
+  }
+#else
+  (void)raw_ptr, (void)out_depth, (void)accum_depth;
+#endif
+  return nullptr;
+}
+static inline uint32_t npu_read_act_info(void) {
+  return cfu_op7(1, 127, 0);
+}
+
 // Builds a complete max-11-bit Canonical Huffman codebook (Kraft sum == 2048)
 // from a 256-entry byte histogram:
 //   hw_words[0..63] : 256-byte sym_lut packed 4 bytes/word (little-endian)
@@ -678,6 +738,8 @@ struct NpuFcJob {
   // (accum_depth bytes), which the NPU puts into every lane (FLAGS.x_bcast).
   // Only npu_fc_run() and npu_fc_run_resadd() take such a job.
   bool x_broadcast = false;
+  // rev 18: X store holds compacted active channels from npu_fc_run_to_x().
+  bool x_compacted = false;
 };
 
 // Bytes of x the NPU reads from memory, and the FLAGS bit that goes with it.
@@ -742,11 +804,22 @@ static inline void npu_fc_run(const NpuFcJob& j, bool keep_y = false,
     const int outc = j.out_depth - c0 < NPU_FC_MAX_OUTC ? j.out_depth - c0
                                                         : NPU_FC_MAX_OUTC;
     const int8_t* raw_w = j.filter + (size_t)c0 * j.accum_depth;
+    const int8_t* wt =
+        (x_in_store && j.x_compacted && j.out_depth <= NPU_FC_MAX_OUTC)
+            ? npu_outer_lookup(j.filter, j.out_depth, j.accum_depth)
+            : nullptr;
     const void* w_ptr = nullptr;
     uint32_t w_beats = 0;
-    const bool wc = npu_wcomp_lookup(
-        raw_w, (uint32_t)(outc * j.accum_depth), &w_ptr, &w_beats);
-    const uint32_t want_flags = base_flags | (wc ? NPU_FLAG_WCOMP : 0u);
+    uint32_t want_flags = base_flags;
+    if (wt != nullptr) {
+      w_ptr = wt;
+      w_beats = (uint32_t)(outc * j.accum_depth) / 4u;
+      want_flags |= NPU_FLAG_OUTER;
+    } else {
+      const bool wc = npu_wcomp_lookup(
+          raw_w, (uint32_t)(outc * j.accum_depth), &w_ptr, &w_beats);
+      if (wc) want_flags |= NPU_FLAG_WCOMP;
+    }
     if (want_flags != cur_flags) {
       cfu_op5(0, NPU_FC_FLAGS, want_flags);
       cur_flags = want_flags;
@@ -786,7 +859,12 @@ static inline int npu_fc_to_x_base(const NpuFcJob& j) {
   return ((j.out_depth + NPU_FC_MAX_OUTC - 1) / NPU_FC_MAX_OUTC - 1) *
          (NPU_FC_MAX_OUTC / 4);
 }
-static inline void npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false) {
+static inline bool npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false,
+                                   bool compact_x = false,
+                                   int8_t zero_val = -128) {
+  if (NPU_REV < 18 || ((j.out_depth + NPU_FC_MAX_OUTC - 1) / NPU_FC_MAX_OUTC) < 4) {
+    compact_x = false;
+  }
   const int32_t* bias = j.bias != nullptr ? j.bias : npu_zero_bias();
   const int blocks = (j.out_depth + NPU_FC_MAX_OUTC - 1) / NPU_FC_MAX_OUTC;
   if (!x_in_store) npu_clean_range(j.input, (size_t)j.rows * j.accum_depth);
@@ -808,6 +886,9 @@ static inline void npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false) {
   cfu_op5(0, NPU_FC_ACT_MAX, j.activation_max);
   cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
   cfu_op5(0, NPU_FC_X_BASE, (uint32_t)(blocks - 1) * (NPU_FC_MAX_OUTC / 4));
+  if (compact_x) {
+    cfu_op5(0, NPU_FC_X_ZERO, (uint32_t)(uint8_t)zero_val);
+  }
   int last_outc = 0;
   for (int b = 0; b < blocks; ++b) {
     const int c0 = b * NPU_FC_MAX_OUTC;
@@ -818,10 +899,14 @@ static inline void npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false) {
     uint32_t w_beats = 0;
     const bool wc = npu_wcomp_lookup(
         raw_w, (uint32_t)(outc * j.accum_depth), &w_ptr, &w_beats);
-    cfu_op5(0, NPU_FC_FLAGS,
-            (b + 1 < blocks ? NPU_FLAG_TO_X | NPU_FLAG_XBLK(b)
-                            : NPU_FLAG_KEEP_Y) |
-                (wc ? NPU_FLAG_WCOMP : 0u));
+    uint32_t fl = (wc ? NPU_FLAG_WCOMP : 0u);
+    if (compact_x) {
+      fl |= NPU_FLAG_TO_X | NPU_FLAG_OUTER | (b == 0 ? NPU_FLAG_ACT_RST : 0u);
+    } else {
+      fl |= (b + 1 < blocks ? NPU_FLAG_TO_X | NPU_FLAG_XBLK(b)
+                            : NPU_FLAG_KEEP_Y);
+    }
+    cfu_op5(0, NPU_FC_FLAGS, fl);
     cfu_op5(0, NPU_FC_W_PTR, w_ptr);
     cfu_op5(0, NPU_FC_B_PTR, bias + (j.bias != nullptr ? c0 : 0));
     cfu_op5(0, NPU_FC_Y_PTR, j.output + c0);   // (not written)
@@ -829,6 +914,28 @@ static inline void npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false) {
     cfu_op5(0, NPU_FC_W_BEATS, w_beats);
     npu_go(b == 0 && !x_in_store ? 1 : 0);
     last_outc = outc;
+    if (compact_x && b == 0 && (npu_read_act_info() & 0xFFFu) > 368u) {
+      // Block 0 is >71.9% active (projected >1472 channels): block 0's dense
+      // result is already in the Y store, so copy it to X store block 0 and
+      // run blocks 1..blocks-1 densely without re-running block 0.
+      cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YTOX);
+      cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_XBLK(0));
+      cfu_op5(0, NPU_FC_OUTC, outc);
+      npu_go(0);
+      cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
+      compact_x = false;
+    }
+  }
+  if (compact_x) {
+    cfu_op5(0, NPU_FC_FLAGS, 0);
+    cfu_op5(0, NPU_FC_X_BASE, 0);
+    *npu_last_fc_output() = nullptr;
+    const uint32_t info = npu_read_act_info();
+    if ((info & (1u << 12)) != 0u) {
+      // > 1536 active channels: X_in is still intact in block 3, re-run dense.
+      return npu_fc_run_to_x(j, /*x_in_store=*/true, /*compact_x=*/false);
+    }
+    return true;
   }
   // the last block, from the Y store to its place (x is not needed any more)
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YTOX);
@@ -838,6 +945,7 @@ static inline void npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false) {
   cfu_op5(0, NPU_FC_FLAGS, 0);
   cfu_op5(0, NPU_FC_X_BASE, 0);
   *npu_last_fc_output() = nullptr;
+  return false;
 }
 
 // Sums the NPU computes on the side (npu_fc.v): the sum of every output row
@@ -1627,13 +1735,24 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
   npu_stage_cfg(NPU_FC_L4, add);
 
   // 3. the FC, with the ADD in its epilogue
+  const int8_t* wt =
+      (x_in_store && j.x_compacted && j.out_depth <= NPU_FC_MAX_OUTC)
+          ? npu_outer_lookup(j.filter, j.out_depth, j.accum_depth)
+          : nullptr;
   const void* w_ptr = nullptr;
   uint32_t w_beats = 0;
-  const bool wc = npu_wcomp_lookup(
-      j.filter, (uint32_t)(j.out_depth * j.accum_depth), &w_ptr, &w_beats);
+  bool wc = false;
+  if (wt != nullptr) {
+    w_ptr = wt;
+    w_beats = (uint32_t)(j.out_depth * j.accum_depth) / 4u;
+  } else {
+    wc = npu_wcomp_lookup(j.filter, (uint32_t)(j.out_depth * j.accum_depth),
+                          &w_ptr, &w_beats);
+  }
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
   cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_RES_ADD |
                                (sums_only ? NPU_FLAG_KEEP_Y : 0) |
+                               (wt != nullptr ? NPU_FLAG_OUTER : 0u) |
                                (wc ? NPU_FLAG_WCOMP : 0u) |
                                npu_fc_x_flags(j));
   cfu_op5(0, NPU_FC_W_OFF, 0);

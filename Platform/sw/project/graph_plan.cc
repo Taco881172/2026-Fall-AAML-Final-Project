@@ -69,6 +69,10 @@ uint8_t consumers_all_add[kMaxTensors];
 uint8_t ystore_ok[kMaxTensors];        // FC output read only by the next ADD
 uint8_t ystore_keep_ok[kMaxTensors];   // ADD output followed by MEAN, SQDIFF (rev 12)
 uint8_t xstore_ok[kMaxTensors];        // FC output only the next FC's x
+uint8_t xstore_compact_ok[kMaxTensors];
+int8_t xstore_zero[kMaxTensors];
+int16_t xstore_next_fc_plus1[kMaxTensors];
+uint8_t xstore_consumer_fc[kMaxTensors];
 int16_t skip_end_plus1[kMaxTensors];   // RESHAPE/TRANSPOSE output -> chain end
 int16_t merge_end_plus1[kMaxTensors];  // BATCH_MATMUL output -> chain end
 uint8_t merge_to_x_ok[kMaxTensors];    // MergeToXStoreCandidate, by merge_end
@@ -92,6 +96,7 @@ int32_t row_source_index[gplan::kMaxRowSourceRows];
 int row_source_tensor = -1;
 int ystore_tensor = -1;
 int xstore_tensor = -1;
+bool xstore_compacted = false;
 NpuFcJob xstore_job;                   // to compute it again (fallback)
 int xcopy_tensor = -1;                 // SetXCopy
 int xcopy_rows = 0;
@@ -190,6 +195,10 @@ void Reset() {
   memset(ystore_ok, 0, sizeof(ystore_ok));
   memset(ystore_keep_ok, 0, sizeof(ystore_keep_ok));
   memset(xstore_ok, 0, sizeof(xstore_ok));
+  memset(xstore_compact_ok, 0, sizeof(xstore_compact_ok));
+  memset(xstore_zero, 0, sizeof(xstore_zero));
+  memset(xstore_next_fc_plus1, 0, sizeof(xstore_next_fc_plus1));
+  memset(xstore_consumer_fc, 0, sizeof(xstore_consumer_fc));
   memset(skip_end_plus1, 0, sizeof(skip_end_plus1));
   memset(merge_end_plus1, 0, sizeof(merge_end_plus1));
   memset(merge_to_x_ok, 0, sizeof(merge_to_x_ok));
@@ -209,11 +218,13 @@ void Reset() {
   row_source_tensor = -1;
   ystore_tensor = -1;
   xstore_tensor = -1;
+  xstore_compacted = false;
   xcopy_tensor = -1;
   rescopy_tensor = -1;
   n_fc_cands = 0;
 #if NPU_ENABLE
   npu_wcomp_reset();
+  npu_outer_reset();
 #endif
   fastnode::Reset();
 }
@@ -770,6 +781,19 @@ void Finalize(TfLiteContext* context) {
     }
   }
 
+  auto weights_zp_zero = [&](int w) -> bool {
+    if (!is_const(w) || !is_int8(w)) return false;
+    const auto* q = graph->tensors()->Get(w)->quantization();
+    if (q == nullptr || q->zero_point() == nullptr ||
+        q->zero_point()->size() == 0) {
+      return false;
+    }
+    for (uint32_t i = 0; i < q->zero_point()->size(); ++i) {
+      if (q->zero_point()->Get(i) != 0) return false;
+    }
+    return true;
+  };
+
   // ---- FULLY_CONNECTED -> FULLY_CONNECTED kept in the NPU ------------------
   // The output t of FULLY_CONNECTED node n is the input (x) of node n + 1, a
   // FULLY_CONNECTED, and nothing else reads it; every row of both outputs is
@@ -808,6 +832,21 @@ void Finalize(TfLiteContext* context) {
             : static_cast<int>((needed[y] + last_y - 1) / last_y);
     if (rows_t < 1 || rows_t != rows_y) continue;
     xstore_ok[t] = 1;
+    const auto* qt = graph->tensors()->Get(t)->quantization();
+    if (qt != nullptr && qt->zero_point() != nullptr &&
+        qt->zero_point()->size() == 1) {
+      const int64_t zp = qt->zero_point()->Get(0);
+      if (zp >= -128 && zp <= 127 && last_t <= NPU_FC_MAX_ACCUM &&
+          (last_t & 3) == 0 &&
+          ((last_t + NPU_FC_MAX_OUTC - 1) / NPU_FC_MAX_OUTC) >= 4 &&
+          last_y >= 4 && last_y <= NPU_FC_MAX_OUTC && (last_y & 3) == 0 &&
+          weights_zp_zero(fc2->inputs()->Get(1))) {
+        xstore_compact_ok[t] = 1;
+        xstore_zero[t] = static_cast<int8_t>(zp);
+        xstore_next_fc_plus1[t] = static_cast<int16_t>(y + 1);
+        xstore_consumer_fc[y] = 1;
+      }
+    }
   }
 
   // ---- LayerNorm outputs Y whose live consumers all read XCopy / ResCopy ----
@@ -817,18 +856,6 @@ void Finalize(TfLiteContext* context) {
     for (uint32_t i = 0; i < op->outputs()->size(); ++i) {
       const int t = op->outputs()->Get(i);
       if (!InRange(t) || dead[t] == 0) return false;
-    }
-    return true;
-  };
-  auto weights_zp_zero = [&](int w) -> bool {
-    if (!is_const(w) || !is_int8(w)) return false;
-    const auto* q = graph->tensors()->Get(w)->quantization();
-    if (q == nullptr || q->zero_point() == nullptr ||
-        q->zero_point()->size() == 0) {
-      return false;
-    }
-    for (uint32_t i = 0; i < q->zero_point()->size(); ++i) {
-      if (q->zero_point()->Get(i) != 0) return false;
     }
     return true;
   };
@@ -1095,6 +1122,8 @@ void Finalize(TfLiteContext* context) {
 #if NPU_ENABLE && NPU_REV >= 17
   {
     npu_wcomp_reset();
+    npu_outer_reset();
+    uint32_t pool_used = 0;
     struct Slice {
       const int8_t* ptr;
       uint32_t bytes;
@@ -1121,6 +1150,57 @@ void Finalize(TfLiteContext* context) {
           ((uintptr_t)c.filter & 3u) != 0) {
         continue;
       }
+#if NPU_REV >= 18
+      if (xstore_consumer_fc[c.out_tensor] != 0 &&
+          c.out_depth <= NPU_FC_MAX_OUTC) {
+        const uint32_t aligned_used = (pool_used + 127u) & ~127u;
+        const uint32_t wt_words =
+            static_cast<uint32_t>(c.out_depth * c.accum_depth) >> 2;
+        if (aligned_used + wt_words <= kWcompPoolWords) {
+          uint32_t* dst_w = wcomp_pool + aligned_used;
+          const int od = c.out_depth;
+          const int ad = c.accum_depth;
+          const int od_w = od >> 2;
+          // 32x32 byte 2D tiling (1 KB src + 1 KB dst per tile) eliminates
+          // D-cache set thrashing on both 2048-B src rows and 512-B dst rows.
+          for (int oc0 = 0; oc0 < od; oc0 += 32) {
+            const int oc_lim = (oc0 + 32 < od) ? (oc0 + 32) : od;
+            for (int d0 = 0; d0 < ad; d0 += 32) {
+              const int d_lim = (d0 + 32 < ad) ? (d0 + 32) : ad;
+              for (int oc = oc0; oc < oc_lim; oc += 4) {
+                for (int d = d0; d < d_lim; d += 4) {
+                  const uint32_t r0 =
+                      *reinterpret_cast<const uint32_t*>(c.filter + (oc + 0) * ad + d);
+                  const uint32_t r1 =
+                      *reinterpret_cast<const uint32_t*>(c.filter + (oc + 1) * ad + d);
+                  const uint32_t r2 =
+                      *reinterpret_cast<const uint32_t*>(c.filter + (oc + 2) * ad + d);
+                  const uint32_t r3 =
+                      *reinterpret_cast<const uint32_t*>(c.filter + (oc + 3) * ad + d);
+                  dst_w[(d + 0) * od_w + (oc >> 2)] =
+                      (r0 & 0xFFu) | ((r1 & 0xFFu) << 8) | ((r2 & 0xFFu) << 16) |
+                      ((r3 & 0xFFu) << 24);
+                  dst_w[(d + 1) * od_w + (oc >> 2)] =
+                      ((r0 >> 8) & 0xFFu) | (((r1 >> 8) & 0xFFu) << 8) |
+                      (((r2 >> 8) & 0xFFu) << 16) | (((r3 >> 8) & 0xFFu) << 24);
+                  dst_w[(d + 2) * od_w + (oc >> 2)] =
+                      ((r0 >> 16) & 0xFFu) | (((r1 >> 16) & 0xFFu) << 8) |
+                      (((r2 >> 16) & 0xFFu) << 16) | (((r3 >> 16) & 0xFFu) << 24);
+                  dst_w[(d + 3) * od_w + (oc >> 2)] =
+                      (r0 >> 24) | ((r1 >> 24) << 8) | ((r2 >> 24) << 16) |
+                      ((r3 >> 24) << 24);
+                }
+              }
+            }
+          }
+          if (npu_outer_add(c.filter, od, ad,
+                            reinterpret_cast<const int8_t*>(dst_w))) {
+            pool_used = aligned_used + wt_words;
+            continue;
+          }
+        }
+      }
+#endif
       const Split& sp = split_role[c.out_tensor];
       const bool has_split =
           sp.end_plus1 > 0 &&
@@ -1154,6 +1234,7 @@ void Finalize(TfLiteContext* context) {
         }
       }
     }
+    int encoded = 0;
     if (n_slices > 0) {
       uint32_t hist[256] = {};
       for (int i = 0; i < n_slices; ++i) {
@@ -1174,17 +1255,16 @@ void Finalize(TfLiteContext* context) {
       for (int i = 0; i < 75; ++i) {
         npu_vec_write(NPU_VEC_WCOMP, static_cast<uint32_t>(i), hw_words[i]);
       }
-      uint32_t pool_used = 0;
-      int encoded = 0;
       for (int i = 0; i < n_slices; ++i) {
 #ifdef NPU_WCOMP_MAX_SLICES
         if (encoded >= (NPU_WCOMP_MAX_SLICES)) break;
 #endif
         if (pool_used >= kWcompPoolWords) break;
+        const uint32_t raw_words = slices[i].bytes >> 2;
         const uint32_t beats = npu_wcomp_encode_slice(
-            slices[i].ptr, slices[i].bytes, pack_lut, wcomp_pool + pool_used,
-            kWcompPoolWords - pool_used);
-        if (beats > 0 && beats < (slices[i].bytes >> 2)) {
+            slices[i].ptr, slices[i].bytes, pack_lut,
+            wcomp_pool + pool_used, kWcompPoolWords - pool_used);
+        if (beats > 0 && beats < raw_words) {
           if (npu_wcomp_add(slices[i].ptr, slices[i].bytes,
                             wcomp_pool + pool_used, beats)) {
             pool_used += beats;
@@ -1193,10 +1273,12 @@ void Finalize(TfLiteContext* context) {
         }
       }
       if (encoded > 0) {
-        npu_clean_range_force(wcomp_pool,
-                              static_cast<size_t>(pool_used) * sizeof(uint32_t));
         *npu_wcomp_enabled() = true;
       }
+    }
+    if (pool_used > 0) {
+      npu_clean_range_force(wcomp_pool,
+                            static_cast<size_t>(pool_used) * sizeof(uint32_t));
     }
   }
 #endif
@@ -1527,17 +1609,47 @@ bool XStoreCandidate(TfLiteContext* context, int fc_output) {
   if (!finalized) Finalize(context);
   return usable && InRange(fc_output) && xstore_ok[fc_output] != 0;
 }
-void SetXStore(int tensor, const NpuFcJob& job) {
+bool XStoreCompactInfo(TfLiteContext* context, int fc_output,
+                       int8_t* zero_val) {
+  if (!finalized) Finalize(context);
+  if (!usable || !InRange(fc_output) || xstore_compact_ok[fc_output] == 0) {
+    return false;
+  }
+#if NPU_ENABLE && NPU_REV >= 18
+  const int next_y = xstore_next_fc_plus1[fc_output] - 1;
+  if (!InRange(next_y)) return false;
+  bool has_wt = false;
+  for (int i = 0; i < n_fc_cands; ++i) {
+    if (fc_cands[i].out_tensor == next_y) {
+      has_wt = npu_outer_lookup(fc_cands[i].filter, fc_cands[i].out_depth,
+                                fc_cands[i].accum_depth) != nullptr;
+      break;
+    }
+  }
+  if (!has_wt) return false;
+  if (zero_val != nullptr) *zero_val = xstore_zero[fc_output];
+  return true;
+#else
+  (void)zero_val;
+  return false;
+#endif
+}
+void SetXStore(int tensor, const NpuFcJob& job, bool compacted) {
   xstore_tensor = tensor;
   xstore_job = job;
+  xstore_compacted = compacted;
 }
 int XStoreTensor() { return xstore_tensor; }
+bool XStoreCompacted() { return xstore_tensor >= 0 && xstore_compacted; }
 void XStoreShape(int* rows, int* cols) {
   *rows = xstore_job.rows;
   *cols = xstore_job.out_depth;
 }
 void ConsumeXStore(int tensor) {
-  if (xstore_tensor == tensor) xstore_tensor = -1;
+  if (xstore_tensor == tensor) {
+    xstore_tensor = -1;
+    xstore_compacted = false;
+  }
 }
 
 void SetXCopy(int tensor, int rows, int cols, int base) {
@@ -1649,6 +1761,7 @@ void FlushYStore(int tensor, const TfLiteEvalTensor* eval) {
 void FlushXStore(int tensor, const TfLiteEvalTensor* eval) {
   if (tensor < 0 || tensor != xstore_tensor) return;
   xstore_tensor = -1;
+  xstore_compacted = false;
 #if NPU_ENABLE
   NpuFcJob job = xstore_job;
   job.output = eval->data.int8;

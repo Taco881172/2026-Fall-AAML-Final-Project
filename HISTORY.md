@@ -49,11 +49,12 @@ Every step was measured on the board.
 | 38   | `472623e` | 100 MHz CPU timing, NPU contiguous write-back (`y_contig`), DDR promises | 100 MHz | 8.69 M  | 86.9 ms   |
 | 39   | `e876996` | 105 MHz CPU timing: radix-4 shifter, native DSP48E1 mul, early D-cache addr | 105 MHz | 8.70 M | 82.9 ms |
 | 40   | `2785164` | NPU rev 16: 2-tok/cyc FC drain, on-chip LN/Emb/P·V->X/CSREQ loops      | 105 MHz | 8.04 M  | 76.6 ms   |
-| 41   | `HEAD`    | NPU rev 17: 4-lane Huffman weight stream decoder (`.noinit`) + Emb `[PAD]` batching | 105 MHz | 8.03 M | 76.5 ms |
+| 41   | `99d6797` | NPU rev 17: 4-lane Huffman weight stream decoder (`.noinit`) + Emb `[PAD]` batching | 105 MHz | 8.03 M | 76.5 ms |
+| 42   | `HEAD`    | NPU rev 18: FFN2 dynamic zero skipping (outer product), 4-lane LayerNorm tail | 95 MHz | 6.70 M | 70.5 ms |
 
 ## Final
 
-The submitted build has no tracer: **8.03 M cycles mean (8.01 M steady-state), 76 ms** on every public sample at 105 MHz (**382 ms** / `40,156,195` cycles for the 5 samples).
+The submitted build has no tracer: **6.70 M cycles mean, 65–74 ms** per public sample at 95 MHz (**352 ms** / `33,509,712` cycles for the 5 samples). The time now depends on the input: the FFN down-projection skips the intermediate channels that are zero for every token.
 
 ## Notes
 
@@ -64,7 +65,7 @@ The submitted build has no tracer: **8.03 M cycles mean (8.01 M steady-state), 7
 - Step 29 alone fails timing (WNS -0.127 ns). Step 30 fixes it and uses the `Performance_NetDelay_high` strategy.
 - Steps 28 to 32 were built with an implementation strategy set in `build_SoC.tcl`. That file may not be changed, so step 33 puts the template file back. With it the step 32 design fails timing at 85 MHz (WNS -0.231 ns) and at 80 MHz (-0.208 ns), on the D-cache: address select, index mux, tag read, compare, write enables, all in one cycle. Step 33 keeps the index in registers, loaded one cycle ahead, and frees 4 k LUTs (divider): WNS +0.155 ns at 85 MHz.
 - Step 34: 90 MHz, WNS +0.088 ns. A D-cache miss costs two cycles more.
-- Steps 33 to 41: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace` through `33_105mhz_rev17_wcomp.trace`).
+- Steps 33 to 42: board, mean of the 5 samples, no tracer. Every node output on the board equals the host reference (`Platform/tools/profiles/25_90mhz.trace` through `34_95mhz_rev18_sparse.trace`).
 - Step 35: 14 residual loads and 14 write-backs less per inference (-0.40 M cycles in the SoC simulation). 95 MHz: WNS +0.041 ns.
 - Step 36: NPU rev 13 builds a 256-entry squared-difference table per row and sums variance during Y-store write-back (`FLAGS.tbl`), and `PlanFinished` assembles 10-node LayerNorm groups at `Prepare` (`470 ms` / 5 samples on board, `27_95mhz_rev13.trace`).
 - Step 37: Extends `LnGroup` to all 17/17 LayerNorms (including non-Y-store embedding and post-residual LayerNorms), routes partial-row (`[CLS]`) FC/LN and uniform-attention `V` column-sum directly through the NPU, aliases `STRIDED_SLICE`, and fast-skips dead/absorbed nodes in `InvokeSubgraph` (`465 ms` / 5 samples on board, `28_95mhz_step4.trace`).
@@ -72,4 +73,5 @@ The submitted build has no tracer: **8.03 M cycles mean (8.01 M steady-state), 7
 - Step 39: Closes 105 MHz at WNS +0.054 ns, WHS +0.012 ns, WPWS +0.206 ns (`414 ms` / 5 samples on board, `83 ms` on sample 0 and `82 ms` on samples 1–4, `31_105mhz_final.trace`).
 - Step 40: NPU rev 16 eliminates DDR write-backs across all 16 full-width LayerNorms, drains 2 tokens/cycle on non-flat `OP_FC` (`u_rq5` + parity-swizzled `ymem` + dual-bank `rowmax`/`rowcnt`), writes multi-head `P·V` directly to `X store` (`CFG_XW_BASE = 128`) for `AttnOut + ResAdd`, accumulates gathered embeddings on-chip (`CFG_EW_RBASE`) into `Emb-LN`, and requantizes uniform-attention `BMM` column sums on-chip (`OP_CSREQ`). Closes 105 MHz at WNS +0.140 ns, WHS +0.007 ns, WPWS +0.206 ns (`382 ms` / 5 samples on board, `77 ms` on sample 0 and `76 ms` on samples 1–4, `32_105mhz_rev16.trace`).
 - Step 41: NPU rev 17 adds a lossless 4-lane parallel Canonical Huffman FC weight stream decoder (`FLAGS.wcomp`, `VEC 10`) fed from a runtime-encoded `.noinit (NOLOAD)` DDR3 weight pool (0 extra bytes in `main.bin`, cutting DDR3 reads by 2.60 M AXI beats / 10.39 MB per inference), merges transposed `K` projections into a single `OUTC=512` `FLAGS.flat` pass, preloads `other` via `OP_YLOAD` and batches adjacent equal-token (`[PAD]`) rows via `NPU_VEC_COL` + `CFG_EW_RBASE` in gathered Embedding `ADD` (-35.6 k cycles/sample), and regenerates `hot_text.ld`. Closes 105 MHz at WNS +0.002 ns, WHS +0.006 ns, WPWS +0.206 ns (`382 ms` / `40,156,195` cycles for 5 samples on board, `76 ms` on all 5 samples `0..4`, `33_105mhz_rev17_wcomp.trace`).
-- Total: about 810 s to 76.5 ms (76.3 ms steady-state), about 10,600 times faster.
+- Step 42: NPU rev 18. While the FFN up-projection writes its output, the NPU records the intermediate channels that are non-zero for at least one token; the down-projection then reads only those weight rows (transposed at `Prepare`) and accumulates outer products, two tokens per cycle in the drain (`S_OUTER`, `FLAGS.outer`). The LayerNorm tail runs four elements per cycle on DSP48E1s borrowed from 10 MAC pairs. Co-simulation: NPU node cycles for the 5 samples 36.18 M -> 28.54 M, AXI reads 26.33 M -> 20.80 M beats. The design uses 58.1 k LUT and every slice; 105 MHz fails (WNS -1.505 ns, almost all on paths with 0 to 2 logic levels, i.e. routing), so the clock goes down to 95 MHz (WNS +0.175 ns). Board: 352 ms / `33,509,712` cycles for 5 samples (samples 0 to 4: 69, 65, 70, 72 and 74 ms), `34_95mhz_rev18_sparse.trace`.
+- Total: about 810 s to 70.5 ms, about 11,500 times faster.

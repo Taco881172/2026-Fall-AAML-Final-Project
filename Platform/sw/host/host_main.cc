@@ -270,7 +270,7 @@ int NpuFcSelfTest(int count) {
   const int kGuard = 96;
   int fail = 0;
   for (int t = 0; t < count && fail < 5; ++t) {
-    static const int kAccum[] = {4, 8, 12, 64, 124, 128, 256, 508, 512};
+    static const int kAccum[] = {4, 8, 12, 36, 64, 72, 124, 128, 256, 508, 512};
     NpuFcJob j;
     j.rows = (Rng() & 7u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
     j.accum_depth = kAccum[Rng() % (sizeof(kAccum) / sizeof(kAccum[0]))];
@@ -281,8 +281,8 @@ int NpuFcSelfTest(int count) {
     if (SmallJobs()) {
       bool wide;
       j.rows = SmallRows(&wide);
-      static const int kSmallAccum[] = {4, 8, 12, 64};
-      j.accum_depth = kSmallAccum[Rng() % (wide ? 4u : 3u)];
+      static const int kSmallAccum[] = {4, 8, 12, 36, 64, 72};
+      j.accum_depth = kSmallAccum[Rng() % (wide ? 6u : 4u)];
       j.out_depth = 4 * (1 + (int)(Rng() % (wide ? 6u : 3u)));
     } else if (t == 0) {  // the largest shape the model uses, 2048-byte rows
       j.rows = 125;
@@ -356,7 +356,8 @@ int NpuFcSelfTest(int count) {
         const uint32_t beats = npu_wcomp_encode_slice(
             sp, sb, pack_lut, pool_wc + wc_used,
             (uint32_t)(sizeof(pool_wc) / sizeof(pool_wc[0])) - wc_used);
-        if (beats > 0 && npu_wcomp_add(sp, sb, pool_wc + wc_used, beats)) {
+        if (beats > 0 &&
+            npu_wcomp_add(sp, sb, pool_wc + wc_used, beats)) {
           wc_used += beats;
         }
       };
@@ -785,6 +786,235 @@ int NpuFcSelfTest(int count) {
     }
 #endif  // NPU_REV >= 2
   }
+#if NPU_REV >= 18
+  // rev 18: FFN1 active-channel compaction (compact_x) + FFN2 outer-product
+  // zero-channel skipping (f_outer), covering K == 0, K % 4 != 0, K <= 1024,
+  // 1024 < K <= 1536, and K > 1536 (overflow fallback), with npu_fc_run and
+  // npu_fc_run_resadd.
+  if (fail == 0) {
+    alignas(32) static int8_t outer_x[125 * 512];
+    alignas(32) static int8_t outer_w1[2048 * 512];
+    alignas(32) static int32_t outer_b1[2048];
+    alignas(32) static int8_t outer_h[125 * 2048];
+    alignas(32) static int8_t outer_w2[512 * 2048];
+    alignas(32) static int8_t outer_wt2[2048 * 512];
+    alignas(32) static int32_t outer_b2[512];
+    alignas(32) static int8_t outer_res[125 * 512];
+    alignas(32) static int32_t outer_ty[256];
+    alignas(32) static int32_t outer_tr[256];
+    static int8_t outer_want[125 * 512];
+    static int8_t outer_want_z[125 * 512];
+    static int32_t outer_want_rs[125];
+    static int32_t outer_rs[125];
+    static const int kRowsTab[8] = {1, 2, 17, 64, 125, 124, 125, 125};
+    static const int kOut1Tab[8] = {1540, 2048, 2048, 1800, 2048, 2048, 2048, 2048};
+    static const int kOut2Tab[8] = {512, 260, 512, 388, 512, 132, 512, 512};
+    // Thresholds controlling active channel fraction (~0%, tiny, ~35%, ~62%, ~90%)
+    static const int kTargetActive[8] = {0, 3, 7, 500, 1024, 1325, 1536, 1900};
+
+    npu_wcomp_reset();
+    for (int oc = 0; oc < 8 && fail < 5; ++oc) {
+      npu_outer_reset();
+      // NPU_SELFTEST_SMALL (netlist replay, where a simulated cycle is slow):
+      // only the cases with K tiny, ~35 % and > 1536 (overflow fallback),
+      // with d_mid kept (the overflow needs it) but few rows, a short x row
+      // and a narrow output. (K == 1536 exactly, case 6, runs in the full
+      // co-simulation self-test.)
+      if (SmallJobs() && oc != 1 && oc != 2 && oc != 5) continue;
+      const int rows = SmallJobs() && kRowsTab[oc] > 3 ? 3 : kRowsTab[oc];
+      const int d_in = SmallJobs() ? 4 * (1 + (int)(Rng() % 4u))
+                                   : 4 * (1 + (int)(Rng() % 128u));
+      const int d_mid = kOut1Tab[oc];
+      const int d_out = SmallJobs() && kOut2Tab[oc] > 36 ? 36 : kOut2Tab[oc];
+      const int8_t zval = (oc == 1) ? 0 : (oc == 2 ? 42 : -128);
+
+      for (int i = 0; i < rows * d_in; ++i) outer_x[i] = (int8_t)Rng();
+      for (int i = 0; i < d_mid * d_in; ++i) {
+        outer_w1[i] = (int8_t)((int32_t)(Rng() & 15u) - 8);
+      }
+      npu_wcomp_reset();
+      if ((oc & 1) == 1) {
+        alignas(32) static uint32_t outer_wc_pool[512 * 1024];
+        uint32_t hist[256] = {};
+        const uint32_t total_b = (uint32_t)(d_mid * d_in);
+        for (uint32_t i = 0; i < total_b; ++i) ++hist[(uint8_t)outer_w1[i]];
+        uint32_t hw_words[75];
+        uint16_t pack_lut[256];
+        npu_wcomp_build_codebook(hist, hw_words, pack_lut);
+        for (int i = 0; i < 75; ++i) {
+          npu_vec_write(NPU_VEC_WCOMP, (uint32_t)i, hw_words[i]);
+        }
+        uint32_t used = 0;
+        for (int c0 = 0; c0 < d_mid; c0 += NPU_FC_MAX_OUTC) {
+          const int outc = d_mid - c0 < NPU_FC_MAX_OUTC ? d_mid - c0 : NPU_FC_MAX_OUTC;
+          const uint32_t sb = (uint32_t)(outc * d_in);
+          const uint32_t beats = npu_wcomp_encode_slice(
+              outer_w1 + (size_t)c0 * d_in, sb, pack_lut,
+              outer_wc_pool + used,
+              (uint32_t)(sizeof(outer_wc_pool) / sizeof(outer_wc_pool[0])) - used);
+          if (beats > 0 && beats < (sb >> 2) &&
+              npu_wcomp_add(outer_w1 + (size_t)c0 * d_in, sb,
+                            outer_wc_pool + used, beats)) {
+            used += beats;
+          }
+        }
+        if (used > 0) {
+          npu_clean_range_force(outer_wc_pool, (size_t)used * sizeof(uint32_t));
+          *npu_wcomp_enabled() = true;
+        }
+      }
+      // Control active channels via bias of layer 1 + activation clamp at zval.
+      // Case 6 tests K=1536 in S_OUTER (block 0 <= 368, blocks 1..3 dense);
+      // Case 7 tests b=0 early dense switch (>368 in block 0);
+      // Case 5 tests b=3 act_overflow fallback (block 0 sparse, blocks 1..3 all active -> >1536).
+      const int target_k = kTargetActive[oc];
+      for (int c = 0; c < d_mid; ++c) {
+        bool keep = (c * target_k) / d_mid != ((c + 1) * target_k) / d_mid;
+        if (oc == 5) {
+          keep = (c < 512) ? (c < 200) : (c < 1900);  // 200 + 1388 = 1588 > 1536 (b=3 overflow)
+        } else if (oc == 6) {
+          keep = (c < 512) ? (c < 360) : (c < 512 + 1176);  // 360 + 1176 = 1536 in S_OUTER
+        }
+        outer_b1[c] = keep ? 50000 : -500000;
+      }
+
+      NpuFcJob j1;
+      j1.input = outer_x;
+      j1.filter = outer_w1;
+      j1.bias = outer_b1;
+      j1.output = outer_h;
+      j1.rows = rows;
+      j1.accum_depth = d_in;
+      j1.out_depth = d_mid;
+      j1.input_offset = (int32_t)(Rng() % 257u) - 128;
+      j1.output_multiplier = 0x40000000;
+      j1.output_shift = -8;
+      j1.output_offset = zval;
+      j1.activation_min = zval;
+      j1.activation_max = 127;
+
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < d_mid; ++c) {
+          int32_t acc = outer_b1[c];
+          for (int d = 0; d < d_in; ++d) {
+            acc += outer_w1[c * d_in + d] *
+                   (outer_x[r * d_in + d] + j1.input_offset);
+          }
+          acc = tflite::MultiplyByQuantizedMultiplier(
+              acc, j1.output_multiplier, j1.output_shift);
+          acc += j1.output_offset;
+          if (acc < j1.activation_min) acc = j1.activation_min;
+          if (acc > j1.activation_max) acc = j1.activation_max;
+          outer_h[r * d_mid + c] = (int8_t)acc;
+        }
+      }
+
+      for (int c = 0; c < d_out; ++c) {
+        outer_b2[c] = (int32_t)(Rng() % 200001u) - 100000;
+        for (int d = 0; d < d_mid; ++d) {
+          const int8_t wv = (int8_t)Rng();
+          outer_w2[c * d_mid + d] = wv;
+          outer_wt2[d * d_out + c] = wv;
+        }
+      }
+      npu_clean_range_force(outer_wt2, (size_t)(d_mid * d_out));
+      npu_outer_add(outer_w2, d_out, d_mid, outer_wt2);
+
+      int8_t* y_out = pool_y + kGuard;
+      NpuFcJob j2;
+      j2.input = nullptr;
+      j2.filter = outer_w2;
+      j2.bias = (oc & 1) ? outer_b2 : nullptr;
+      j2.output = y_out;
+      j2.rows = rows;
+      j2.accum_depth = d_mid;
+      j2.out_depth = d_out;
+      j2.input_offset = -(int32_t)zval;
+      j2.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      j2.output_shift = -(int)(Rng() % 12u);
+      j2.output_offset = (int32_t)(Rng() % 256u) - 128;
+      j2.activation_min = -128;
+      j2.activation_max = 127;
+
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < d_out; ++c) {
+          int32_t acc = j2.bias ? j2.bias[c] : 0;
+          for (int d = 0; d < d_mid; ++d) {
+            acc += outer_w2[c * d_mid + d] *
+                   (outer_h[r * d_mid + d] + j2.input_offset);
+          }
+          acc = tflite::MultiplyByQuantizedMultiplier(
+              acc, j2.output_multiplier, j2.output_shift);
+          acc += j2.output_offset;
+          if (acc < -128) acc = -128;
+          if (acc > 127) acc = 127;
+          outer_want[r * d_out + c] = (int8_t)acc;
+        }
+      }
+
+      // 1) Test compact_x -> npu_fc_run(f_outer)
+      memset(pool_y, 0x5A, sizeof(pool_y));
+      const bool did_c1 = npu_fc_run_to_x(j1, /*x_in_store=*/false,
+                                          /*compact_x=*/true, zval);
+      j2.x_compacted = did_c1;
+      npu_fc_run(j2, /*keep_y=*/false, /*x_in_store=*/true);
+      if (memcmp(y_out, outer_want, (size_t)(rows * d_out)) != 0) {
+        ++fail;
+        int idx = 0;
+        while (idx < rows * d_out && y_out[idx] == outer_want[idx]) ++idx;
+        printf("selftest-fc FAIL (outer fc_run): case=%d rows=%d mid=%d out=%d "
+               "compacted=%d idx=%d want=%d got=%d\n",
+               oc, rows, d_mid, d_out, (int)did_c1, idx,
+               (int)outer_want[idx], (int)y_out[idx]);
+      }
+
+      // 2) Test compact_x -> npu_fc_run_resadd(f_outer)
+      for (int i = 0; i < rows * d_out; ++i) outer_res[i] = (int8_t)Rng();
+      for (int i = 0; i < 256; ++i) {
+        outer_ty[i] = (int32_t)(Rng() % 65536u) - 32768;
+        outer_tr[i] = (int32_t)(Rng() % 65536u) - 32768;
+      }
+      NpuStage add_s;
+      add_s.multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      add_s.shift = -(int)(Rng() % 12u);
+      add_s.output_offset = (int32_t)(Rng() % 256u) - 128;
+      add_s.activation_min = -128;
+      add_s.activation_max = 127;
+      add_s.off_a = add_s.off_b = 0;
+      for (int r = 0; r < rows; ++r) {
+        outer_want_rs[r] = 0;
+        for (int c = 0; c < d_out; ++c) {
+          const int i = r * d_out + c;
+          int32_t v = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                          outer_ty[(uint8_t)outer_want[i]] +
+                              outer_tr[(uint8_t)outer_res[i]],
+                          add_s.multiplier, add_s.shift) +
+                      add_s.output_offset;
+          if (v < -128) v = -128;
+          if (v > 127) v = 127;
+          outer_want_z[i] = (int8_t)v;
+          outer_want_rs[r] += v;
+        }
+      }
+      memset(pool_y, 0x5A, sizeof(pool_y));
+      const bool did_c2 = npu_fc_run_to_x(j1, /*x_in_store=*/false,
+                                          /*compact_x=*/true, zval);
+      j2.x_compacted = did_c2;
+      npu_fc_run_resadd(j2, /*x_in_store=*/true, outer_res, outer_ty, outer_tr,
+                        add_s, y_out, /*sums_only=*/false,
+                        /*res_in_store=*/false);
+      npu_read_rowsums(rows, outer_rs);
+      if (memcmp(y_out, outer_want_z, (size_t)(rows * d_out)) != 0 ||
+          memcmp(outer_rs, outer_want_rs, sizeof(int32_t) * rows) != 0) {
+        ++fail;
+        printf("selftest-fc FAIL (outer resadd): case=%d rows=%d mid=%d out=%d "
+               "compacted=%d\n",
+               oc, rows, d_mid, d_out, (int)did_c2);
+      }
+    }
+    npu_outer_reset();
+  }
+#endif
 #if NPU_REV >= 17
   npu_wcomp_reset();
 #endif
