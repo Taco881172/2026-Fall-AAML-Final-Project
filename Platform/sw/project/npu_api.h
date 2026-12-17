@@ -80,6 +80,10 @@
 // one without its A registers. npu_requant now keeps those registers out of the
 // DSPs; tools/netlist_replay/run.sh checks the synthesized netlist against the
 // RTL before a bitstream goes to the board.
+// rev 19：Huffman 權重壓縮關閉（硬體解碼器已移除；它不省 cycle）
+#ifndef NPU_WCOMP_ENABLE
+#define NPU_WCOMP_ENABLE 0
+#endif
 #ifndef NPU_REV
 #define NPU_REV 18
 #endif

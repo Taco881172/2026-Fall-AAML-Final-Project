@@ -8,13 +8,13 @@ Measured on the board (`make prog && make run`, key `t`).
 
 | Item    | Value                                                 |
 |---------|-------------------------------------------------------|
-| Clock   | 95 MHz                                                |
-| Latency | **65–74 ms** per sample, input-dependent (6.70 M cycles mean, 70.5 ms) |
-| Tests   | 5 / 5 PASS, **352 ms** (`33,509,712` cycles) for the 5 samples |
-| Timing  | WNS +0.175 ns, WHS +0.009 ns, WPWS +0.206 ns          |
-| Area    | 58.1 k LUT, 52.6 k FF, 135 BRAM, 240 DSP              |
+| Clock   | 100 MHz                                               |
+| Latency | **62–70 ms** per sample, input-dependent (6.68 M cycles mean, 66.8 ms) |
+| Tests   | 5 / 5 PASS, **333 ms** (`33,382,005` cycles) for the 5 samples |
+| Timing  | WNS +0.112 ns, WHS +0.006 ns, WPWS +0.206 ns          |
+| Area    | 55.4 k LUT, 52.3 k FF, 135 BRAM, 240 DSP              |
 
-Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 11,500 times faster.
+Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 12,100 times faster.
 
 ## Run
 
@@ -28,7 +28,7 @@ make run    # then press t
 
 **NPU** (`Platform/hw/srcs/NPU.v`, `npu_fc.v`)
 
-- Matrix engine for FULLY_CONNECTED and BATCH_MATMUL. 125 MAC lanes, one per token. Four weights per cycle, lossless 4-lane parallel Canonical Huffman weight stream decoder (`FLAGS.wcomp`, `VEC 10` codebook, 2-word-prefill 16-entry request FIFO, 2-stage shared 32-to-96 refill shifter, monotonic thermometer length decode, and 3-entry output skid FIFO, cutting DDR3 weight reads by ~10.4 MB / 2.60 M AXI beats per inference), two-token-per-cycle output drain (`u_rq5` reuse with parity-swizzled `ymem` and dual-bank `rowmax`/`rowcnt`), and on-chip uniform-attention `V` column-sum requantization (`OP_CSREQ`).
+- Matrix engine for FULLY_CONNECTED and BATCH_MATMUL. 125 MAC lanes, one per token. Four weights per cycle (the 4-lane Canonical Huffman weight stream decoder of step 41 is switched off since step 43: `WCOMP_EN = 0` in `npu_fc.v`, `NPU_WCOMP_ENABLE 0` in `npu_api.h`; it did not save cycles, because the MAC array takes four weights per cycle, the same as the AXI bus, and it cost about 3 k LUTs), two-token-per-cycle output drain (`u_rq5` reuse with parity-swizzled `ymem` and dual-bank `rowmax`/`rowcnt`), and on-chip uniform-attention `V` column-sum requantization (`OP_CSREQ`).
 - FFN down-projection with dynamic zero skipping (`S_OUTER`, `FLAGS.outer`): while the FFN up-projection writes its output, the NPU records which intermediate channels hold a non-zero value (anything other than the zero point) for at least one token (`act_idx_mem`). The down-projection then reads only the weight rows of those channels (transposed at `Prepare`) and accumulates outer products, falling back to the dense order when too many channels are active. The result is exact for any input.
 - LayerNorm tail four elements per cycle (`f_4x`), with the requantization time-shared on 10 MAC pairs' DSP48E1s (`npu_mac_pair_shared`).
 - Element-wise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE, MEAN, the LayerNorm tail and the attention softmax (two elements per cycle for LayerNorm variance and LayerNorm tail, plus row-base-offset gathered embedding accumulation `CFG_EW_RBASE`).
@@ -69,15 +69,15 @@ Per the course Q&A (`TA_QA` note on `Prepare` documentation), the following prep
 3. **Pre-Assembled Fast-Node & LayerNorm Group Descriptors (`Platform/sw/project/fast_node.cc`, `PlanFinished`)**:
    - At the end of `AllocateTensors()`, assembles reusable NPU job descriptors and runtime guard conditions for all 17 LayerNorm 10-node groups (`GroupRun`) and lightweight LUT/scalar ops (`fastnode::Run`), avoiding first-`Invoke()` setup overhead while checking all runtime preconditions on every `Invoke()`.
 4. **Lossless 4-Lane Canonical Huffman FC Weight Compression (`Platform/sw/project/graph_plan.cc`, `Platform/sw/project/npu_api.h`)**:
-   - (Step 42: the FFN down-projection weights are no longer Huffman-coded; see item 5.) At the end of `AllocateTensors()` (`Finalize()`), inspects all live NPU `FULLY_CONNECTED` weight slices (55 slices, 21.23 MB raw INT8 weights; dead constant-mask Q/K FCs are skipped), builds a single complete max-11-bit (Kraft sum 2048) Canonical Huffman codebook loaded once into NPU `VEC 10` (`NPU_VEC_WCOMP`, 75 words), and losslessly encodes each weight slice into 4 interleaved 32-bit MSB-first streams inside a `20.5 MB` `.noinit (NOLOAD)` DDR3 buffer (adding 0 bytes to `main.bin` and leaving `bert_medium_int8.tflite` completely unmodified). During `Invoke()`, `npu_fc.v` decodes the compressed stream on-chip back into the exact original INT8 weight bytes (`FLAGS.wcomp`).
+   - **Switched off since step 43** (`NPU_WCOMP_ENABLE 0`): no weight is encoded and nothing is written to `VEC 10`. When enabled, at the end of `AllocateTensors()` (`Finalize()`), it inspects all live NPU `FULLY_CONNECTED` weight slices (55 slices, 21.23 MB raw INT8 weights; dead constant-mask Q/K FCs are skipped), builds a single complete max-11-bit (Kraft sum 2048) Canonical Huffman codebook loaded once into NPU `VEC 10` (`NPU_VEC_WCOMP`, 75 words), and losslessly encodes each weight slice into 4 interleaved 32-bit MSB-first streams inside a `20.5 MB` `.noinit (NOLOAD)` DDR3 buffer (adding 0 bytes to `main.bin` and leaving `bert_medium_int8.tflite` completely unmodified). During `Invoke()`, `npu_fc.v` decodes the compressed stream on-chip back into the exact original INT8 weight bytes (`FLAGS.wcomp`).
 
 5. **FFN Down-Projection Weight Transpose (`Platform/sw/project/graph_plan.cc`, `npu_outer_add` in `Platform/sw/project/npu_api.h`)**:
    - At the end of `AllocateTensors()` (`Finalize()`), for every FFN down-projection `FULLY_CONNECTED` whose input comes from the up-projection (weight zero point 0, input zero point known from the graph), copies its constant INT8 weights transposed (`[accum][out]`, 32x32-byte tiles) into the `.noinit` weight pool, so that the NPU can fetch the weight row of each active intermediate channel as one contiguous burst. Which channels are active is decided at run time by the NPU from the actual activations; the transpose itself depends only on the constant weights.
 
 ## Additional Comment
 
-- The clock is **95 MHz** (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`, in 5 MHz steps). The NPU of step 42 fills the device (Slice 99.9 %, BRAM and DSP 100 %), and 100/105 MHz do not close yet.
-- The model (`bert_medium_int8.tflite`) is not changed. The memory layout of the model and the data is not changed. `linker.ld` gets `.sdata`, `.sbss`, `.noinit (NOLOAD)` (for the runtime-populated compressed FC weight pool, adding 0 bytes to `main.bin`), and an include of `hot_text.ld`, which only orders code inside `.text`.
+- The clock is **100 MHz** (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`, in 5 MHz steps). The NPU fills the device (BRAM and DSP 100 %); 105 MHz does not close yet.
+- The model (`bert_medium_int8.tflite`) is not changed. The memory layout of the model and the data is not changed. `linker.ld` gets `.sdata`, `.sbss`, `.noinit (NOLOAD)` (for the weight pool filled at `Prepare`: the transposed FFN down-projection weights, and the Huffman streams when they are enabled; it adds 0 bytes to `main.bin`), and an include of `hot_text.ld`, which only orders code inside `.text`.
 - `Platform/sw/project.mk` is committed: model, profile, 8 MB arena. A clean clone builds as is.
 - The AXI interface is not changed. The block design only adds D-cache coherence ports between the NPU and the CPU.
 - The CPU RTL is changed (caches, pipeline timing, shifter, multiplier, divider).

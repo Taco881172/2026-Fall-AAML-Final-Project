@@ -1235,7 +1235,7 @@ void Finalize(TfLiteContext* context) {
       }
     }
     int encoded = 0;
-    if (n_slices > 0) {
+    if (NPU_WCOMP_ENABLE && n_slices > 0) {
       uint32_t hist[256] = {};
       for (int i = 0; i < n_slices; ++i) {
         const uint32_t* w = reinterpret_cast<const uint32_t*>(slices[i].ptr);

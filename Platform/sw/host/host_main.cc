@@ -336,7 +336,7 @@ int NpuFcSelfTest(int count) {
     j.output = y;
 #if NPU_REV >= 17
     npu_wcomp_reset();
-    if ((t & 1) == 1) {
+    if (NPU_WCOMP_ENABLE && (t & 1) == 1) {
       alignas(32) static uint32_t pool_wc[256 * 1024];
       const uint32_t total_wb = (uint32_t)(j.out_depth * j.accum_depth);
       uint32_t hist[256] = {};
@@ -833,7 +833,7 @@ int NpuFcSelfTest(int count) {
         outer_w1[i] = (int8_t)((int32_t)(Rng() & 15u) - 8);
       }
       npu_wcomp_reset();
-      if ((oc & 1) == 1) {
+      if (NPU_WCOMP_ENABLE && (oc & 1) == 1) {
         alignas(32) static uint32_t outer_wc_pool[512 * 1024];
         uint32_t hist[256] = {};
         const uint32_t total_b = (uint32_t)(d_mid * d_in);

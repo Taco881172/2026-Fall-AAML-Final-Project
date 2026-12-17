@@ -132,7 +132,7 @@ module NPU (
     // ------------------------------------------------------------------
     npu_fc u_fc (
         .clk(clk), .rst_n(rst_n),
-        .cfg_we(NPU_start && is_fc_cfg), .cfg_idx(rs1_i[5:0]), .cfg_data(rs2_i),
+        .cfg_we_i(NPU_start && is_fc_cfg), .cfg_idx_i(rs1_i[5:0]), .cfg_data_i(rs2_i),
         .vec_we(NPU_start && is_vec && !funct7_i[0]), .vec_sel(rs1_i[13:10]),
         .vec_idx(rs1_i[9:0]), .vec_data(rs2_i),
         .rs_idx(rs1_i[6:0]), .rs_data(rs_data),
