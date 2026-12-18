@@ -1194,7 +1194,9 @@ int NpuAttnSelfTest(int count) {
     sp.diff_min = -1 * tflite::CalculateInputRadius(5, left_shift);
     // Half of the heads: the model's softmax, where exp() is 0 below the row
     // maximum (rev 6 does those in one pass, OP_SMDEG).
-    const bool degenerate = NPU_REV >= 6 && (Rng() & 1u) != 0;
+    // (rev 21: only that kind is left on the NPU)
+    const bool degenerate =
+        NPU_REV >= 6 && ((Rng() & 1u) != 0 || NPU_REV >= 21);
     if (degenerate) {
       sp.input_multiplier = 2147483647;
       sp.input_left_shift = 31;

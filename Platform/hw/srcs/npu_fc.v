@@ -710,8 +710,13 @@ module npu_fc #(
     // 掃描查表加總、一邊存進兩列深的延遲緩衝 (xdly)；一列掃完後以 7 步二分搜尋
     // （rmult：{r[25:18], 門檻[17:0]}，第 0 段的 r 在 CS_PTERM）得到該列的 r，尾段再從
     // xdly 讀同一列的 x。穩態每列 outc/4 個 cycle。
-    wire       f_ln1p     = flags[13] && (op_mode == OP_LNTAIL) && flags[11] &&
-                            flags[10] && (outc[1:0] == 2'd0) && f_keep_y;
+    // 用暫存器：這個旗標進到列總和寫入資料、x 來源等多工器的選擇端（105 MHz）。
+    // 設定暫存器在工作期間不變，最後一筆設定寫入與 start 之間至少隔一拍，而
+    // start 之後一拍才進 S_EW，所以 S_EW 期間它一定等於組合值（下方有斷言）。
+    wire       f_ln1p_c   = flags[13] && (op_mode == OP_LNTAIL) && flags[11] &&
+                            flags[10] && (outc[1:0] == 2'd0) && flags[2];
+    (* max_fanout = 32 *) reg f_ln1p;
+    always @(posedge clk) f_ln1p <= f_ln1p_c;
     // rev 15/18：一般 FC（非 flat，包含 res_add）一次排空兩個 token
     wire       f_fc2      = (op_mode == OP_FC) && !f_flat;
     // rev 18：搭配 to_x 為 FFN1 非零通道壓縮；不搭配 to_x 為 FFN2 外積式動態跳零
@@ -729,8 +734,14 @@ module npu_fc #(
     reg  [6:0] ew_rbase;
     reg signed [19:0] cs_vterm;
     reg signed [9:0]  cs_pterm;
-    wire       sm_mode    = (op_mode == OP_SMSUM) || (op_mode == OP_SMOUT);
-    wire       sm_out     = (op_mode == OP_SMOUT);
+    // rev 21：兩趟的一般 softmax（OP_SMSUM / OP_SMOUT）關閉。本模型每一個 softmax
+    // 都是退化型（低於列最大值的 exp() 全為 0，由量化參數在 Prepare 判定），走
+    // OP_SMDEG；不是退化型的 softmax 軟體改用 CPU 的參考路徑。SM_EN = 0 時下面
+    // 兩個訊號恆為 0，X store 寫入位址／資料、requantize 的每列 multiplier 等
+    // 多工器裡的 softmax 分支由合成器刪掉。
+    localparam SM_EN = 1'b0;
+    wire       sm_mode    = SM_EN && ((op_mode == OP_SMSUM) || (op_mode == OP_SMOUT));
+    wire       sm_out     = SM_EN && (op_mode == OP_SMOUT);
     reg [31:0] y_stride;             // 相鄰兩個 y 列之間的 byte 數
     reg signed [8:0]  in_off;
     reg [31:0] out_mult;             // 0 .. 2^31-1
@@ -1543,6 +1554,11 @@ module npu_fc #(
     (* max_fanout = 4 *) reg [7:0] p0_w0, p0_w1, p0_w2, p0_w3;
     (* max_fanout = 32 *) reg [8:0] p0_d;          // 四個 column 組成的 word
     (* max_fanout = 32 *) reg       p1_x_en;       // 控制各 lane MAC 的 x 暫存器鎖存
+    // 複本的 D 改由一個暫存器直接給（原本共用一顆 LUT 的輸出，105 MHz 時那條線
+    // 繞 9 ns）。x 的鎖存因此晚一拍：外積模式下是 O_MAC 的第一拍而不是 O_XLAT2，
+    // 此時 X store 的讀出還是同一個 word（p0_d 要到 om4_v 才換），第一個乘積
+    // 也還要三拍才用到 x；其他模式 x_en 恆為 1。
+    reg                             x_en_m;
     reg        p1_v, p1_first, p1_last;
     // 給 lane 的權重，該列沒有 byte 的位置為 0
     (* max_fanout = 32 *) reg signed [7:0] p1_r0;
@@ -1558,6 +1574,12 @@ module npu_fc #(
     reg signed [12:0] p2_wo;              // W_OFF 乘以權重個數
     reg signed [10:0] p3_wr, p4_wr, p5_wr; // 四個權重的和，不含 W_OFF
     (* max_fanout = 28 *) reg p6_cap;     // lane 的總和已確定（一列）；推 125x28 個 shadow CE，要複製
+    // p6_cap 的 125 份複本原本共用同一顆 LUT (p5_v && p5_last) 的輸出，複本被
+    // 那條線拉住、離自己的 28 個 CE 很遠（105 MHz：0 層邏輯、繞線 8.9 ns）。
+    // p3..p5 是單純的移位，所以提早兩拍算好，經兩級暫存器分送：複本的 D 是
+    // 暫存器直接輸出，可以放在負載旁邊。
+    reg p4_cap;
+    (* max_fanout = 8 *) reg p5_cap;
     reg signed [20:0] sum_w;              // 權重的總和
     reg signed [20:0] sum_wo;             // 權重總和 + W_OFF
     wire signed [12:0] w_off_x = {{4{w_off[8]}}, w_off};
@@ -1783,7 +1805,9 @@ module npu_fc #(
         if (!rst_n) begin
             p0_v <= 1'b0; p1_v <= 1'b0; p2_v <= 1'b0; p3_v <= 1'b0;
             p4_v <= 1'b0; p5_v <= 1'b0; p6_cap <= 1'b0;
+            p4_cap <= 1'b0; p5_cap <= 1'b0;
             p1_x_en <= 1'b1;
+            x_en_m  <= 1'b1;
         end else begin
             p0_v    <= w_take;
             p1_v    <= (state == S_OUTER) ? (om1_v || od0_v) : p0_v;
@@ -1791,10 +1815,21 @@ module npu_fc #(
             p3_v    <= p2_v;
             p4_v    <= p3_v;
             p5_v    <= p4_v;
-            p6_cap  <= p5_v && p5_last;
-            p1_x_en <= (state != S_OUTER) || (o_st == O_XLAT1);
+            p4_cap  <= p3_v && p3_last;
+            p5_cap  <= p4_cap;
+            p6_cap  <= p5_cap;
+            x_en_m  <= (state != S_OUTER) || (o_st == O_XLAT1);
+            p1_x_en <= x_en_m;
         end
     end
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && (p5_cap !== (p5_v && p5_last))) begin
+            $display("npu_fc: p5_cap differs from p5_v && p5_last at %0t", $time);
+            $fatal;
+        end
+    end
+`endif
     wire [31:0] w_word = f_wcomp ? wc_ob0 : hold[31:0];
     wire signed [7:0] ow0 = om1_vmask[0] ? wb0_q[8 * om1_k[1:0] +: 8] : 8'sd0;
     wire signed [7:0] ow1 = om1_vmask[1] ? wb1_q[8 * om1_k[1:0] +: 8] : 8'sd0;
@@ -2900,7 +2935,10 @@ module npu_fc #(
     wire        lt_can_ar = lt_run && (lt_ar_row < rows) &&
                             (lt_ar_row <= tap_rows + 8'd2) &&
                             (r_state == R_IDLE) && !lt_rd_go;
-    wire        lt_fire   = beat_fire && f_ln1p && (state == S_EW);
+    // (= beat_fire in this mode: beat_ready is lt_ok then. Written from the
+    // registers so that lt_ok's next value does not hang on the serializer's
+    // beat_ready chain, a false path that was 11 levels deep at 105 MHz.)
+    wire        lt_fire   = rf_valid && lt_ok && f_ln1p && (state == S_EW);
     wire [7:0]  lt_w_row_n = (lt_fire && lt_k == 6'd63) ? lt_w_row + 8'd1 : lt_w_row;
     wire        ls_le     = ($signed(dg_ent[17:0]) <= ls_sum);
     wire [7:0]  er_p1     = {1'b0, er_q} + 8'd1;
@@ -3008,6 +3046,18 @@ module npu_fc #(
                 $display("npu_fc: LN1P row sum arrives while the previous search is running at %0t", $time);
                 $fatal;
             end
+        end
+    end
+    always @(posedge clk) begin
+        if (rst_n && (lt_fire !== (beat_fire && f_ln1p && (state == S_EW)))) begin
+            $display("npu_fc: lt_fire differs from beat_fire at %0t", $time);
+            $fatal;
+        end
+    end
+    always @(posedge clk) begin
+        if (rst_n && (state == S_EW || e_start) && (f_ln1p !== f_ln1p_c)) begin
+            $display("npu_fc: registered f_ln1p differs from the flags at %0t", $time);
+            $fatal;
         end
     end
     // 一個 LN1P 工作卡住時印出各計數器（模擬用）

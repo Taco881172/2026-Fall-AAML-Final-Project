@@ -144,6 +144,11 @@ struct NpuAttnJob {
 inline bool NpuAttnSupported(const NpuAttnJob& j) {
   const int padded = (j.v_rows + 3) & ~3;
   const int padded_keys = (j.keys + 3) & ~3;
+  // rev 21: the NPU has the degenerate softmax only
+  if (NPU_REV >= 21 &&
+      (j.degenerate == nullptr || !NpuSoftmaxDegenerateOk(j.keys))) {
+    return false;
+  }
   if (j.to_x_base >= 0 &&
       (NPU_REV < 15 || padded != j.v_rows || j.to_x_base < padded_keys / 4 ||
        j.to_x_base + padded / 4 > NPU_FC_MAX_ACCUM / 4)) {

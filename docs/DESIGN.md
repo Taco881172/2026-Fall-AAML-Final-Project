@@ -182,6 +182,20 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 - **驗證**：新的 `--selftest-ln1p`（隨機查表、門檻、mean 代碼與尾段參數，含 AXI 停頓與 dirty 寫回注入）、cosim-full 與 10 筆隨機輸入逐節點 bit-exact、快速迴圈（`HOST_NO_PROFILER=1`）、強制走兩趟路徑（`--ln-two-pass`）、不用預算列（`--no-pad-rows`）、`--ln-cpu` 也 bit-exact、opt-check 35 筆、7 個突變中 6 個被測試抓到（剩下一個是在現有時序下不會成為限制條件的保護閘，另有模擬斷言）、網表回放（加入 ln1p 一組）全數 0 mismatch、整顆 SoC 模擬。
 - **結果**：100 MHz，WNS +0.112 ns、WHS +0.008 ns，55.3 k LUT（合成後 +367）。板上 5 / 5 PASS，5 筆合計 **314 ms**（`31,499,578` cycles，每筆 58–66 ms），逐節點 checksum（`36_100mhz_ln_one_pass.trace`）與 host 參考 0 mismatch。
 
+## 第 45 步：NPU rev 21，105 MHz 時序收斂與熱程式碼重新擺放（板上 5 筆 296 ms）
+
+- **現象**：第 44 步的邏輯在 105 MHz 連跑數次，每次失敗的路徑家族都不同（元件已滿：LUT 87 %、slice 99 %），WNS 依序為 -0.235、-0.265、-0.248、-0.447、-0.063、-0.074 ns。
+- **做法**：出現一組就修一組，全部在 `npu_fc.v`，CPU RTL 沒有動：
+  - 一趟 LayerNorm 的查表載入 strobe `lt_fire` 改由暫存器直接算（原本經過 serializer 的 ready 鏈，是一條 11 層的假路徑）。
+  - 列擷取訊號 `p6_cap`（推 125 x 28 個 shadow 暫存器的 CE）提早兩拍算好，經兩級暫存器分送（`p4_cap`、`p5_cap`）：複本的 D 是暫存器直接輸出，可以放在負載旁邊。
+  - MAC 各 lane 的 x 鎖存致能 `p1_x_en` 的複本改由單一暫存器 `x_en_m` 驅動。外積模式下 x 因此晚一拍鎖存（`O_MAC` 的第一拍而不是 `O_XLAT2`），此時 X store 的讀出還是同一個 word，第一個乘積也還要三拍才用到 x。
+  - 一趟完成的旗標 `f_ln1p` 改用暫存器（它進到列總和寫入資料與 x 來源的多工器選擇端）。
+  - 拿掉一般型兩趟 softmax（`SM_EN = 0`，`OP_SMSUM` / `OP_SMOUT`）：本模型的 softmax 全是退化型（`OP_SMDEG`），X store 寫入位址／資料與 requantize 的每列 multiplier 等多工器少一個分支。軟體 `NPU_REV 21`：`NpuAttnSupported` 要求退化型，其餘情況走 CPU 路徑。
+  - 每項修改都附 `ifndef SYNTHESIS` 斷言比對新舊訊號。
+- **驗證**：cosim 全套自測、cosim-full、10 筆隨機輸入、快速迴圈、各退回路徑皆 bit-exact；網表回放 6 組全數 0 mismatch；乾淨 clone 重建得到相同的 WNS。
+- **熱程式碼重新擺放**：`sw/runtime/hot_text.ld` 改用「交件版韌體」的剖析重新產生。整顆 SoC 模擬的 PC 剖析原本靠 OpTracer 的符號劃分節點，所以只能剖析帶追蹤的韌體，熱點分布和交件版不同（第 43 步用那種剖析重排反而變慢）；把 `SOC_PROF_SYMS` 設成 `MicroInterpreter::Invoke`（兩次）與 `perf_print_cycles` 的位址就能直接剖析交件版。原擺放有 175 條執行到的程式碼行超出所屬 I-cache 組的 2 way，新擺放剩 38 條；板上每筆少約 7.8 萬 cycles。
+- **結果**：105 MHz，WNS +0.024 ns、WHS +0.010 ns、WPWS +0.206 ns，55.0 k LUT。板上 5 / 5 PASS，5 筆合計 **296 ms**（`31,183,254` cycles，每筆 54–62 ms；只升頻、不重排時是 300 ms），逐節點 checksum（`37_105mhz_timing.trace`）與 host 參考 0 mismatch。
+
 ## 驗證
 
 每個改動都跑：

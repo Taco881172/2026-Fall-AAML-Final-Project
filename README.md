@@ -8,13 +8,13 @@ Measured on the board (`make prog && make run`, key `t`).
 
 | Item    | Value                                                 |
 |---------|-------------------------------------------------------|
-| Clock   | 100 MHz                                               |
-| Latency | **58–66 ms** per sample, input-dependent (6.30 M cycles mean, 63.0 ms) |
-| Tests   | 5 / 5 PASS, **314 ms** (`31,499,578` cycles) for the 5 samples |
-| Timing  | WNS +0.112 ns, WHS +0.008 ns, WPWS +0.206 ns          |
-| Area    | 55.3 k LUT, 52.4 k FF, 135 BRAM, 240 DSP              |
+| Clock   | 105 MHz                                               |
+| Latency | **54–62 ms** per sample, input-dependent (6.24 M cycles mean, 59.4 ms) |
+| Tests   | 5 / 5 PASS, **296 ms** (`31,183,254` cycles) for the 5 samples |
+| Timing  | WNS +0.024 ns, WHS +0.010 ns, WPWS +0.206 ns          |
+| Area    | 55.0 k LUT, 52.3 k FF, 135 BRAM, 240 DSP              |
 
-Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 12,900 times faster.
+Area is for the whole SoC. The template software takes about 810 s per sample at 65 MHz. This design is about 13,600 times faster.
 
 ## Run
 
@@ -35,6 +35,7 @@ make run    # then press t
 - The NPU reads and writes DDR by itself with AXI bursts, merging contiguous full-width or single-row write-backs into burst streams (`y_contig`).
 - A result can stay inside the NPU (X store including offset block `CFG_XW_BASE` for multi-head `P·V -> AttnOut+ResAdd`, Y store, or residual store) to feed downstream layers and all 16 full-width LayerNorms without DDR round-trips (reducing DDR writes to ~392 KB per sample).
 - LayerNorm in one pass (`FLAGS.ln1p`, step 44): the per-row table of the 256 possible squared-difference results depends only on the row's mean code, so the 256 tables of every LayerNorm are computed at `Prepare`. For each row the NPU loads that row's table from DDR (64 beats, requested two rows ahead), sums the row from the Y store while it keeps the words in a two-row delay buffer, turns the row sum into the reciprocal square root with a 7-step search over at most 127 thresholds (the second MEAN, the epsilon ADD and the RSQRT of the graph folded into one step function), and the 4-lane tail reads the row from the delay buffer. A full-width LayerNorm takes 19.8 k NPU cycles instead of 39.1 k. The two-pass path (`FLAGS.tbl`: the table built on-chip per row) is still there for a LayerNorm the one-pass job cannot take.
+- Only the degenerate softmax of this model (every `exp()` below the row maximum is 0, decided from the quantization parameters at `Prepare`) runs on the NPU (`OP_SMDEG`). The general two-pass softmax is switched off in the RTL since step 45 (`SM_EN = 0`); a softmax that is not degenerate takes the CPU path.
 - Extra ports to the CPU D-cache keep memory coherent in hardware.
 
 **CPU** (`Platform/hw/srcs/sources_1/imports/`)
@@ -84,7 +85,7 @@ Per the course Q&A (`TA_QA` note on `Prepare` documentation), the following prep
 
 ## Additional Comment
 
-- The clock is **100 MHz** (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`, in 5 MHz steps). The NPU fills the device (BRAM and DSP 100 %); 105 MHz does not close yet.
+- The clock is **105 MHz** (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`, in 5 MHz steps). The NPU fills the device (BRAM and DSP 100 %); the slack is small (WNS +0.024 ns) and a clean clone rebuilt with Vivado 2024.1 reproduces it.
 - The model (`bert_medium_int8.tflite`) is not changed. The memory layout of the model and the data is not changed. `linker.ld` gets `.sdata`, `.sbss`, `.noinit (NOLOAD)` (for the weight pool filled at `Prepare`, aligned to 4 KB: the transposed FFN down-projection weights, and the Huffman streams when they are enabled; it adds 0 bytes to `main.bin`), and an include of `hot_text.ld`, which only orders code inside `.text`.
 - `Platform/sw/project.mk` is committed: model, profile, 8 MB arena. A clean clone builds as is.
 - The AXI interface is not changed. The block design only adds D-cache coherence ports between the NPU and the CPU.
@@ -96,7 +97,7 @@ Per the course Q&A (`TA_QA` note on `Prepare` documentation), the following prep
 
 - [HISTORY.md](HISTORY.md): every optimization step with its board result.
 - [docs/PROFILING.md](docs/PROFILING.md): full profiling of the team version (step 24) and step 32, side by side, with the roofline and time-breakdown charts.
-- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 41 and step 44 changed, and in which files.
+- [docs/DESIGN.md](docs/DESIGN.md): what steps 25 to 41 and steps 44 to 45 changed, and in which files.
 - `Platform/sw/host/`: host tools (golden model, NPU co-simulation).
 - `Platform/tools/`: SoC simulation, netlist replay, D-cache walker and divider testbenches, board traces (`profiles/`), `board_run.py` (program and run the test without a keyboard).
 - `Platform/tools/op_trace.patch`: per-node trace on the board, for debugging only.

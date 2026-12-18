@@ -81,6 +81,10 @@
 //        r with a 7-step search over at most 127 thresholds (the second MEAN,
 //        the eps ADD and the RSQRT folded into one step function), and the
 //        tail reads the row from the delay buffer
+//   21 - the two-pass softmax (OP_SMSUM / OP_SMOUT) is gone from the RTL
+//        (SM_EN = 0): only the degenerate softmax (OP_SMDEG, rev 6) runs on
+//        the NPU, any other one takes the CPU path (npu_attn.h). Timing fixes
+//        for 105 MHz that the software does not see.
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -95,7 +99,7 @@
 #define NPU_WCOMP_ENABLE 0
 #endif
 #ifndef NPU_REV
-#define NPU_REV 20
+#define NPU_REV 21
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
