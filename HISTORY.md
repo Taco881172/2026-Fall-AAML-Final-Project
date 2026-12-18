@@ -53,7 +53,7 @@ Every step was measured on the board.
 | 42   | `4502274` | NPU rev 18: FFN2 dynamic zero skipping (outer product), 4-lane LayerNorm tail | 95 MHz | 6.70 M | 70.5 ms |
 | 43   | `b6ff372` | Huffman decoder off (-3 k LUT), routing fixes: 100 MHz                  | 100 MHz | 6.68 M  | 66.8 ms   |
 | 44   | `8742f7f` | NPU rev 20: LayerNorm in one pass, `[PAD]` rows kept since Prepare, CPU bookkeeping | 100 MHz | 6.30 M  | 63.0 ms   |
-| 45   | `HEAD`    | NPU rev 21: timing fixes for five path groups, general softmax off: 105 MHz; hot code placed again | 105 MHz | 6.24 M  | 59.4 ms   |
+| 45   | `a74a7e2` | NPU rev 21: timing fixes for five path groups, general softmax off: 105 MHz; hot code placed again | 105 MHz | 6.24 M  | 59.4 ms   |
 
 ## Final
 
