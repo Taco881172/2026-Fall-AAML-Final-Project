@@ -411,6 +411,16 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
   top->rs2_i = (uint32_t)rs2;
   top->funct3_i = funct3 & 7u;
   top->funct7_i = funct7 & 0x7Fu;
+  static const bool job_log = getenv("NPU_JOB_LOG") != nullptr;
+  static uint32_t log_op = 0, log_flags = 0, log_rows = 0, log_outc = 0;
+  if ((funct3 & 7u) == 5) {
+    const uint32_t idx = (uint32_t)rs1 & 63u;
+    if (idx == 16) log_op = (uint32_t)rs2;
+    if (idx == 23) log_flags = (uint32_t)rs2;
+    if (idx == 4) log_rows = (uint32_t)rs2;
+    if (idx == 6) log_outc = (uint32_t)rs2;
+  }
+  const uint64_t log_c0 = cycles;
   top->NPU_start = 1;
   Tick();
   top->NPU_start = 0;
@@ -422,6 +432,11 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
     if (++guard > 40000000) Fail("NPU_done never came, funct3", funct3);
   }
   const uint32_t result = top->NPU_out;
+  if (job_log && ((funct3 & 7u) == 6 || cycles - log_c0 > 8)) {
+    fprintf(stderr, "@J f3=%u rs1=%u op=%u flags=0x%04x rows=%u outc=%u cycles=%llu\n",
+            funct3 & 7u, (unsigned)((uint32_t)rs1 & 0xFFFFu), log_op, log_flags,
+            log_rows, log_outc, (unsigned long long)(cycles - log_c0));
+  }
   Tick();  // the CPU needs at least a cycle before the next instruction
   if (!bursts.empty()) Fail("NPU finished with reads still outstanding", 0);
   if (w_active || b_wait >= 0) {

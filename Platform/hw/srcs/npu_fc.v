@@ -704,6 +704,14 @@ module npu_fc #(
     // Y store 的讀取埠整個留給寫回／掃描。兩張表輪流用（列號的奇偶）。
     wire       f_tbl      = flags[12] && f_ysrc && f_2x;
     wire       f_tbl_keep = f_tbl && f_keep_y;
+    // rev 20：一趟完成的 LayerNorm（OP_LNTAIL + flags[13]；須同時 ysrc、4 lane、keep_y）。
+    // 變異數的每列查表（256 項，只由該列的 mean 代碼決定）已由 CPU 在 Prepare 算好放在
+    // 記憶體（W_PTR + mean_u8 * 256），每列用 64 個 beat 載入 gt0..3；Y store 的 x 一邊
+    // 掃描查表加總、一邊存進兩列深的延遲緩衝 (xdly)；一列掃完後以 7 步二分搜尋
+    // （rmult：{r[25:18], 門檻[17:0]}，第 0 段的 r 在 CS_PTERM）得到該列的 r，尾段再從
+    // xdly 讀同一列的 x。穩態每列 outc/4 個 cycle。
+    wire       f_ln1p     = flags[13] && (op_mode == OP_LNTAIL) && flags[11] &&
+                            flags[10] && (outc[1:0] == 2'd0) && f_keep_y;
     // rev 15/18：一般 FC（非 flat，包含 res_add）一次排空兩個 token
     wire       f_fc2      = (op_mode == OP_FC) && !f_flat;
     // rev 18：搭配 to_x 為 FFN1 非零通道壓縮；不搭配 to_x 為 FFN2 外積式動態跳零
@@ -878,9 +886,12 @@ module npu_fc #(
     wire        oar_rd_go;
     wire [31:0] oar_base;
     wire [19:0] oar_total;
-    wire        rd_go_any    = rd_go || oar_rd_go;
-    wire [31:0] rd_base_any  = oar_rd_go ? oar_base  : rd_base;
-    wire [19:0] rd_total_any = oar_rd_go ? oar_total : rd_total;
+    reg         lt_rd_go;                             // rev 20：LN1P 的查表載入
+    reg  [31:0] lt_base;
+    reg         lt_ok;
+    wire        rd_go_any    = rd_go || oar_rd_go || lt_rd_go;
+    wire [31:0] rd_base_any  = oar_rd_go ? oar_base  : lt_rd_go ? lt_base : rd_base;
+    wire [19:0] rd_total_any = oar_rd_go ? oar_total : lt_rd_go ? 20'd64  : rd_total;
     wire        rd_idle      = (r_state == R_IDLE) && !rd_go_any && (r_out == 2'd0) && !rf_valid;
 
     always @(posedge clk) begin
@@ -943,7 +954,7 @@ module npu_fc #(
     reg  [5:0]  wc_req_cnt;
     wire        ser_phase = (state == S_XLOAD) ||
                             ((state == S_WSTREAM) && !f_wcomp) ||
-                            (state == S_EW);
+                            ((state == S_EW) && !f_ln1p);
     wire [3:0]  bcnt_after = bcnt - {1'b0, bs_n};
     wire [63:0] hold_after = (bs_n == 3'd0) ? hold
                            : (bs_n == 3'd1) ? {8'd0,  hold[63:8]}
@@ -958,6 +969,7 @@ module npu_fc #(
     assign beat_ready = (state == S_BIAS || state == S_VLOAD || state == S_OUTER) ? 1'b1
                       : wc_phase  ? (wc_req_cnt != 6'd0)
                       : ser_phase ? (bcnt_after <= 4'd4)
+                      : (f_ln1p && state == S_EW) ? lt_ok
                       : 1'b0;
 
     always @(posedge clk or negedge rst_n) begin
@@ -1501,18 +1513,24 @@ module npu_fc #(
 `endif
     // 逐元素模式的發送（在此宣告，定義在下方）
     wire        ew_mode   = (op_mode != OP_FC);
+    // （尾段不看 SEL_A / SEL_B：rev 20 之前它前面一定是設過 SEL 的 SQDIFF，
+    // 一趟完成的 LayerNorm 則沒有，暫存器裡可能還留著別的工作的 STREAM）
     wire        ew_stream = !sm_mode && (op_mode != OP_CSREQ) &&
-                            ((op_mode == OP_ROWSUM) || (sel_a == SEL_STREAM) ||
-                             (sel_b == SEL_STREAM) || (lntail && !f_ln_ysrc));
+                            (lntail ? !f_ln_ysrc
+                                    : ((op_mode == OP_ROWSUM) || (sel_a == SEL_STREAM) ||
+                                       (sel_b == SEL_STREAM)));
     reg         e_active;
     // 表格模式：第 r 列的表要等第 r-2 列（同一張表）查完才能開始算
     reg  [7:0]  tap_rows;                // 已經查表加總完的列數
     wire [6:0]  er_q;                    // = er（宣告在後面）
+    wire [8:0]  ec_q;                    // = ec
+    reg  [31:0] dg_ent;                  // rmult 的讀出（SMDEG；rev 20 的 r 搜尋也用）
     // 用暫存器（95 MHz）：下一拍的列號對這一拍的 tap_rows 比較，tap_rows
     // 這一拍若剛好加一，只是晚一拍放行。
     reg         tbl_room;
+    reg         ln_room;                 // rev 20：這一列的 r 已經算好（LN1P）
     wire [2:0]  ew_step = f_4x ? 3'd4 : f_2x ? 3'd2 : 3'd1;
-    wire        e_take  = (state == S_EW) && e_active && tbl_room &&
+    wire        e_take  = (state == S_EW) && e_active && tbl_room && ln_room &&
                           (!ew_stream || (bcnt >= {1'b0, ew_step}));
     assign bs_n = x_take ? x_n : (w_take && !f_wcomp) ? w_n
                 : (e_take && ew_stream) ? ew_step : 3'd0;
@@ -2072,6 +2090,7 @@ module npu_fc #(
     reg [6:0]  er;
     reg [8:0]  ec;
     assign er_q = er;
+    assign ec_q = ec;
     wire [7:0] er_n     = (e_take && e_row_last) ? {1'b0, er} + 8'd1 : {1'b0, er};
     wire       tbl_lt1  = ({1'b0, er} < tap_rows + 8'd1);
     wire       tbl_lt2  = ({1'b0, er} < tap_rows + 8'd2);
@@ -2148,6 +2167,14 @@ module npu_fc #(
     (* use_dsp = "no" *) reg signed [30:0] cs_e5_prod;
     reg signed [31:0] e6_x;
 
+    // rev 20 (LN1P)：尾段的 x 來自延遲緩衝，不讀 Y store
+    (* ram_style = "distributed" *) reg [31:0] xdly [0:255];
+    reg  [31:0] xd_q;
+    wire [7:0]  xs0 = f_ln1p ? xd_q[7:0]   : yq0;
+    wire [7:0]  xs1 = f_ln1p ? xd_q[15:8]  : yq1;
+    wire [7:0]  xs2 = f_ln1p ? xd_q[23:16] : yq2;
+    wire [7:0]  xs3 = f_ln1p ? xd_q[31:24] : yq3;
+    reg  [7:0]  ln_r0, ln_r1;            // 偶數列 / 奇數列的 r
     wire [31:0] rowvec_w = rowvec[e0_r[6:2]];
     wire [31:0] colvec_w = colvec[e0_c[8:2]];
     wire [7:0]  sel_a_byte = (sel_a == SEL_STREAM) ? e2_s
@@ -2184,15 +2211,15 @@ module npu_fc #(
         // Y store 只在一個 word 的第一個 column 時讀取（於 e0）；
         // 其餘三個 column 使用這裡保存的 word，讓中間的空檔把讀取埠
         // 留給寫回使用 (FLAGS.wb_overlap)。
-        if (e1_v && e1_c[1:0] == 2'd0) e_ylat <= {yq3, yq2, yq1, yq0};
+        if (e1_v && e1_c[1:0] == 2'd0) e_ylat <= {xs3, xs2, xs1, xs0};
         // 表格模式：「元素」就是 0..255 這些值本身（column 計數器當作值）
         e2_yb <= f_tbl ? e1_c[7:0]
-               : (e1_c[1:0] == 2'd0) ? yq0 : (e1_c[1:0] == 2'd1) ? e_ylat[15:8]
+               : (e1_c[1:0] == 2'd0) ? xs0 : (e1_c[1:0] == 2'd1) ? e_ylat[15:8]
                : (e1_c[1:0] == 2'd2) ? e_ylat[23:16] : e_ylat[31:24];
         e2_yb2 <= f_tbl ? (e1_c[7:0] | 8'd1)
-                : (e1_c[1:0] == 2'd0) ? yq1 : e_ylat[31:24];   // column 為偶數
-        e2_yb3 <= yq2;
-        e2_yb4 <= yq3;
+                : (e1_c[1:0] == 2'd0) ? xs1 : e_ylat[31:24];   // column 為偶數
+        e2_yb3 <= xs2;
+        e2_yb4 <= xs3;
         e2_max <= e1_r[0] ? rowmax_od[e1_r[6:1]] : rowmax_ev[e1_r[6:1]];
 
         e3_r <= lntail ? t31_r : e2_r;
@@ -2264,7 +2291,7 @@ module npu_fc #(
                  : (t21_c_lo == 2'd2) ? cw2_t21 : cw3_t21;
         tab3_q  <= tab3[lntail ? t21_m : mn_idx];
 
-        t1_r    <= rowvec_t[8 * e0_r[1:0] +: 8];
+        t1_r    <= f_ln1p ? (e0_r[0] ? ln_r1 : ln_r0) : rowvec_t[8 * e0_r[1:0] +: 8];
         t1_mean <= rowvec2_t[8 * e0_r[1:0] +: 8];
         t1_g    <= colvec_t[8 * e0_c[1:0] +: 8];
         t1_x    <= e0_s;
@@ -2718,8 +2745,27 @@ module npu_fc #(
     // (yd_v) 晚一拍查四次表、加進 tp_acc；一列的最後一個 word 之後把總和
     // 寫進 rsum。
     // ------------------------------------------------------------------
-    (* ram_style = "distributed" *) reg [7:0] gte [0:255];
-    (* ram_style = "distributed" *) reg [7:0] gto [0:255];
+    // rev 20：改成四張 128 項的表（值的低兩位元選表，位址 {列號奇偶, 值[7:2]}），
+    // 讓 LN1P 可以一個 beat 寫入四項。舊的建表路徑一次寫 (0,1) 或 (2,3) 兩張。
+    (* ram_style = "distributed" *) reg [7:0] gt0 [0:127];
+    (* ram_style = "distributed" *) reg [7:0] gt1 [0:127];
+    (* ram_style = "distributed" *) reg [7:0] gt2 [0:127];
+    (* ram_style = "distributed" *) reg [7:0] gt3 [0:127];
+    wire        f_tap = f_tbl || f_ln1p;
+    reg  [7:0]  lt_ar_row;               // 下一個要請求查表的列
+    reg  [7:0]  lt_w_row;                // 正在寫入查表的列（= 已寫完的列數）
+    reg  [5:0]  lt_k;
+    reg         lt_we_q;
+    reg  [6:0]  lt_wa_q;
+    reg  [31:0] lt_wd_q;
+    reg  [6:0]  tp_idx;
+    reg         ls_busy, ls_ph, ls_par;
+    reg  [2:0]  ls_bit;
+    reg  [6:0]  ls_pos;
+    reg  [7:0]  ls_val;
+    reg  signed [31:0] ls_sum;
+    reg  [7:0]  ln_r_rows;               // r 已算好的列數
+    wire [6:0]  ls_idx = ls_pos + (7'd1 << ls_bit) - 7'd1;
     reg         yt_done, yt_a_v, yt_d_v;
     reg  [6:0]  yt_row, yt_row_a, yt_row_d;
     reg  [6:0]  yt_k;
@@ -2733,14 +2779,39 @@ module npu_fc #(
     reg  signed [10:0] tp_sum4_q;
     reg  signed [31:0] tp_acc;
     wire [7:0]  tp_words_m1 = outc[9:2] - 8'd1;
-    wire        yt_issue    = f_tbl_keep && (state == S_EW || state == S_WFIN) &&
-                              !yt_done && (rows_done > {1'b0, yt_row});
-    wire        tap_word_v  = (yd_v || yt_d_v) && f_tbl;
+    // LN1P：第 s 列的掃描要等它的查表寫完，且尾段已經開始讀第 s-2 列
+    // （xdly 同一半邊的前一位使用者；尾段一旦開始一列就每拍讀一個 word）。
+    wire [7:0]  yt_m2       = {1'b0, yt_row} - 8'd2;
+    wire        ln_tail_ahead = (yt_row < 7'd2) || ({1'b0, er_q} > yt_m2) ||
+                                (({1'b0, er_q} == yt_m2) && (ec_q != 9'd0));
+    // r 的搜尋一次只能做一列（約 15 個 cycle）：一列少於 24 個 word 時，下一列的
+    // 掃描要等前面各列的 r 都算完才開始；夠寬的列在搜尋結束前掃不完，不必等。
+    wire        ln_wide     = (tp_words_m1 >= 8'd23);
+    wire        ln_scan_ok  = (yt_k != 7'd0) ||
+                              ((lt_w_row > {1'b0, yt_row}) && !lt_we_q && ln_tail_ahead &&
+                               (ln_wide || (ln_r_rows == {1'b0, yt_row})));
+    wire        yt_issue    = !yt_done &&
+                              ((f_tbl_keep && (state == S_EW || state == S_WFIN) &&
+                                (rows_done > {1'b0, yt_row})) ||
+                               (f_ln1p && (state == S_EW) && !e_start && ln_scan_ok));
+    wire        tap_word_v  = (yd_v || yt_d_v) && f_tap;
     wire [6:0]  tap_word_r  = yt_d_v ? yt_row_d : y_row[6:0];
-    wire [7:0]  tg0 = tp_w[0]  ? gto[{tp_par, tp_w[7:1]}]   : gte[{tp_par, tp_w[7:1]}];
-    wire [7:0]  tg1 = tp_w[8]  ? gto[{tp_par, tp_w[15:9]}]  : gte[{tp_par, tp_w[15:9]}];
-    wire [7:0]  tg2 = tp_w[16] ? gto[{tp_par, tp_w[23:17]}] : gte[{tp_par, tp_w[23:17]}];
-    wire [7:0]  tg3 = tp_w[24] ? gto[{tp_par, tp_w[31:25]}] : gte[{tp_par, tp_w[31:25]}];
+    wire [6:0]  tga0 = {tp_par, tp_w[7:2]};
+    wire [6:0]  tga1 = {tp_par, tp_w[15:10]};
+    wire [6:0]  tga2 = {tp_par, tp_w[23:18]};
+    wire [6:0]  tga3 = {tp_par, tp_w[31:26]};
+    wire [7:0]  tg0 = tp_w[1]  ? (tp_w[0]  ? gt3[tga0] : gt2[tga0]) : (tp_w[0]  ? gt1[tga0] : gt0[tga0]);
+    wire [7:0]  tg1 = tp_w[9]  ? (tp_w[8]  ? gt3[tga1] : gt2[tga1]) : (tp_w[8]  ? gt1[tga1] : gt0[tga1]);
+    wire [7:0]  tg2 = tp_w[17] ? (tp_w[16] ? gt3[tga2] : gt2[tga2]) : (tp_w[16] ? gt1[tga2] : gt0[tga2]);
+    wire [7:0]  tg3 = tp_w[25] ? (tp_w[24] ? gt3[tga3] : gt2[tga3]) : (tp_w[24] ? gt1[tga3] : gt0[tga3]);
+    wire        tb_we   = q8_v && f_tbl;
+    wire        gt_we01 = lt_we_q || (tb_we && !q8_oc[1]);
+    wire        gt_we23 = lt_we_q || (tb_we &&  q8_oc[1]);
+    wire [6:0]  gt_wa   = lt_we_q ? lt_wa_q : {q8_t[0], q8_oc[7:2]};
+    wire [7:0]  gt_wd0  = lt_we_q ? lt_wd_q[7:0]   : q8_y;
+    wire [7:0]  gt_wd1  = lt_we_q ? lt_wd_q[15:8]  : q8_y2;
+    wire [7:0]  gt_wd2  = lt_we_q ? lt_wd_q[23:16] : q8_y;
+    wire [7:0]  gt_wd3  = lt_we_q ? lt_wd_q[31:24] : q8_y2;
     wire signed [10:0] tp_sum4 = {{3{tg0[7]}}, tg0} + {{3{tg1[7]}}, tg1} +
                                  {{3{tg2[7]}}, tg2} + {{3{tg3[7]}}, tg3};
     wire signed [31:0] tp_next = tp_acc + {{21{tp_sum4_q[10]}}, tp_sum4_q};
@@ -2777,9 +2848,13 @@ module npu_fc #(
             end
         end
         yt_row_d <= yt_row_a;
-        if (q8_v && f_tbl) begin
-            gte[{q8_t[0], q8_oc[7:1]}] <= q8_y;
-            gto[{q8_t[0], q8_oc[7:1]}] <= q8_y2;
+        if (gt_we01) begin
+            gt0[gt_wa] <= gt_wd0;
+            gt1[gt_wa] <= gt_wd1;
+        end
+        if (gt_we23) begin
+            gt2[gt_wa] <= gt_wd2;
+            gt3[gt_wa] <= gt_wd3;
         end
         tp_v <= tap_word_v;
         if (yd_v || yt_d_v) begin
@@ -2787,7 +2862,11 @@ module npu_fc #(
             tp_par  <= tap_word_r[0];
             tp_row  <= tap_word_r;
             tp_last <= (tp_cnt == tp_words_m1);
+            tp_idx  <= tp_cnt[6:0];
         end
+        // LN1P：掃描讀到的 word 同時存進延遲緩衝，尾段稍後從這裡讀 x
+        if (tp_v && f_ln1p) xdly[{tp_par, tp_idx}] <= tp_w;
+        xd_q <= xdly[{e0_r[0], e0_c[8:2]}];
         if (tp_v) begin
             tp_sum4_q <= tp_sum4;
             tp_s_row  <= tp_row;
@@ -2809,13 +2888,149 @@ module npu_fc #(
     reg signed [31:0] sm_acc;
     wire signed [31:0] sm_next = sm_acc + ta_q;
     wire        rs_1_tp = tp_s_v && tp_s_last;
+
+    // ------------------------------------------------------------------
+    // rev 20 (LN1P)：查表載入、r 的二分搜尋、尾段放行
+    // ------------------------------------------------------------------
+    wire [31:0] rowvec2_l = rowvec2[lt_ar_row[6:2]];
+    wire [7:0]  lt_code   = rowvec2_l[8 * lt_ar_row[1:0] +: 8];
+    wire        lt_run    = f_ln1p && (state == S_EW) && !e_start;
+    // 查表提前兩列請求（資料在讀取 FIFO 裡等），提前一列寫入：第 L 列的表
+    // 覆寫第 L-2 列的，後者要等掃描查完 (tap_rows >= L-1) 才可以動。
+    wire        lt_can_ar = lt_run && (lt_ar_row < rows) &&
+                            (lt_ar_row <= tap_rows + 8'd2) &&
+                            (r_state == R_IDLE) && !lt_rd_go;
+    wire        lt_fire   = beat_fire && f_ln1p && (state == S_EW);
+    wire [7:0]  lt_w_row_n = (lt_fire && lt_k == 6'd63) ? lt_w_row + 8'd1 : lt_w_row;
+    wire        ls_le     = ($signed(dg_ent[17:0]) <= ls_sum);
+    wire [7:0]  er_p1     = {1'b0, er_q} + 8'd1;
+    wire        ln_room_n = !f_ln1p ||
+                            ((e_take && e_row_last) ? (er_p1 < ln_r_rows)
+                                                    : ({1'b0, er_q} < ln_r_rows));
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            lt_rd_go <= 1'b0;
+            lt_ok    <= 1'b0;
+            lt_we_q  <= 1'b0;
+            ls_busy  <= 1'b0;
+            ln_room  <= 1'b1;
+        end else if (state == S_IDLE || e_start) begin
+            lt_rd_go <= 1'b0;
+            lt_ok    <= 1'b0;
+            lt_we_q  <= 1'b0;
+            ls_busy  <= 1'b0;
+            ln_room  <= !f_ln1p;
+        end else begin
+            lt_rd_go <= lt_can_ar;
+            lt_ok    <= f_ln1p && (lt_w_row_n < rows) && (lt_w_row_n <= tap_rows + 8'd1);
+            lt_we_q  <= lt_fire;
+            ln_room  <= ln_room_n;
+            if (rs_1_tp && f_ln1p)                       ls_busy <= 1'b1;
+            else if (ls_busy && ls_ph && ls_bit == 3'd0) ls_busy <= 1'b0;
+        end
+    end
+    always @(posedge clk) begin
+        if (state == S_IDLE || e_start) begin
+            lt_ar_row <= 8'd0;
+            lt_w_row  <= 8'd0;
+            lt_k      <= 6'd0;
+            ln_r_rows <= 8'd0;
+        end else begin
+            if (lt_can_ar) begin
+                lt_base   <= w_ptr + {16'd0, lt_code, 8'd0};
+                lt_ar_row <= lt_ar_row + 8'd1;
+            end
+            if (lt_fire) begin
+                lt_k     <= lt_k + 6'd1;
+                lt_w_row <= lt_w_row_n;
+            end
+            if (rs_1_tp && f_ln1p) begin
+                ls_sum <= tp_next;
+                ls_pos <= 7'd0;
+                ls_bit <= 3'd6;
+                ls_val <= cs_pterm[7:0];
+                ls_par <= tp_s_row[0];
+                ls_ph  <= 1'b0;
+            end else if (ls_busy) begin
+                ls_ph <= !ls_ph;
+                if (ls_ph) begin              // dg_ent = rmult[ls_idx]
+                    if (ls_le) begin
+                        ls_pos <= ls_idx + 7'd1;
+                        ls_val <= dg_ent[25:18];
+                    end
+                    if (ls_bit == 3'd0) begin
+                        if (ls_par) ln_r1 <= ls_le ? dg_ent[25:18] : ls_val;
+                        else        ln_r0 <= ls_le ? dg_ent[25:18] : ls_val;
+                        ln_r_rows <= ln_r_rows + 8'd1;
+                    end else begin
+                        ls_bit <= ls_bit - 3'd1;
+                    end
+                end
+            end
+        end
+        lt_wa_q <= {lt_w_row[0], lt_k};
+        lt_wd_q <= rf_data;
+    end
+`ifndef SYNTHESIS
+    // LN1P 的不變量：xdly 的每一格寫入前，前一筆一定已被尾段讀走；尾段只讀
+    // 已寫入的格；查表在還有人要查時不會被覆寫；一次只有一個搜尋在進行。
+    reg [255:0] xd_pend;
+    reg  [7:0]  lt_wrow_q;
+    always @(posedge clk) begin
+        if (!rst_n || state == S_IDLE || e_start) begin
+            xd_pend <= 256'd0;
+            lt_wrow_q <= 8'd0;
+        end else if (f_ln1p) begin
+            lt_wrow_q <= lt_w_row;
+            if (tp_v) begin
+                if (xd_pend[{tp_par, tp_idx}]) begin
+                    $display("npu_fc: LN1P delay buffer overwritten before it was read at %0t", $time);
+                    $fatal;
+                end
+                xd_pend[{tp_par, tp_idx}] <= 1'b1;
+            end
+            if (e0_v) begin
+                if (!xd_pend[{e0_r[0], e0_c[8:2]}] && !(tp_v && {tp_par, tp_idx} == {e0_r[0], e0_c[8:2]})) begin
+                    $display("npu_fc: LN1P tail reads a delay buffer word that is not there at %0t", $time);
+                    $fatal;
+                end
+                if (tp_v && {tp_par, tp_idx} == {e0_r[0], e0_c[8:2]}) begin
+                    $display("npu_fc: LN1P delay buffer read and written in the same cycle at %0t", $time);
+                    $fatal;
+                end
+                xd_pend[{e0_r[0], e0_c[8:2]}] <= 1'b0;
+            end
+            if (lt_we_q && lt_wrow_q >= 8'd2 && (tap_rows + 8'd1 < lt_wrow_q)) begin
+                $display("npu_fc: LN1P table overwritten while its row is still being summed at %0t", $time);
+                $fatal;
+            end
+            if (rs_1_tp && ls_busy) begin
+                $display("npu_fc: LN1P row sum arrives while the previous search is running at %0t", $time);
+                $fatal;
+            end
+        end
+    end
+    // 一個 LN1P 工作卡住時印出各計數器（模擬用）
+    reg [19:0] ln_wd;
+    always @(posedge clk) begin
+        if (!rst_n || !(f_ln1p && state == S_EW) || e_take || yt_issue || lt_fire) ln_wd <= 20'd0;
+        else ln_wd <= ln_wd + 20'd1;
+        if (ln_wd == 20'd200000) begin
+            $display("npu_fc: LN1P stuck: rows=%0d outc=%0d lt_ar=%0d lt_w=%0d lt_k=%0d lt_ok=%0d yt_row=%0d yt_k=%0d yt_done=%0d tap_rows=%0d er=%0d ec=%0d e_active=%0d ln_room=%0d ln_r_rows=%0d ls_busy=%0d r_state=%0d r_out=%0d rf_cnt=%0d",
+                     rows, outc, lt_ar_row, lt_w_row, lt_k, lt_ok, yt_row, yt_k, yt_done, tap_rows, er_q, ec_q, e_active, ln_room, ln_r_rows, ls_busy, r_state, r_out, rf_cnt);
+            $fatal;
+        end
+    end
+`endif
     wire        rs_1_rw = e_take && (op_mode == OP_ROWSUM) && e_row_last;
     wire        rs_1_sm = e4_v && (op_mode == OP_SMSUM) && e4_rl;
-    wire        rs_1_v  = rs_1_tp || rs_1_rw || rs_1_sm || rw_wr;
-    wire [6:0]  rs_1_r  = rs_1_tp ? tp_s_row
+    // (LN1P：掃描的列總和只給 r 的搜尋用；rsum 留給尾段寫 y 的列總和)
+    wire        rs_1_tw = rs_1_tp && !f_ln1p;
+    wire        rs_1_v  = rs_1_tw || rs_1_rw || rs_1_sm || rw_wr;
+    wire [6:0]  rs_1_r  = rs_1_tw ? tp_s_row
                         : rs_1_rw ? (er + ew_rbase)
                         : rs_1_sm ? e4_r : q8_t;
-    wire [31:0] rs_1_d  = rs_1_tp ? tp_next
+    wire [31:0] rs_1_d  = rs_1_tw ? tp_next
                         : rs_1_rw ? rs_next
                         : rs_1_sm ? sm_next : {{14{rw_next[17]}}, rw_next};
     wire [31:0] ra_ev_d = ((ra_oc == 9'd0) ? 32'd0 : rsum_ev_rd) + {{24{t31_d[7]}}, t31_d};
@@ -2856,7 +3071,8 @@ module npu_fc #(
 
     wire ew_busy = e_active || e_start || e0_v || e1_v || e2_v || e3_v ||
                    e4_v || e5_v || e6_v || (|t_v) || tp_v || tp_s_v ||
-                   (f_tbl_keep && (!yt_done || yt_a_v || yt_d_v));
+                   (f_tbl_keep && (!yt_done || yt_a_v || yt_d_v)) ||
+                   (f_ln1p && (!yt_done || yt_a_v || yt_d_v || ls_busy));
 
     // requantize 的 pipeline
     reg               q0_v;
@@ -3057,12 +3273,11 @@ module npu_fc #(
     // 由 CPU 依參考函式算出；count = rowcnt。
     wire        smdeg = (op_mode == OP_SMDEG);
     reg  [7:0]  dg_max;
-    reg  [31:0] dg_ent;
     wire [7:0]  cp_rmax = cp_t[0] ? rowmax_od[cp_t[6:1]] : rowmax_ev[cp_t[6:1]];
     wire [6:0]  cp_rcnt = cp_t[0] ? rowcnt_od[cp_t[6:1]] : rowcnt_ev[cp_t[6:1]];
     always @(posedge clk) begin
         dg_max <= cp_rmax;
-        dg_ent <= rmult[cp_rcnt];
+        dg_ent <= rmult[f_ln1p ? ls_idx : cp_rcnt];
     end
     wire [7:0]  dg_b0 = (yq0 == dg_max) ? dg_ent[7:0] : 8'h80;
     wire [7:0]  dg_b1 = (yq1 == dg_max) ? dg_ent[7:0] : 8'h80;
@@ -3199,7 +3414,7 @@ module npu_fc #(
     reg         ov_run;
     reg  [7:0]  rows_done;
     // 逐元素 pipeline 會在下一個 cycle 讀取 Y store
-    wire        e_uses_y  = sm_mode || f_ln_ysrc ||
+    wire        e_uses_y  = sm_mode || (f_ln_ysrc && !f_ln1p) ||
                             (!lntail && !f_tbl &&
                              (sel_a == SEL_STORE || sel_b == SEL_STORE));
     wire        e_rd_next = (state == S_EW) && e_take && e_uses_y && (ec[1:0] == 2'd0);

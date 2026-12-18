@@ -81,6 +81,10 @@ bool UniformOutput(int output_tensor, int8_t* value);
 // True when nothing that is actually evaluated reads this node's output.
 bool IsDead(TfLiteContext* context, const TfLiteNode* node);
 bool IsDeadTensor(int tensor);  // valid once IsDead() has been called
+// The interpreter's fast loop (micro_graph.cc) has already left out the dead
+// nodes: while this is set, IsDead() at the top of a kernel's Eval says no
+// without looking the node up again (158 cycles per call in the profile).
+void SetNodesChecked(bool checked);
 // Bytes of this node's output that anything will read: 0 = all of it,
 // otherwise only the first N bytes (the rest may be left untouched).
 uint32_t NeededPrefix(TfLiteContext* context, const TfLiteNode* node);
@@ -365,6 +369,18 @@ bool RowSumsInNpu(int tensor, int rows, int cols);
 const int32_t* RowSums(int tensor, int rows, int cols);  // nullptr = none
 void ClearRowSums(int tensor);
 const int kMaxRowSums = 256;
+// Rows first_row.. of the tensor whose sums are in the NPU were not computed
+// by the job that left those sums (fast_kernel.h, the gathered ADD's rows of
+// table row 0, loaded from the results kept since Prepare): their sums are
+// `sums[row]` instead. Call right after SetRowSumsInNpu(). RowSumsInNpu() then
+// says no (a reader that does not know about this takes RowSums(), which
+// gives the right values); RowSumsInNpuFrom() says yes and tells the row.
+void SetRowSumsKept(int tensor, int first_row, const int32_t* sums);
+bool RowSumsInNpuFrom(int tensor, int rows, int cols, int* first_kept_row);
+// The constant table a GATHER node reads (declared at its Prepare).
+void DeclareGatherTable(int out_tensor, const int8_t* table, int table_rows,
+                        int cols);
+bool GatherTableOf(int tensor, const int8_t** table, int* table_rows, int* cols);
 
 #else  // !GRAPH_OPT_ENABLE
 
@@ -372,6 +388,7 @@ inline void MarkUniformOutput(int, int, int8_t) {}
 inline bool UniformOutput(int, int8_t*) { return false; }
 inline void NotePrepare() {}
 inline bool IsDead(TfLiteContext*, const TfLiteNode*) { return false; }
+inline void SetNodesChecked(bool) {}
 inline bool IsDeadTensor(int) { return false; }
 inline void DeclareReadsPrefix(int, int, uint32_t) {}
 inline void DeclareRowLocal(int, uint32_t, int, uint32_t) {}
@@ -419,6 +436,10 @@ inline int32_t* RowSumBuffer() { return nullptr; }
 inline void SetRowSums(int, int, int) {}
 inline void SetRowSumsInNpu(int, int, int) {}
 inline bool RowSumsInNpu(int, int, int) { return false; }
+inline void SetRowSumsKept(int, int, const int32_t*) {}
+inline bool RowSumsInNpuFrom(int, int, int, int*) { return false; }
+inline void DeclareGatherTable(int, const int8_t*, int, int) {}
+inline bool GatherTableOf(int, const int8_t**, int*, int*) { return false; }
 inline void ClearRowSums(int) {}
 const int kMaxRowSums = 0;
 

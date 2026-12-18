@@ -71,6 +71,16 @@
 //        (FLAGS.wcomp, VEC 10 codebook, 64-word elastic read FIFO)
 //   18 + FFN1 non-zero channel compaction (FLAGS.outer + to_x, CFG_X_ZERO) and
 //        FFN2 d-major outer-product dynamic zero-channel skipping (FLAGS.outer)
+//   19   the Huffman weight decoder is switched off (NPU_WCOMP_ENABLE 0)
+//   20 + one-pass LayerNorm (OP_LNTAIL with FLAGS.ln1p): the variance pass
+//        and the tail run together. The per-row table of the 256 possible
+//        SQUARED_DIFFERENCE results depends only on the row's mean code, so
+//        all 256 tables are computed at Prepare and the NPU loads the row's
+//        table from memory (64 beats); it sums the row from the Y store while
+//        it keeps the words in a two-row delay buffer, turns the row sum into
+//        r with a 7-step search over at most 127 thresholds (the second MEAN,
+//        the eps ADD and the RSQRT folded into one step function), and the
+//        tail reads the row from the delay buffer
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -85,7 +95,7 @@
 #define NPU_WCOMP_ENABLE 0
 #endif
 #ifndef NPU_REV
-#define NPU_REV 18
+#define NPU_REV 20
 #endif
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
@@ -170,6 +180,7 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_YSRC 2048u       // SQDIFF (row sums only, rev 12): keep the STORE operand, write it back
 #define NPU_FLAG_TBL 4096u        // with YSRC and TWO (rev 13): per-row result table, rows summed at write-back
 #define NPU_FLAG_WCOMP 8192u      // FC (rev 17): 4-lane Canonical Huffman compressed weight stream
+#define NPU_FLAG_LN1P 8192u       // LNTAIL (rev 20): one-pass LayerNorm (the same bit; WCOMP is FC only)
 #define NPU_FLAG_OUTER 16384u     // FC (rev 18): with TO_X = compact_x; without TO_X = d-major outer-product
 #define NPU_FLAG_ACT_RST 32768u   // FC (rev 18): reset active-channel compaction counter at block 0
 
@@ -1615,12 +1626,34 @@ static inline void npu_stage_cfg(uint32_t base, const NpuStage& s) {
 static inline bool npu_lntail_to_x_supported(const NpuLnTailJob& j) {
   return NPU_REV >= 7 && j.cols <= NPU_FC_MAX_OUTC;
 }
+// One-pass LayerNorm (rev 20), what npu_lntail_run() takes besides the job:
+//   tab   256 tables of 256 bytes, tab[(uint8_t)mean * 256 + (uint8_t)x] =
+//         SQUARED_DIFFERENCE(x, mean) of the group; 256-byte aligned, in DDR
+//   seg   128 words {r [25:18], threshold [17:0] signed}, thresholds
+//         non-decreasing, unused entries +131071: r of a row is the r of the
+//         last entry whose threshold is <= the row's sum of table values, or
+//         r0 when there is none
+// Only with x in the Y store, y kept on-chip and cols a multiple of four.
+struct NpuLnOnePass {
+  const uint8_t* tab = nullptr;
+  const uint32_t* seg = nullptr;
+  int8_t r0 = 0;
+};
+enum { NPU_LN1P_SEGS = 128, NPU_LN1P_THR_MAX = 131071, NPU_LN1P_THR_MIN = -131072 };
+static inline bool npu_lntail_one_pass_supported(const NpuLnTailJob& j) {
+  return NPU_REV >= 20 && (j.cols & 3) == 0 && j.cols <= NPU_EW_MAX_COLS;
+}
 static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false,
                                   bool x_in_ystore = false,
-                                  bool keep_y_out = false) {
+                                  bool keep_y_out = false,
+                                  const NpuLnOnePass* one_pass = nullptr) {
   if (NPU_REV < 14) {
     x_in_ystore = false;
     keep_y_out = false;
+  }
+  if (NPU_REV < 20 || !x_in_ystore || !keep_y_out ||
+      (one_pass != nullptr && one_pass->tab == nullptr)) {
+    one_pass = nullptr;
   }
   const size_t bytes = (size_t)j.rows * j.cols;
   if (!x_in_ystore) npu_clean_range(j.x, bytes);
@@ -1632,6 +1665,7 @@ static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false,
       (overlap ? NPU_FLAG_WB_OVERLAP : 0) |
       (keep_y_out ? NPU_FLAG_KEEP_Y : 0) |
       (x_in_ystore ? NPU_FLAG_YSRC : 0) | (two ? NPU_FLAG_TWO : 0) |
+      (one_pass != nullptr ? NPU_FLAG_LN1P : 0) |
       (to_x ? NPU_FLAG_TO_X | NPU_FLAG_XBLK(NPU_LN_X_BLOCK) : 0);
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_LNTAIL);
   cfu_op5(0, NPU_FC_FLAGS, flags);
@@ -1640,7 +1674,8 @@ static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false,
   cfu_op5(0, NPU_FC_OUTC, j.cols);
   cfu_op5(0, NPU_FC_YSTRIDE, j.cols);
   cfu_op5(0, NPU_FC_Y_PTR, j.out);
-  cfu_op5(0, NPU_FC_W_PTR, j.x);
+  cfu_op5(0, NPU_FC_W_PTR, one_pass != nullptr ? (const void*)one_pass->tab
+                                               : (const void*)j.x);
   cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)bytes / 4u);
   npu_stage_cfg(NPU_FC_L1, j.stage[0]);
   npu_stage_cfg(NPU_FC_L2, j.stage[1]);
@@ -1651,7 +1686,13 @@ static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false,
   cfu_op5(0, NPU_FC_OUT_OFF, j.stage[4].output_offset);
   cfu_op5(0, NPU_FC_ACT_MIN, j.stage[4].activation_min);
   cfu_op5(0, NPU_FC_ACT_MAX, j.stage[4].activation_max);
-  npu_vec_load_bytes(NPU_VEC_ROW, j.r, j.rows);
+  if (one_pass != nullptr) {
+    // r comes out of the pass itself
+    npu_vec_load_words(4 /* rmult */, one_pass->seg, NPU_LN1P_SEGS);
+    cfu_op5(0, NPU_FC_CS_PTERM, (uint32_t)(uint8_t)one_pass->r0);
+  } else {
+    npu_vec_load_bytes(NPU_VEC_ROW, j.r, j.rows);
+  }
   npu_vec_load_bytes(NPU_VEC_ROW2, j.mean, j.rows);
   npu_vec_load_bytes(NPU_VEC_COL, j.gamma, j.cols);
   npu_vec_load_words(NPU_VEC_COLW, j.beta_scaled, j.cols);

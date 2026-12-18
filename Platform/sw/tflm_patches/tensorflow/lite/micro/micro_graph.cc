@@ -158,16 +158,46 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
       subgraph_allocations_[subgraph_idx].node_and_registrations;
 #if defined(TFLM_MODEL_ENABLED) && GRAPH_OPT_ENABLE
   if (context_->profiler == nullptr && subgraph_idx == 0) {
+    // Most nodes are skipped (dead, or done by an earlier node's NPU job).
+    // What the skip test needs of a node, its single output tensor and
+    // whether it is a RESHAPE / TRANSPOSE, never changes: it is kept in two
+    // small arrays, so a skipped node costs no read of the node (arena) nor
+    // of its output list (model data), each a cache miss.
+    enum { kSkipNodes = 512 };
+    static int16_t skip_out[kSkipNodes];   // -1: no or several outputs
+    static uint8_t skip_rt[kSkipNodes];
+    static const NodeAndRegistration* skip_for = nullptr;
+    static uint32_t skip_count = 0;
+    if (skip_for != nar || skip_count != operators_size) {
+      for (size_t i = 0; i < operators_size && i < kSkipNodes; ++i) {
+        const TfLiteNode* n = &nar[i].node;
+        const int code = nar[i].registration->builtin_code;
+        const bool one = n->outputs != nullptr && n->outputs->size == 1 &&
+                         n->outputs->data[0] >= 0 && n->outputs->data[0] < 32768;
+        skip_out[i] = one ? static_cast<int16_t>(n->outputs->data[0]) : -1;
+        skip_rt[i] = code == BuiltinOperator_RESHAPE ||
+                     code == BuiltinOperator_TRANSPOSE;
+      }
+      skip_for = nar;
+      skip_count = operators_size;
+    }
+    gplan::SetNodesChecked(true);
     for (size_t i = 0; i < operators_size; ++i) {
-      TfLiteNode* node = &nar[i].node;
-      const TfLiteRegistration* registration = nar[i].registration;
-      if (fastnode::SkipNode(context_, node, registration->builtin_code)) {
+      if (i < kSkipNodes && skip_out[i] >= 0) {
+        if (fastnode::SkipOutput(context_, skip_out[i], skip_rt[i] != 0)) {
+          continue;
+        }
+      } else if (fastnode::SkipNode(context_, &nar[i].node,
+                                    nar[i].registration->builtin_code)) {
         continue;
       }
+      TfLiteNode* node = &nar[i].node;
+      const TfLiteRegistration* registration = nar[i].registration;
       TFLITE_DCHECK(registration->invoke);
       TfLiteStatus invoke_status = registration->invoke(context_, node);
       allocator_->ResetTempAllocations();
       if (invoke_status != kTfLiteOk) {
+        gplan::SetNodesChecked(false);
         if (invoke_status == kTfLiteError) {
           MicroPrintf("Node %s (number %d) failed to invoke with status %d",
                       OpNameFromRegistration(registration), i, invoke_status);
@@ -175,6 +205,7 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
         return invoke_status;
       }
     }
+    gplan::SetNodesChecked(false);
     current_subgraph_index_ = previous_subgraph_idx;
     return kTfLiteOk;
   }

@@ -166,6 +166,22 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 - **結果**：105 MHz 時序一次收斂（**WNS +0.002 ns、WHS +0.006 ns、WPWS +0.206 ns**，51.5 k LUT / 49.7 k FF / 129 BRAM / 240 DSP），門級網表回放 5 組全數 `mismatching_cycles=0`。
 - **板上實測**：5 / 5 PASS，5 筆合計 **382 ms**（`40,156,195` cycles；`public_test_0` 至 `public_test_4` **全部 5 筆皆穩定 76 ms**，單筆純節點總和降至 `7.99 M` cycles，逐節點 checksum `33_105mhz_rev17_wcomp.trace` 與 host 參考 0 mismatch）。
 
+## 第 44 步：NPU rev 20，LayerNorm 一趟完成、`[PAD]` embedding 列預算與 CPU 簿記（100 MHz，板上 5 筆 314 ms）
+
+第 42、43 步（FFN2 動態跳零、4-lane LN 尾段、關掉 Huffman 解碼器）見 `HISTORY.md`。
+
+- **問題**：一個全寬 LayerNorm 要對 Y store 掃兩趟：變異數一趟（每列先用兩條 lane 算出 256 項的查表，再查表加總）17.4k cycles，尾段一趟 16.1k，加上兩次 MEAN 與各張表的載入，共 39.1k NPU cycles。尾段要用的 `r`（變異數的倒數平方根）必須等該列整列加總完才知道，所以兩趟無法直接合併。
+- **LayerNorm 一趟完成**（`npu_fc.v` 的 `f_ln1p`，`FLAGS` bit 13；軟體在 `fast_node.cc` 的 `BuildOnePass`、`GroupRun`，`npu_api.h` 的 `npu_lntail_run`）：
+  - 每列的查表只由該列的 mean 代碼決定，所以每個 LayerNorm 的 256 張表（256 x 256 byte）在 `Prepare` 用該群組 `SQUARED_DIFFERENCE` 節點自己的元素函式算好、寫回 DDR。NPU 每列用 64 個 beat 把該列的表載入 `gt0..3`（提前兩列發出讀取請求，資料在讀取 FIFO 裡等）。
+  - 掃描 Y store 加總的同時，把讀到的 word 存進兩列深的延遲緩衝（`xdly`，LUT RAM）。
+  - 第二個 MEAN 的 255 個門檻、epsilon ADD 的查表和 RSQRT 的查表在 `Prepare` 折成一個「列總和 -> r」的階梯函式（最多 127 階，放在 `rmult`）；一列掃完後用 7 步二分搜尋（約 15 cycles）得到 r。
+  - 尾段（4 lane）從延遲緩衝讀同一列的 x，落後掃描一列多一點。穩態每列 128 cycles，一個 LayerNorm 19.8k NPU cycles。
+  - 不能用一趟的情況（RSQRT 對某個變異數代碼無定義、階梯超過 127 階、輸出要寫回 DDR、最後一層只算第 0 列的兩個 LayerNorm）照舊走兩趟。
+- **`[PAD]` embedding 列**（`fast_kernel.h` 的 `PlanGatheredAdd`、`TryNpuGathered`）：embedding 的 `ADD` 一個運算元是 GATHER 的常數表、另一個是常數，所以表的第 0 列（`[PAD]`）對每個位置的結果與輸入無關。`Prepare` 把 125 列全算好（連同列總和，以及後面 LayerNorm 第一個 MEAN 對這些列的結果）；推論時如果 token 序列結尾是一串 0，就用 `OP_YLOAD` 載入這些列，只計算前面真正的 token。sample 1（2 個真實 token）的 embedding `ADD` 從 81.2k 降到 18.3k NPU cycles；125 個真實 token 的輸入不受影響。
+- **CPU 端的簿記**：整顆 SoC 模擬的 PC 剖析顯示一筆推論 5.70M cycles 中有 0.72M 不在等 NPU，分布很平，幾乎都是 cache miss（一次簿記呼叫約 150 cycles）。做了四件事：`graph_plan.cc` 把每個 tensor 的七個狀態陣列併成一筆 16-byte 紀錄（`TensorForm`）加一個旗標 byte；`micro_graph.cc` 的快速迴圈把每個節點的輸出 tensor 記在小陣列裡，被跳過的節點不再讀節點本身（`fastnode::SkipOutput`）；kernel 開頭的死節點檢查在快速迴圈內不重做（`gplan::SetNodesChecked`）；FFN down-projection 轉置權重池對齊 4 KB（原本每 8 個 512-byte 列有 1 列跨 4 KB 邊界，NPU 要多發一個讀取 burst；池子落在哪個位址取決於前面連結了多少東西）。
+- **驗證**：新的 `--selftest-ln1p`（隨機查表、門檻、mean 代碼與尾段參數，含 AXI 停頓與 dirty 寫回注入）、cosim-full 與 10 筆隨機輸入逐節點 bit-exact、快速迴圈（`HOST_NO_PROFILER=1`）、強制走兩趟路徑（`--ln-two-pass`）、不用預算列（`--no-pad-rows`）、`--ln-cpu` 也 bit-exact、opt-check 35 筆、7 個突變中 6 個被測試抓到（剩下一個是在現有時序下不會成為限制條件的保護閘，另有模擬斷言）、網表回放（加入 ln1p 一組）全數 0 mismatch、整顆 SoC 模擬。
+- **結果**：100 MHz，WNS +0.112 ns、WHS +0.008 ns，55.3 k LUT（合成後 +367）。板上 5 / 5 PASS，5 筆合計 **314 ms**（`31,499,578` cycles，每筆 58–66 ms），逐節點 checksum（`36_100mhz_ln_one_pass.trace`）與 host 參考 0 mismatch。
+
 ## 驗證
 
 每個改動都跑：

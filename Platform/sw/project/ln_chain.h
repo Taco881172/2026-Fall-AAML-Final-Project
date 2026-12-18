@@ -68,6 +68,12 @@ inline int& ForcedCpu() {
   static int forced = 0;
   return forced;
 }
+// Host tests (--ln-two-pass): the LayerNorm group without the one-pass job of
+// rev 20, i.e. the SQUARED_DIFFERENCE / MEAN / tail jobs of rev 14.
+inline int& ForcedTwoPass() {
+  static int forced = 0;
+  return forced;
+}
 
 // n1..n4, in two steps (fast_node.cc repeats them from a recording).
 // CanDefer: may the node with this role be deferred now? (Role 1 starts a
@@ -497,9 +503,19 @@ inline void Finished(const gplan::LnChain& c, int rows, bool full,
 // Finish() with a job captured from an earlier Run() of the same node
 // (fast_node.h, the LayerNorm group): the same job, the same bookkeeping,
 // without n1..n4 having recorded anything this time.
+// Whether FinishJob() would leave Y on-chip only (the one-pass LayerNorm needs
+// that): the same decision, asked before the group starts.
+inline bool WouldKeepOut(const NpuLnTailJob& job, bool keep_y_out) {
+  bool x_unused = false;
+  return (NPU_REV >= 14) && keep_y_out && gplan::XStoreTensor() < 0 &&
+         gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr &&
+         npu_lntail_to_x_supported(job);
+}
+
 inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
                       bool full, bool mean_use, int out_index,
-                      bool x_in_ystore = false, bool keep_y_out = false) {
+                      bool x_in_ystore = false, bool keep_y_out = false,
+                      const NpuLnOnePass* one_pass = nullptr) {
   gplan::ClearRowSums(out_index);
   gplan::SetPeriod(out_index, 0);
   NpuPromiseScope promises;
@@ -518,7 +534,8 @@ inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
                     gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr &&
                     npu_lntail_to_x_supported(job);
   const bool keep_out = (NPU_REV >= 14) && keep_y_out && to_x;
-  npu_lntail_run(job, to_x, (NPU_REV >= 14) && x_in_ystore, keep_out);
+  if (one_pass != nullptr) npu_promise_in_ddr(one_pass->seg);  // written back at Prepare
+  npu_lntail_run(job, to_x, (NPU_REV >= 14) && x_in_ystore, keep_out, one_pass);
   Finished(c, job.rows, full, mean_use, to_x, out_index, keep_out);
 }
 

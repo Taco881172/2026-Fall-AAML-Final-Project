@@ -210,6 +210,11 @@ struct LnGroup {
   NpuLnTailJob tail;
   bool full, mean_use;
   bool x_local, y_onchip;
+  NpuLnOnePass one_pass;   // rev 20; tab == nullptr: not available
+  // The first MEAN's result for rows whose sums are not in the NPU
+  // (graph_plan.h, SetRowSumsKept), computed at Prepare from the kept sums.
+  bool kept_ok;
+  int8_t kept_mean[NPU_EW_MAX_ROWS + 3];
 };
 struct MeanCand {
   const TfLiteNode* node;
@@ -230,6 +235,97 @@ SqCand sq_cand[kSqCands];
 int group_used = 0, mean_cands = 0, sq_cands = 0;
 uint8_t group_of[kMaxTensors];   // by the first MEAN's output: slot + 1
 int group_open = -1;             // the group being recorded
+
+#if NPU_REV >= 20
+// ---- the one-pass LayerNorm (npu_api.h, rev 20) ------------------------------
+// Built at Prepare from what the group's own nodes compute, so the pass gives
+// exactly their results:
+//   tab[(uint8_t)mean][(uint8_t)x]  the SQUARED_DIFFERENCE node's result
+//   seg / r0   row sum of those -> r: the second MEAN (pos = number of its
+//              thresholds <= sum, output pos - 128), the eps ADD's table and the
+//              RSQRT's table, as one step function of the sum
+// Not built (the two-pass path stays) when the RSQRT is undefined for some
+// variance code or the step function has more than 128 steps.
+const int kOnePassTabs = 24;
+struct OnePassKey {
+  fastops::ScaleTables tables;
+  int32_t out[5];
+  bool x_first;
+};
+alignas(4096) uint8_t one_pass_tab[kOnePassTabs][65536];
+alignas(64) uint32_t one_pass_seg[kGroupPool][NPU_LN1P_SEGS];
+OnePassKey one_pass_key[kOnePassTabs];
+int one_pass_tabs = 0;
+
+void BuildOnePass(LnGroup* g, int slot, const fastops::ScaleTables& t_sq,
+                  const tflite::ArithmeticParams& sq_params, bool x_first) {
+  g->one_pass = NpuLnOnePass();
+  if (lnchain::ForcedTwoPass() != 0 || !npu_lntail_one_pass_supported(g->tail) ||
+      g->thr2 == nullptr || slot < 0 || slot >= kGroupPool) {
+    return;
+  }
+  const LutRec& e = lut_pool[g->eps_slot];
+  const RsqrtRec& q = rsqrt_pool[g->rsqrt_slot];
+  if (e.lut == nullptr || q.lut == nullptr) return;
+  int8_t r_of[256];
+  for (int pos = 0; pos < 256; ++pos) {
+    const int8_t ve = e.lut[static_cast<uint8_t>(pos ^ 0x80)];
+    if (ve < q.min_in) return;
+    r_of[pos] = q.lut[static_cast<uint8_t>(ve)];
+  }
+  uint32_t* seg = one_pass_seg[slot];
+  int n = 0;
+  for (int i = 1; i < 256; ++i) {
+    if (r_of[i] == r_of[i - 1]) continue;
+    if (n >= NPU_LN1P_SEGS - 1) return;
+    int32_t t = g->thr2[i - 1];
+    if (t > NPU_LN1P_THR_MAX) t = NPU_LN1P_THR_MAX;
+    if (t < NPU_LN1P_THR_MIN) t = NPU_LN1P_THR_MIN;
+    seg[n++] = (static_cast<uint32_t>(static_cast<uint8_t>(r_of[i])) << 18) |
+               (static_cast<uint32_t>(t) & 0x3FFFFu);
+  }
+  for (; n < NPU_LN1P_SEGS; ++n) seg[n] = static_cast<uint32_t>(NPU_LN1P_THR_MAX);
+
+  OnePassKey key;
+  memset(&key, 0, sizeof(key));
+  key.tables = t_sq;
+  key.out[0] = sq_params.output_multiplier;
+  key.out[1] = sq_params.output_shift;
+  key.out[2] = sq_params.output_offset;
+  key.out[3] = sq_params.quantized_activation_min;
+  key.out[4] = sq_params.quantized_activation_max;
+  key.x_first = x_first;
+  int k = 0;
+  for (; k < one_pass_tabs; ++k) {
+    const OnePassKey& o = one_pass_key[k];
+    if (memcmp(&o.tables, &key.tables, sizeof(key.tables)) == 0 &&
+        memcmp(o.out, key.out, sizeof(key.out)) == 0 &&
+        o.x_first == key.x_first) {
+      break;
+    }
+  }
+  if (k == one_pass_tabs) {
+    if (one_pass_tabs >= kOnePassTabs) return;
+    const fastops::AddLike f = {sq_params, t_sq, fastops::kSquaredDifference};
+    uint8_t* tab = one_pass_tab[k];
+    for (int m = 0; m < 256; ++m) {
+      const int8_t mean = static_cast<int8_t>(static_cast<uint8_t>(m));
+      for (int v = 0; v < 256; ++v) {
+        const int8_t x = static_cast<int8_t>(static_cast<uint8_t>(v));
+        tab[m * 256 + v] =
+            static_cast<uint8_t>(x_first ? f(x, mean) : f(mean, x));
+      }
+    }
+    npu_clean_range_force(tab, 65536);   // the NPU reads it from DDR
+    one_pass_key[k] = key;
+    ++one_pass_tabs;
+  }
+  npu_clean_range_force(seg, sizeof(uint32_t) * NPU_LN1P_SEGS);
+  g->one_pass.tab = one_pass_tab[k];
+  g->one_pass.seg = seg;
+  g->one_pass.r0 = r_of[0];
+}
+#endif  // NPU_REV >= 20
 #endif
 
 // The pool slot for a recording of this kind for `out`: its own one again,
@@ -724,6 +820,22 @@ void PlanFinished(TfLiteContext* context) {
     g.mean_use = tr.mean_use;
     g.x_local = gplan::LnXOnlyInGroup(context, ch.mean);
     g.y_onchip = gplan::LnYOnChipOnly(context, out);
+#if NPU_REV >= 20
+    BuildOnePass(&g, group_used - 1, t_sq, sc->params, s1);
+#endif
+    g.kept_ok = false;
+    int kept_rows = 0;
+    const int32_t* kept = fastkernel::GatheredPadSums(ch.x, &kept_rows);
+    if (kept != nullptr && kept_rows >= rows1) {
+      for (int r = 0; r < rows1; ++r) {
+        int pos = 0;
+        for (int step = 128; step > 0; step >>= 1) {
+          if (g.thr1[pos + step - 1] <= kept[r]) pos += step;
+        }
+        g.kept_mean[r] = static_cast<int8_t>(pos - 128);
+      }
+      g.kept_ok = true;
+    }
   }
   mean_cands = sq_cands = 0;
 #endif
@@ -788,6 +900,8 @@ void GroupMean(TfLiteContext* context, int in, int out,
   g.out1 = out_data;
   g.x_local = gplan::LnXOnlyInGroup(context, out);
   g.y_onchip = false;
+  g.one_pass = NpuLnOnePass();   // only groups assembled at Prepare have it
+  g.kept_ok = false;
   group_open = group_of[out] - 1;
 }
 
@@ -896,10 +1010,15 @@ bool GroupRun(const TfLiteNode* node) {
   //       gathered embedding ADD).
   int ys_rows = 0, ys_cols = 0;
   gplan::YStoreShape(&ys_rows, &ys_cols);
+  // (kept_from < rows1: the sums of those rows are not in the NPU; the MEAN
+  // job's bytes for them are replaced by the values computed at Prepare)
+  int kept_from = g.rows1;
   const bool from_ystore =
-      gplan::RowSumsInNpu(g.x, g.rows1, g.cols) &&
+      gplan::RowSumsInNpuFrom(g.x, g.rows1, g.cols, &kept_from) &&
       gplan::YStoreTensor() == g.x && gplan::YStoreShared() &&
       ys_rows == g.sqjob.rows && ys_cols == g.cols;
+  if (from_ystore && kept_from < g.rows1 && !g.kept_ok) return false;
+  const bool mean_patched = from_ystore && kept_from < g.rows1;
   const int32_t* cpu_sums = nullptr;
   if (!from_ystore) {
     const size_t x_bytes =
@@ -914,6 +1033,63 @@ bool GroupRun(const TfLiteNode* node) {
   group_open = -1;
 
   const bool keep_x_onchip = (NPU_REV >= 14) && from_ystore && g.x_local;
+#if NPU_REV >= 20
+  // rev 20: the whole group in one pass. The SQUARED_DIFFERENCE, its MEAN,
+  // the eps ADD and the RSQRT are inside the tail job (their tensors have no
+  // reader outside the group: graph_plan.cc checks that for LnGroupStart), so
+  // this is decided before any of them would run. Needs X only in the Y
+  // store, Y staying on-chip, and the eps ADD's constant as it was planned.
+  if (g.one_pass.tab != nullptr && keep_x_onchip &&
+      lnchain::ForcedTwoPass() == 0) {
+    const LutRec& e = lut_pool[g.eps_slot];
+    const bool keep_y_onchip =
+        g.y_onchip && fastkernel::ForcedResAddFallback() == 0 &&
+        attn::ForcedFallback() == 0;
+    if (e.var == g.var && gplan::PlainTensor(e.scalar) &&
+        !attn::Pending(e.scalar) && e.e_scalar->data.int8[0] == e.value &&
+        lnchain::WouldKeepOut(g.tail, keep_y_onchip)) {
+      {
+        NpuPromiseScope promises;
+        npu_promise_in_ddr(g.thr1);
+        npu_mean_run(g.thr1, g.rows1, g.out1);
+        gplan::ResetForm(g.mean);
+        gplan::SetPeriod(g.mean, 0);
+        if (mean_patched) {
+          // (written by the CPU: the tail's load of the means walks the cache)
+          memcpy(g.out1 + kept_from, g.kept_mean + kept_from,
+                 static_cast<size_t>(g.rows1 - kept_from));
+        } else {
+          gplan::SetInDdrPrefix(g.mean, static_cast<uint32_t>(g.rows1));
+        }
+      }
+      gplan::FreshOutput(g.sq, true);
+      gplan::FreshOutput(g.var, true);
+      gplan::FreshOutput(g.ve, true);
+      gplan::FreshOutput(g.r, true);
+      gplan::FreshOutput(g.chain.s, true);
+      gplan::FreshOutput(g.chain.a, true);
+      gplan::FreshOutput(g.chain.m, true);
+      gplan::FreshOutput(g.chain.d, true);
+      absorbed[g.sq] = 1;
+      absorbed[g.var] = 1;
+      absorbed[g.ve] = 1;
+      absorbed[g.r] = 1;
+      absorbed[g.chain.s] = 1;
+      absorbed[g.chain.a] = 1;
+      absorbed[g.chain.m] = 1;
+      absorbed[g.chain.d] = 1;
+      gplan::ResetForm(g.y);
+      attn::MarkVirtual(g.y, false);
+      gplan::ConsumeYStore(g.x);
+      lnchain::FinishJob(g.chain, g.tail, g.full, g.mean_use, g.y,
+                         /*x_in_ystore=*/true, /*keep_y_out=*/true,
+                         &g.one_pass);
+      absorbed[g.y] = 1;
+      FAST_NODE_COUNT(hits, kLnTail);
+      return true;
+    }
+  }
+#endif
   if (from_ystore) {
     // 1. MEAN(X): the NPU, from the row sums (reduce_common.cc, MeanFast)
     {
@@ -922,7 +1098,12 @@ bool GroupRun(const TfLiteNode* node) {
       npu_mean_run(g.thr1, g.rows1, g.out1);
       gplan::ResetForm(g.mean);
       gplan::SetPeriod(g.mean, 0);
-      gplan::SetInDdrPrefix(g.mean, static_cast<uint32_t>(g.rows1));
+      if (mean_patched) {
+        memcpy(g.out1 + kept_from, g.kept_mean + kept_from,
+               static_cast<size_t>(g.rows1 - kept_from));
+      } else {
+        gplan::SetInDdrPrefix(g.mean, static_cast<uint32_t>(g.rows1));
+      }
     }
     // 2. SQUARED_DIFFERENCE(X, mean): X in the Y store; rev 14 sums it on-chip
     //    without writing X to DDR when X has no readers outside this group.
@@ -933,11 +1114,11 @@ bool GroupRun(const TfLiteNode* node) {
       sq.store_writeback = false;
       sq.store_keep = true;
       NpuPromiseScope promises;
-      npu_promise_in_ddr(g.out1);
+      if (!mean_patched) npu_promise_in_ddr(g.out1);
       npu_ew_run(sq);
     } else {
       NpuPromiseScope promises;
-      npu_promise_in_ddr(g.out1);
+      if (!mean_patched) npu_promise_in_ddr(g.out1);
       npu_ew_run(g.sqjob);
       gplan::YStoreWritten(g.x);
     }
@@ -1046,30 +1227,34 @@ bool Absorbed(const TfLiteNode* node) {
   return true;
 }
 
+bool SkipOutput(TfLiteContext* context, int out, bool reshape_or_transpose) {
+  if (gplan::IsDeadTensor(out)) return true;
+  if (InRange(out) && absorbed[out]) {
+    absorbed[out] = 0;
+    return true;
+  }
+  if (reshape_or_transpose) {
+    const int end = gplan::ChainEndOf(context, out);
+    if (end >= 0 && gplan::Provided(end)) {
+      if (out != end) {
+        gplan::ResetForm(out);
+        gplan::SetVirtual(out);
+      } else if (gplan::Alias(end) == nullptr) {
+        gplan::SetVirtual(out);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 bool SkipNode(TfLiteContext* context, const TfLiteNode* node,
               int builtin_code) {
   if (node->outputs == nullptr || node->outputs->size < 1) return false;
   if (node->outputs->size == 1) {
-    const int out = node->outputs->data[0];
-    if (gplan::IsDeadTensor(out)) return true;
-    if (InRange(out) && absorbed[out]) {
-      absorbed[out] = 0;
-      return true;
-    }
-    if (builtin_code == tflite::BuiltinOperator_RESHAPE ||
-        builtin_code == tflite::BuiltinOperator_TRANSPOSE) {
-      const int end = gplan::ChainEndOf(context, out);
-      if (end >= 0 && gplan::Provided(end)) {
-        if (out != end) {
-          gplan::ResetForm(out);
-          gplan::SetVirtual(out);
-        } else if (gplan::Alias(end) == nullptr) {
-          gplan::SetVirtual(out);
-        }
-        return true;
-      }
-    }
-    return false;
+    return SkipOutput(context, node->outputs->data[0],
+                      builtin_code == tflite::BuiltinOperator_RESHAPE ||
+                          builtin_code == tflite::BuiltinOperator_TRANSPOSE);
   }
   for (int i = 0; i < node->outputs->size; ++i) {
     if (!gplan::IsDeadTensor(node->outputs->data[i])) return false;

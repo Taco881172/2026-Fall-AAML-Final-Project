@@ -33,7 +33,7 @@ VBIN=$(dirname "$(readlink -f "$(command -v vivado)")")
 mkdir -p "$WORK" && cd "$WORK" || exit 2
 
 echo ">> recording vectors from the co-simulation"
-for t in ln:6 fc:5 ew:12 mat:8 attn:4; do
+for t in ln:6 ln1p:8 fc:5 ew:12 mat:8 attn:4; do
   n=${t%%:*}; c=${t##*:}
   NPU_SELFTEST_SMALL=1 NPU_VEC_DUMP=$WORK/vec_$n.txt "$COSIM" "$MODEL" --selftest-$n $c --dc-dirty 20 > cosim_$n.log 2>&1
   grep -q 'ALL PASS' cosim_$n.log || { echo "co-simulation self-test $n failed, see $WORK/cosim_$n.log"; exit 2; }
@@ -49,15 +49,15 @@ rm -rf xsim.dir
 "$VBIN/xelab" -L unisims_ver tb glbl -s replay > xelab.log 2>&1 \
   || { echo "elaboration failed, see $WORK/xelab.log"; exit 2; }
 
-echo ">> replaying (five simulations in parallel)"
-for n in ln fc ew mat attn; do
+echo ">> replaying (six simulations in parallel)"
+for n in ln ln1p fc ew mat attn; do
   # a copy of the snapshot each: runs that share one pick up each other's arguments
   rm -rf run_$n && mkdir run_$n && cp -r xsim.dir run_$n/xsim.dir
   ( cd run_$n && "$VBIN/xsim" replay -R -testplusarg vec=$WORK/vec_$n.txt > ../xsim_$n.log 2>&1 ) &
 done
 wait
 status=0
-for n in ln fc ew mat attn; do
+for n in ln ln1p fc ew mat attn; do
   r=$(grep -E 'RESULT' xsim_$n.log | head -1)
   echo "$n: ${r:-no result, see $WORK/xsim_$n.log}"
   echo "$r" | grep -q 'mismatching_cycles=0 ' || status=1

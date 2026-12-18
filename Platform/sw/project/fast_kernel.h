@@ -14,6 +14,7 @@
 #include "graph_plan.h"
 #include "npu_api.h"
 #include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/micro/micro_context.h"
 
@@ -328,6 +329,118 @@ inline bool TryNpuFcResAdd(const fastops::AddLike& f, const NpuFcJob& fc,
   return true;
 }
 
+// The gathered ADD below (the embedding sum) for the rows that gather table
+// row 0 ([PAD] in this model's vocabulary): with a constant other operand
+// those rows do not depend on the input, so all of them are computed once at
+// Prepare, with the node's own element function, and kept in DDR. An Invoke
+// whose index list ends in a run of zeros loads them into the Y store instead
+// of computing that run (which was one element per cycle). Used only when
+// table, operand, shape and parameters are the ones the rows were made from.
+struct GatheredPad {   // (no initializers: it must stay in .bss, 64 KB)
+  bool valid;
+  int out;
+  const int8_t* table;
+  const int8_t* other;
+  const fastops::ScaleTables* tables;
+  int32_t out_params[5];
+  int rows, cols;
+  bool gathered_first;
+  int32_t sums[NPU_EW_MAX_ROWS];
+  alignas(64) int8_t rows_data[NPU_EW_MAX_ROWS * NPU_EW_MAX_COLS];
+};
+inline GatheredPad& GatheredPadState() {
+  static GatheredPad state;
+  return state;
+}
+// Row sums of the kept rows for the tensor (all `*rows` of them), or nullptr.
+inline const int32_t* GatheredPadSums(int out_tensor, int* rows) {
+  const GatheredPad& s = GatheredPadState();
+  if (!s.valid || s.out != out_tensor) return nullptr;
+  *rows = s.rows;
+  return s.sums;
+}
+// Prepare of an ADD: in1 / in2 / out are the node's tensors.
+inline void PlanGatheredAdd(const TfLiteNode* node, const TfLiteTensor* in1,
+                            const TfLiteTensor* in2, const TfLiteTensor* out,
+                            const tflite::ArithmeticParams& p) {
+#if NPU_ENABLE
+  const int t1 = node->inputs->data[0], t2 = node->inputs->data[1];
+  const int out_index = node->outputs->data[0];
+  const int8_t* table = nullptr;
+  int table_rows = 0, table_cols = 0;
+  const bool g1 = gplan::GatherTableOf(t1, &table, &table_rows, &table_cols);
+  const bool g2 = !g1 && gplan::GatherTableOf(t2, &table, &table_rows, &table_cols);
+  if (!g1 && !g2) return;
+  const TfLiteTensor* other = g1 ? in2 : in1;
+  fastops::Geometry g;
+  if (in1->type != kTfLiteInt8 || in2->type != kTfLiteInt8 ||
+      out->type != kTfLiteInt8 || !tflite::IsConstantTensor(other) ||
+      other->data.int8 == nullptr || table == nullptr || table_rows < 1 ||
+      !Geometry(in1->dims, in2->dims, out->dims, &g) ||
+      g.kind1 != fastops::kFull || g.kind2 != fastops::kFull ||
+      g.cols != table_cols || g.rows < 2 || g.rows > NPU_EW_MAX_ROWS ||
+      g.cols > NPU_EW_MAX_COLS || (g.cols & 3) != 0) {
+    return;
+  }
+  fastops::ScaleTables scratch;
+  const fastops::ScaleTables& tables = ScaleTablesFor(out_index, p, &scratch);
+  if (&tables == &scratch) return;
+  GatheredPad& s = GatheredPadState();
+  s.valid = false;
+  const fastops::AddLike f = {p, tables, fastops::kAdd};
+  const int8_t* o = other->data.int8;
+  for (int r = 0; r < g.rows; ++r) {
+    int32_t sum = 0;
+    for (int c = 0; c < g.cols; ++c) {
+      const int8_t a = table[c], b = o[r * g.cols + c];
+      const int8_t y = g1 ? f(a, b) : f(b, a);
+      s.rows_data[r * g.cols + c] = y;
+      sum += y;
+    }
+    s.sums[r] = sum;
+  }
+  npu_clean_range_force(s.rows_data, static_cast<size_t>(g.rows) * g.cols);
+  s.out = out_index;
+  s.table = table;
+  s.other = o;
+  s.tables = &tables;
+  s.out_params[0] = p.output_multiplier;
+  s.out_params[1] = p.output_shift;
+  s.out_params[2] = p.output_offset;
+  s.out_params[3] = p.quantized_activation_min;
+  s.out_params[4] = p.quantized_activation_max;
+  s.rows = g.rows;
+  s.cols = g.cols;
+  s.gathered_first = g1;
+  s.valid = true;
+#else
+  (void)node, (void)in1, (void)in2, (void)out, (void)p;
+#endif
+}
+#if NPU_ENABLE
+inline bool GatheredPadFits(const fastops::AddLike& f, int out_index,
+                            const int8_t* table, const int8_t* other, int rows,
+                            int cols, bool gathered_first) {
+  const GatheredPad& s = GatheredPadState();
+  return s.valid && f.combine == fastops::kAdd && s.out == out_index &&
+         s.table == table && s.other == other && s.rows == rows &&
+         s.cols == cols && s.gathered_first == gathered_first &&
+         s.tables == &f.t && s.out_params[0] == f.p.output_multiplier &&
+         s.out_params[1] == f.p.output_shift &&
+         s.out_params[2] == f.p.output_offset &&
+         s.out_params[3] == f.p.quantized_activation_min &&
+         s.out_params[4] == f.p.quantized_activation_max;
+}
+inline bool GatheredPadFits(const fastops::MulOp&, int, const int8_t*,
+                            const int8_t*, int, int, bool) {
+  return false;
+}
+inline int& ForcedNoGatheredPad() {   // host tests
+  static int forced = 0;
+  return forced;
+}
+#endif
+
 // One operand is not in memory as a tensor: its rows are rows of a constant
 // table (graph_plan.h, RowSource; what GATHER leaves for an ADD). The NPU does
 // the operation row by row, reading each row from the table itself, so the
@@ -394,6 +507,17 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
     npu_promise_in_ddr(other);
   }
   npu_promise_in_ddr(row0);
+  // The run of table row 0 at the end, when its rows are kept (see above) and
+  // loading them is the cheaper way: rows live.. are not computed.
+  int live = rows;
+  if (keep_y && other_full && rows > 1 && ForcedNoGatheredPad() == 0 &&
+      GatheredPadFits(f, out_index, src->table, other, rows, g.cols,
+                      s1 != nullptr)) {
+    int first = rows;
+    while (first > 0 && src->index[first - 1] == 0) --first;
+    // a kept row costs nothing more; each computed row before it a second load
+    if (rows - first >= 2 && (rows - first) * 4 > first) live = first;
+  }
   if (keep_y && other_full && rows > 1) {
     cfu_op5(0, NPU_FC_EW_RBASE, 0);
     cfu_op5(0, NPU_FC_X_SKIP, 0);
@@ -401,18 +525,35 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
     cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YLOAD);
     cfu_op5(0, NPU_FC_FLAGS, 0);
     cfu_op5(0, NPU_FC_ACCUM, g.cols);
-    cfu_op5(0, NPU_FC_X_PTR, other);
-    cfu_op5(0, NPU_FC_X_BEATS,
-            static_cast<uint32_t>(cols * static_cast<size_t>(rows)) / 4u);
-    npu_go(1);
-    gplan::SetResCopy(t_other, rows, g.cols);
+    if (live < rows) {
+      // every row from the kept results, then the other operand's rows over
+      // the ones still to be computed
+      cfu_op5(0, NPU_FC_X_PTR, GatheredPadState().rows_data);
+      cfu_op5(0, NPU_FC_X_BEATS,
+              static_cast<uint32_t>(cols * static_cast<size_t>(rows)) / 4u);
+      npu_go(1);
+      if (live > 0) {
+        cfu_op5(0, NPU_FC_ROWS, live);
+        cfu_op5(0, NPU_FC_X_PTR, other);
+        cfu_op5(0, NPU_FC_X_BEATS,
+                static_cast<uint32_t>(cols * static_cast<size_t>(live)) / 4u);
+        npu_go(1);
+      }
+      gplan::SetResCopy(-1, 0, 0);   // the residual store holds a mix now
+    } else {
+      cfu_op5(0, NPU_FC_X_PTR, other);
+      cfu_op5(0, NPU_FC_X_BEATS,
+              static_cast<uint32_t>(cols * static_cast<size_t>(rows)) / 4u);
+      npu_go(1);
+      gplan::SetResCopy(t_other, rows, g.cols);
+    }
     job.store_operand = s1 != nullptr ? 2 : 1;
 
     int cur_rows = 0;
     bool cur_col = false;
-    for (int r = 0; r < rows;) {
+    for (int r = 0; r < live;) {
       int run = 1;
-      while (r + run < rows && src->index[r + run] == src->index[r]) ++run;
+      while (r + run < live && src->index[r + run] == src->index[r]) ++run;
       const int8_t* row =
           src->table + static_cast<size_t>(src->index[r]) * cols;
       const bool want_col = run > 1;
@@ -427,7 +568,7 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
         npu_ew_run(job);
         cur_rows = run;
         cur_col = want_col;
-        if (run < rows) {
+        if (run < live) {
           cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
           cfu_op5(0, NPU_FC_W_BEATS, static_cast<uint32_t>(cols / 4u));
         }
@@ -480,6 +621,9 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
   }
   if (keep_y) {
     gplan::SetRowSumsInNpu(out_index, rows, g.cols);
+    if (live < rows) {
+      gplan::SetRowSumsKept(out_index, live, GatheredPadState().sums);
+    }
     gplan::SetVirtual(out_index);
     gplan::SetYStoreShared(out_index, rows, g.cols);
   } else if (sums) {

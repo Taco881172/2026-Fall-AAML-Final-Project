@@ -53,15 +53,27 @@ uint32_t prefix_bytes[kMaxTensors];
 uint32_t local_out_cols[kMaxTensors];
 int16_t local_in_plus1[kMaxTensors][2];
 uint32_t local_in_cols[kMaxTensors][2];
-uint32_t period[kMaxTensors];
+// (period, valid_bytes, alias_ptr, in_ddr_bytes: in `form` below)
 uint32_t group_row[kMaxTensors];
 uint32_t group_reps[kMaxTensors];
 // Forms: what the producer left behind this Invoke.
-uint32_t valid_bytes[kMaxTensors];     // 0 = all, else the leading bytes
-const void* alias_ptr[kMaxTensors];
-uint8_t virtual_now[kMaxTensors];
-uint8_t provided[kMaxTensors];
-uint32_t in_ddr_bytes[kMaxTensors];
+// What a tensor's memory holds right now, by tensor. One 16-byte record (two
+// tensors per D-cache line) and one byte of flags instead of seven arrays: a
+// ResetForm() or FreshOutput() then touches two cache lines, not seven (the
+// SoC simulation's profile had 150 cycles per call, all of it cache misses).
+struct TensorForm {
+  uint32_t period;        // SetPeriod
+  uint32_t valid_bytes;   // 0 = all, else the leading bytes
+  const void* alias_ptr;
+  uint32_t in_ddr_bytes;
+};
+struct TensorBits {
+  uint8_t virtual_now : 1;
+  uint8_t provided : 1;
+  uint8_t transposed_ready : 1;
+};
+alignas(32) TensorForm form[kMaxTensors];
+TensorBits bits[kMaxTensors];
 uint8_t const_in_ddr[kMaxTensors];
 // Static, from the graph.
 uint8_t consumers_aware[kMaxTensors];
@@ -121,6 +133,14 @@ bool column_sums_in_npu = false;
 uint32_t column_sums_job = 0;
 int32_t row_sums[gplan::kMaxRowSums];
 int row_sums_tensor = -1;
+// SetRowSumsKept: rows from here on take their sums from kept_sums
+int kept_from = -1;
+const int32_t* kept_sums = nullptr;
+// DeclareGatherTable
+const int kGatherTables = 4;
+int gather_out[kGatherTables] = {-1, -1, -1, -1};
+const int8_t* gather_table[kGatherTables];
+int gather_rows[kGatherTables], gather_cols[kGatherTables];
 int row_sums_rows = 0;
 int row_sums_cols = 0;
 bool row_sums_in_npu = false;           // not read out yet (SetRowSumsInNpu)
@@ -136,7 +156,6 @@ uint8_t ln_x_local_ok[kMaxTensors];    // LnXOnlyInGroup, by the first MEAN's ou
 uint8_t ln_y_onchip_ok[kMaxTensors];   // LnYOnChipOnly, by the tail's output Y
 void* transposed_ptr[kMaxTensors];
 uint32_t transposed_bytes[kMaxTensors];
-uint8_t transposed_ready[kMaxTensors];
 
 struct FcWeightCand {
   int out_tensor;
@@ -151,9 +170,14 @@ int n_fc_cands = 0;
 #if NPU_ENABLE && NPU_REV >= 17
 const uint32_t kWcompPoolWords = 5373952u;  // 20.5 MB (.noinit NOLOAD on RISC-V)
 #if defined(__riscv)
-__attribute__((section(".noinit"), aligned(32))) uint32_t wcomp_pool[kWcompPoolWords];
+// 4 KB aligned: the transposed FFN down-projection weights are read one
+// 512-byte row per active channel, and the NPU splits a read burst at every
+// 4 KB boundary. With the pool at an arbitrary address one row in eight
+// crossed such a boundary (a second burst and its latency); where the pool
+// landed depended on the size of everything linked before it.
+__attribute__((section(".noinit"), aligned(4096))) uint32_t wcomp_pool[kWcompPoolWords];
 #else
-alignas(32) uint32_t wcomp_pool[kWcompPoolWords];
+alignas(4096) uint32_t wcomp_pool[kWcompPoolWords];
 #endif
 #endif
 
@@ -181,14 +205,10 @@ void Reset() {
   memset(local_out_cols, 0, sizeof(local_out_cols));
   memset(local_in_plus1, 0, sizeof(local_in_plus1));
   memset(local_in_cols, 0, sizeof(local_in_cols));
-  memset(period, 0, sizeof(period));
+  memset(form, 0, sizeof(form));
+  memset(bits, 0, sizeof(bits));
   memset(group_row, 0, sizeof(group_row));
   memset(group_reps, 0, sizeof(group_reps));
-  memset(valid_bytes, 0, sizeof(valid_bytes));
-  memset(alias_ptr, 0, sizeof(alias_ptr));
-  memset(virtual_now, 0, sizeof(virtual_now));
-  memset(provided, 0, sizeof(provided));
-  memset(in_ddr_bytes, 0, sizeof(in_ddr_bytes));
   memset(const_in_ddr, 0, sizeof(const_in_ddr));
   memset(consumers_aware, 0, sizeof(consumers_aware));
   memset(consumers_all_add, 0, sizeof(consumers_all_add));
@@ -211,10 +231,11 @@ void Reset() {
   ln_chains = 0;
   memset(transposed_ptr, 0, sizeof(transposed_ptr));
   memset(transposed_bytes, 0, sizeof(transposed_bytes));
-  memset(transposed_ready, 0, sizeof(transposed_ready));
   column_sums_tensor = -1;
   column_sums_in_npu = false;
   row_sums_tensor = -1;
+  kept_from = -1;
+  for (int i = 0; i < kGatherTables; ++i) gather_out[i] = -1;
   row_source_tensor = -1;
   ystore_tensor = -1;
   xstore_tensor = -1;
@@ -1408,7 +1429,11 @@ bool UniformOutput(int output_tensor, int8_t* value) {
   return true;
 }
 
+bool nodes_checked = false;   // SetNodesChecked
+void SetNodesChecked(bool checked) { nodes_checked = checked; }
+
 bool IsDead(TfLiteContext* context, const TfLiteNode* node) {
+  if (nodes_checked) return false;
   if (!finalized) Finalize(context);
   if (!usable || node->outputs == nullptr || node->outputs->size < 1) {
     return false;
@@ -1461,13 +1486,13 @@ bool ChainOverwrites(TfLiteContext* context, int scores_tensor,
   return false;
 }
 
-uint32_t Period(int tensor) { return InRange(tensor) ? period[tensor] : 0; }
+uint32_t Period(int tensor) { return InRange(tensor) ? form[tensor].period : 0; }
 
 void SetPeriod(int tensor, uint32_t bytes) {
 #ifdef GPLAN_TRACE
   if (bytes != 0) fprintf(stderr, "[gplan] tensor %d period %u\n", tensor, (unsigned)bytes);
 #endif
-  if (InRange(tensor)) period[tensor] = bytes;
+  if (InRange(tensor)) form[tensor].period = bytes;
 }
 
 void SetGroupRep(int tensor, uint32_t row_bytes, uint32_t reps) {
@@ -1489,12 +1514,12 @@ bool GroupRep(int tensor, uint32_t* row_bytes, uint32_t* reps) {
 // ---- forms -----------------------------------------------------------------
 void ResetForm(int tensor) {
   if (!InRange(tensor)) return;
-  valid_bytes[tensor] = 0;
-  alias_ptr[tensor] = nullptr;
-  virtual_now[tensor] = 0;
-  provided[tensor] = 0;
-  in_ddr_bytes[tensor] = 0;
-  transposed_ready[tensor] = 0;
+  form[tensor].valid_bytes = 0;
+  form[tensor].alias_ptr = nullptr;
+  bits[tensor].virtual_now = 0;
+  bits[tensor].provided = 0;
+  form[tensor].in_ddr_bytes = 0;
+  bits[tensor].transposed_ready = 0;
   if (column_sums_tensor == tensor) column_sums_tensor = -1;
   if (row_sums_tensor == tensor) row_sums_tensor = -1;
   if (row_source_tensor == tensor) row_source_tensor = -1;
@@ -1507,20 +1532,20 @@ void ResetForm(int tensor) {
 void FreshOutput(int tensor, bool is_virtual) {
   ResetForm(tensor);
   if (!InRange(tensor)) return;
-  period[tensor] = 0;
-  if (is_virtual) virtual_now[tensor] = 1;
+  form[tensor].period = 0;
+  if (is_virtual) bits[tensor].virtual_now = 1;
 }
 
 bool PlainTensor(int tensor) {
-  return InRange(tensor) && period[tensor] == 0 && valid_bytes[tensor] == 0 &&
-         alias_ptr[tensor] == nullptr && virtual_now[tensor] == 0 &&
+  return InRange(tensor) && form[tensor].period == 0 && form[tensor].valid_bytes == 0 &&
+         form[tensor].alias_ptr == nullptr && bits[tensor].virtual_now == 0 &&
          tensor != row_source_tensor && tensor != ystore_tensor &&
          tensor != xstore_tensor;
 }
 
 bool Unformed(int tensor) {
-  return InRange(tensor) && alias_ptr[tensor] == nullptr &&
-         virtual_now[tensor] == 0 && tensor != row_source_tensor &&
+  return InRange(tensor) && form[tensor].alias_ptr == nullptr &&
+         bits[tensor].virtual_now == 0 && tensor != row_source_tensor &&
          tensor != ystore_tensor && tensor != xstore_tensor;
 }
 
@@ -1565,8 +1590,8 @@ void YStoreWritten(int tensor) {
   const uint32_t written =
       static_cast<uint32_t>(ystore_rows) * static_cast<uint32_t>(ystore_cols);
   ystore_tensor = -1;
-  virtual_now[tensor] = 0;
-  in_ddr_bytes[tensor] = written;
+  bits[tensor].virtual_now = 0;
+  form[tensor].in_ddr_bytes = written;
 }
 void SetYStoreDeferred(int tensor, const NpuFcJob& job, bool x_in_store,
                        bool input_in_ddr, int x_base) {
@@ -1716,8 +1741,8 @@ namespace {
 void CopyRowSource(int tensor, const TfLiteEvalTensor* eval) {
   if (tensor < 0 || tensor != row_source_tensor) return;
   row_source_tensor = -1;
-  virtual_now[tensor] = 0;
-  in_ddr_bytes[tensor] = 0;  // the CPU writes into it
+  bits[tensor].virtual_now = 0;
+  form[tensor].in_ddr_bytes = 0;  // the CPU writes into it
   int8_t* out = eval->data.int8;
   const size_t cols = static_cast<size_t>(row_source.cols);
   for (int r = 0; r < row_source.count; ++r) {
@@ -1742,14 +1767,14 @@ void FlushYStore(int tensor, const TfLiteEvalTensor* eval) {
       npu_promise_in_ddr(job.input);
     }
     npu_fc_run(job, /*keep_y=*/false, ystore_x_in_store, ystore_x_base);
-    virtual_now[tensor] = 0;
-    in_ddr_bytes[tensor] =
+    bits[tensor].virtual_now = 0;
+    form[tensor].in_ddr_bytes =
         static_cast<uint32_t>(job.rows) * static_cast<uint32_t>(job.out_depth);
     return;
   }
   npu_ystore_flush(eval->data.int8, ystore_rows, ystore_cols);
-  virtual_now[tensor] = 0;
-  in_ddr_bytes[tensor] =
+  bits[tensor].virtual_now = 0;
+  form[tensor].in_ddr_bytes =
       static_cast<uint32_t>(ystore_rows) * static_cast<uint32_t>(ystore_cols);
 #else
   (void)eval;
@@ -1766,8 +1791,8 @@ void FlushXStore(int tensor, const TfLiteEvalTensor* eval) {
   NpuFcJob job = xstore_job;
   job.output = eval->data.int8;
   npu_fc_run(job);
-  virtual_now[tensor] = 0;
-  in_ddr_bytes[tensor] =
+  bits[tensor].virtual_now = 0;
+  form[tensor].in_ddr_bytes =
       static_cast<uint32_t>(job.rows) * static_cast<uint32_t>(job.out_depth);
 #else
   (void)eval;
@@ -1782,75 +1807,75 @@ bool ConsumersAware(TfLiteContext* context, int tensor) {
 
 void SetCompact(int tensor, uint32_t bytes) {
   if (!InRange(tensor)) return;
-  period[tensor] = bytes;
-  valid_bytes[tensor] = bytes;
+  form[tensor].period = bytes;
+  form[tensor].valid_bytes = bytes;
 }
 
 void SetAlias(int tensor, const void* data) {
-  if (InRange(tensor)) alias_ptr[tensor] = data;
+  if (InRange(tensor)) form[tensor].alias_ptr = data;
 }
 
 void SetVirtual(int tensor) {
-  if (InRange(tensor)) virtual_now[tensor] = 1;
+  if (InRange(tensor)) bits[tensor].virtual_now = 1;
 }
 bool IsVirtual(int tensor) {
-  return InRange(tensor) && virtual_now[tensor] != 0;
+  return InRange(tensor) && bits[tensor].virtual_now != 0;
 }
 
 void SetInDdr(int tensor) {
-  if (InRange(tensor)) in_ddr_bytes[tensor] = kAll;
+  if (InRange(tensor)) form[tensor].in_ddr_bytes = kAll;
 }
 void SetInDdrPrefix(int tensor, uint32_t bytes) {
-  if (InRange(tensor)) in_ddr_bytes[tensor] = bytes;
+  if (InRange(tensor)) form[tensor].in_ddr_bytes = bytes;
 }
 bool InDdr(int tensor) {
   return InRange(tensor) &&
-         (const_in_ddr[tensor] != 0 || in_ddr_bytes[tensor] == kAll) &&
-         alias_ptr[tensor] == nullptr && valid_bytes[tensor] == 0;
+         (const_in_ddr[tensor] != 0 || form[tensor].in_ddr_bytes == kAll) &&
+         form[tensor].alias_ptr == nullptr && form[tensor].valid_bytes == 0;
 }
 bool InDdrPrefix(int tensor, size_t bytes) {
   return InRange(tensor) &&
          (const_in_ddr[tensor] != 0 ||
-          (bytes > 0 && in_ddr_bytes[tensor] >= bytes)) &&
-         (valid_bytes[tensor] == 0 || bytes <= valid_bytes[tensor]);
+          (bytes > 0 && form[tensor].in_ddr_bytes >= bytes)) &&
+         (form[tensor].valid_bytes == 0 || bytes <= form[tensor].valid_bytes);
 }
 
 uint32_t ValidBytes(int tensor) {
-  return InRange(tensor) ? valid_bytes[tensor] : 0;
+  return InRange(tensor) ? form[tensor].valid_bytes : 0;
 }
 const void* Alias(int tensor) {
-  return InRange(tensor) ? alias_ptr[tensor] : nullptr;
+  return InRange(tensor) ? form[tensor].alias_ptr : nullptr;
 }
 
 const int8_t* DataOf(int tensor, const TfLiteEvalTensor* eval) {
   CopyRowSource(tensor, eval);
   FlushYStore(tensor, eval);
   FlushXStore(tensor, eval);
-  if (InRange(tensor) && alias_ptr[tensor] != nullptr) {
-    return static_cast<const int8_t*>(alias_ptr[tensor]);
+  if (InRange(tensor) && form[tensor].alias_ptr != nullptr) {
+    return static_cast<const int8_t*>(form[tensor].alias_ptr);
   }
   return eval->data.int8;
 }
 
 const int8_t* PrefixOf(int tensor, const TfLiteEvalTensor* eval, size_t bytes) {
   int8_t* data = const_cast<int8_t*>(DataOf(tensor, eval));
-  if (!InRange(tensor) || valid_bytes[tensor] == 0 ||
-      bytes <= valid_bytes[tensor]) {
+  if (!InRange(tensor) || form[tensor].valid_bytes == 0 ||
+      bytes <= form[tensor].valid_bytes) {
     return data;
   }
   // Extend the written part, in whole periods, to cover `bytes`.
   const size_t total = BytesOf(eval);
-  const size_t p = period[tensor] != 0 ? period[tensor] : 1;
+  const size_t p = form[tensor].period != 0 ? form[tensor].period : 1;
   size_t need = ((bytes + p - 1) / p) * p;
   if (need > total) need = total;
-  in_ddr_bytes[tensor] = 0;  // the CPU writes into it
-  Replicate(data, valid_bytes[tensor], need);
-  valid_bytes[tensor] = need >= total ? 0 : static_cast<uint32_t>(need);
+  form[tensor].in_ddr_bytes = 0;  // the CPU writes into it
+  Replicate(data, form[tensor].valid_bytes, need);
+  form[tensor].valid_bytes = need >= total ? 0 : static_cast<uint32_t>(need);
   return data;
 }
 
 const int8_t* FullDataOf(int tensor, const TfLiteEvalTensor* eval) {
-  if (InRange(tensor) && valid_bytes[tensor] != 0) {
+  if (InRange(tensor) && form[tensor].valid_bytes != 0) {
     return PrefixOf(tensor, eval, BytesOf(eval));
   }
   return DataOf(tensor, eval);
@@ -1872,21 +1897,21 @@ void MaterializeInputs(TfLiteContext* context, const TfLiteNode* node) {
       TfLiteEvalTensor* own = context->GetEvalTensor(context, t);
       if (own != nullptr && own->data.data != nullptr) FlushXStore(t, own);
     }
-    if (!InRange(t) || (alias_ptr[t] == nullptr && valid_bytes[t] == 0)) {
+    if (!InRange(t) || (form[t].alias_ptr == nullptr && form[t].valid_bytes == 0)) {
       continue;
     }
     TfLiteEvalTensor* eval = context->GetEvalTensor(context, t);
     if (eval == nullptr || eval->data.data == nullptr) continue;
     const size_t total = BytesOf(eval);
-    in_ddr_bytes[t] = 0;  // the CPU writes into it
-    if (alias_ptr[t] != nullptr) {
-      const size_t have = valid_bytes[t] != 0 ? valid_bytes[t] : total;
-      memcpy(eval->data.data, alias_ptr[t], have);
-      alias_ptr[t] = nullptr;
+    form[t].in_ddr_bytes = 0;  // the CPU writes into it
+    if (form[t].alias_ptr != nullptr) {
+      const size_t have = form[t].valid_bytes != 0 ? form[t].valid_bytes : total;
+      memcpy(eval->data.data, form[t].alias_ptr, have);
+      form[t].alias_ptr = nullptr;
     }
-    if (valid_bytes[t] != 0) {
-      Replicate(eval->data.data, valid_bytes[t], total);
-      valid_bytes[t] = 0;
+    if (form[t].valid_bytes != 0) {
+      Replicate(eval->data.data, form[t].valid_bytes, total);
+      form[t].valid_bytes = 0;
     }
   }
 }
@@ -1929,10 +1954,10 @@ int ChainEndOf(TfLiteContext* context, int tensor) {
 }
 
 void SetProvided(int tensor) {
-  if (InRange(tensor)) provided[tensor] = 1;
+  if (InRange(tensor)) bits[tensor].provided = 1;
 }
 bool Provided(int tensor) {
-  return InRange(tensor) && provided[tensor] != 0;
+  return InRange(tensor) && bits[tensor].provided != 0;
 }
 
 int8_t* SlotBuffer(int slot, size_t bytes) {
@@ -1976,10 +2001,10 @@ int8_t* TransposedBuffer(int rhs_tensor, size_t bytes) {
   return static_cast<int8_t*>(transposed_ptr[rhs_tensor]);
 }
 void SetTransposedReady(int rhs_tensor) {
-  if (InRange(rhs_tensor)) transposed_ready[rhs_tensor] = 1;
+  if (InRange(rhs_tensor)) bits[rhs_tensor].transposed_ready = 1;
 }
 bool TransposedReady(int rhs_tensor) {
-  return InRange(rhs_tensor) && transposed_ready[rhs_tensor] != 0;
+  return InRange(rhs_tensor) && bits[rhs_tensor].transposed_ready != 0;
 }
 
 int MeanUse(TfLiteContext* context, int tensor) {
@@ -1992,6 +2017,42 @@ void SetRowSums(int tensor, int rows, int cols) {
   row_sums_rows = rows;
   row_sums_cols = cols;
   row_sums_in_npu = false;
+  kept_from = -1;
+}
+void SetRowSumsKept(int tensor, int first_row, const int32_t* sums) {
+  if (tensor >= 0 && tensor == row_sums_tensor && row_sums_in_npu &&
+      sums != nullptr && first_row >= 0 && first_row < row_sums_rows) {
+    kept_from = first_row;
+    kept_sums = sums;
+  }
+}
+void DeclareGatherTable(int out_tensor, const int8_t* table, int table_rows,
+                        int cols) {
+  BeginDeclaration();
+  int slot = -1;
+  for (int i = 0; i < kGatherTables; ++i) {
+    if (gather_out[i] == out_tensor) slot = i;
+  }
+  for (int i = 0; i < kGatherTables && slot < 0; ++i) {
+    if (gather_out[i] < 0) slot = i;
+  }
+  if (slot < 0 || !InRange(out_tensor)) return;
+  gather_out[slot] = out_tensor;
+  gather_table[slot] = table;
+  gather_rows[slot] = table_rows;
+  gather_cols[slot] = cols;
+}
+bool GatherTableOf(int tensor, const int8_t** table, int* table_rows,
+                   int* cols) {
+  for (int i = 0; i < kGatherTables; ++i) {
+    if (tensor >= 0 && gather_out[i] == tensor) {
+      *table = gather_table[i];
+      *table_rows = gather_rows[i];
+      *cols = gather_cols[i];
+      return true;
+    }
+  }
+  return false;
 }
 void SetRowSumsInNpu(int tensor, int rows, int cols) {
 #if NPU_ENABLE
@@ -2004,10 +2065,26 @@ void SetRowSumsInNpu(int tensor, int rows, int cols) {
   (void)cols;
 #endif
 }
+bool RowSumsInNpuFrom(int tensor, int rows, int cols, int* first_kept_row) {
+#if NPU_ENABLE
+  if (tensor >= 0 && row_sums_tensor == tensor && row_sums_cols == cols &&
+      row_sums_rows >= rows && row_sums_in_npu &&
+      row_sums_job == *npu_job_counter()) {
+    *first_kept_row = (kept_from >= 0 && kept_from < rows) ? kept_from : rows;
+    return true;
+  }
+#else
+  (void)tensor;
+  (void)rows;
+  (void)cols;
+  (void)first_kept_row;
+#endif
+  return false;
+}
 bool RowSumsInNpu(int tensor, int rows, int cols) {
 #if NPU_ENABLE
   return tensor >= 0 && row_sums_tensor == tensor && row_sums_cols == cols &&
-         row_sums_rows >= rows && row_sums_in_npu &&
+         row_sums_rows >= rows && row_sums_in_npu && kept_from < 0 &&
          row_sums_job == *npu_job_counter();
 #else
   (void)tensor;
@@ -2029,6 +2106,10 @@ const int32_t* RowSums(int tensor, int rows, int cols) {
     }
     npu_read_rowsums(row_sums_rows, row_sums);
     row_sums_in_npu = false;
+    if (kept_from >= 0) {
+      for (int r = kept_from; r < row_sums_rows; ++r) row_sums[r] = kept_sums[r];
+      kept_from = -1;
+    }
   }
 #endif
   return row_sums;

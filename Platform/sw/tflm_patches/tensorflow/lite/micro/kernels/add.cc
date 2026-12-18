@@ -584,6 +584,13 @@ TfLiteStatus AddPrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
       // two full operands: may be the end of a LayerNorm tail (decided when
       // the plan is finished)
       if (!scalar1 && !scalar2) fastnode::PlanLnTail(node, op_params);
+      // one operand gathered from a constant table, the other a constant:
+      // the rows of table row 0 are computed now (fast_kernel.h)
+#if NPU_ENABLE
+      if (!scalar1 && !scalar2) {
+        fastkernel::PlanGatheredAdd(node, in1, in2, out, op_params);
+      }
+#endif
     }
     if (in1 != nullptr) mc->DeallocateTempTfLiteTensor(in1);
     if (in2 != nullptr) mc->DeallocateTempTfLiteTensor(in2);

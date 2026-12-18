@@ -172,6 +172,8 @@ cosim-selftest: cosim
 	$(COSIM_BIN) $(MODEL) --selftest-attn 40 --seed 19 --axi-stall 30 --dc-dirty 20
 	$(COSIM_BIN) $(MODEL) --selftest-ln 60
 	$(COSIM_BIN) $(MODEL) --selftest-ln 60 --seed 23 --axi-stall 30 --dc-dirty 20
+	$(COSIM_BIN) $(MODEL) --selftest-ln1p 60
+	$(COSIM_BIN) $(MODEL) --selftest-ln1p 60 --seed 31 --axi-stall 30 --dc-dirty 20
 	$(COSIM_BIN) $(MODEL) --selftest-copy 60
 	$(COSIM_BIN) $(MODEL) --selftest-copy 60 --seed 29 --axi-stall 30 --dc-dirty 20
 

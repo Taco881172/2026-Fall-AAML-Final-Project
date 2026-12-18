@@ -56,6 +56,10 @@ bool Run(const TfLiteNode* node);
 // The plan is finished (end of Finalize): complete and turn on the
 // recordings made at Prepare.
 void PlanFinished(TfLiteContext* context);
+// SkipNode() for a node with one output, given that output: nothing of the
+// node itself is read (micro_graph.cc keeps the outputs of all nodes in one
+// small array).
+bool SkipOutput(TfLiteContext* context, int out, bool reshape_or_transpose);
 // The plan starts over (a new interpreter): forget everything.
 void Reset();
 

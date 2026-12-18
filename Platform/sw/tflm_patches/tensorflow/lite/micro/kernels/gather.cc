@@ -214,6 +214,16 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     static_cast<GatherData*>(node->user_data)->input_is_constant =
         IsConstantTensor(input);
   }
+#if GRAPH_OPT_ENABLE && NPU_ENABLE
+  // The table of an embedding lookup, for the ADD that reads the result
+  // (fast_kernel.h, PlanGatheredAdd).
+  if (IsConstantTensor(input) && input->type == kTfLiteInt8 &&
+      input->dims->size == 2 && input->data.int8 != nullptr) {
+    gplan::DeclareGatherTable(node->outputs->data[kOutputTensor],
+                              input->data.int8, input->dims->data[0],
+                              input->dims->data[1]);
+  }
+#endif
 
   // Check conditions for different types.
   switch (input->type) {

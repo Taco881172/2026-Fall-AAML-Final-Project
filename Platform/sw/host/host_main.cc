@@ -1766,6 +1766,262 @@ int NpuLnTailSelfTest(int count) {
 // Random BATCH_MATMUL matrices on the matrix engine against the plain
 // formula: both operands with an offset, row lengths that are not a multiple
 // of four, x and the output starting at any address.
+#if NPU_REV >= 20
+// The one-pass LayerNorm job (rev 20) against a model written from its
+// definition (npu_api.h, NpuLnOnePass): random tables, thresholds, mean codes
+// and tail parameters. x is put into the Y store with OP_YLOAD, the result,
+// which stays on-chip, is read back with a copy job (MUL by 64, >> 6).
+int NpuLnOnePassSelfTest(int count) {
+  static int8_t pool_x[125 * 512 + 8192] __attribute__((aligned(32)));
+  static int8_t got[125 * 512 + 64] __attribute__((aligned(32)));
+  static int8_t want[125 * 512];
+  static uint8_t tab[65536] __attribute__((aligned(4096)));
+  static uint32_t seg[NPU_LN1P_SEGS] __attribute__((aligned(32)));
+  static int8_t mean[128] __attribute__((aligned(32)));
+  static int8_t gamma[512] __attribute__((aligned(32)));
+  static int8_t r_unused[128] __attribute__((aligned(32)));
+  static int8_t factor[512] __attribute__((aligned(32)));
+  static int32_t beta_scaled[512] __attribute__((aligned(32)));
+  static int8_t beta[512], r_row[125];
+  static int32_t sums[125];
+  for (int i = 0; i < 512; ++i) factor[i] = 64;
+  int fail = 0;
+  for (int t = 0; t < count && fail < 5; ++t) {
+    int rows = (Rng() & 3u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
+    int cols = (Rng() & 3u) == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));
+    if (SmallJobs()) {
+      bool wide;
+      rows = SmallRows(&wide);
+      cols = 4 * (1 + (int)(Rng() % (wide ? 12u : 3u)));
+      // every other job: rows of 24 words or more (the scan of the next row
+      // then runs while r is still being searched), a few rows only
+      if ((t & 1) != 0) {
+        rows = 2 + (int)(Rng() % 4u);
+        cols = 96 + 4 * (int)(Rng() % 9u);
+      }
+    }
+    int8_t* x = pool_x + 4 * (Rng() % 1024u);
+    for (int i = 0; i < rows * cols; ++i) x[i] = (int8_t)Rng();
+    // mean codes: all different, or a few values (the same table again)
+    const bool few = (Rng() & 1u) != 0;
+    int8_t codes[4];
+    for (int k = 0; k < 4; ++k) codes[k] = (int8_t)Rng();
+    for (int i = 0; i < rows; ++i) {
+      mean[i] = few ? codes[Rng() & 3u] : (int8_t)Rng();
+    }
+    // tables: random bytes, in a random range so that the sums are spread
+    const uint32_t span = 1u + Rng() % 256u;
+    const int32_t base = (int32_t)(Rng() % (257u - span)) - 128;
+    for (int i = 0; i < 65536; ++i) {
+      tab[i] = (uint8_t)(int8_t)(base + (int32_t)(Rng() % span));
+    }
+    for (int i = 0; i < cols; ++i) {
+      gamma[i] = (int8_t)Rng();
+      beta[i] = (int8_t)Rng();
+    }
+    // the step function sum -> r
+    const int n_seg = (Rng() & 7u) == 0 ? NPU_LN1P_SEGS - 1
+                                        : (int)(Rng() % (uint32_t)NPU_LN1P_SEGS);
+    static int32_t thr[NPU_LN1P_SEGS];
+    static int8_t val[NPU_LN1P_SEGS];
+    const int32_t lim = cols * 130;
+    for (int i = 0; i < n_seg; ++i) {
+      thr[i] = (Rng() & 15u) == 0 && i > 0
+                   ? thr[i - 1]
+                   : (int32_t)(Rng() % (uint32_t)(2 * lim + 1)) - lim;
+      val[i] = (int8_t)Rng();
+    }
+    std::sort(thr, thr + n_seg);
+    const int8_t r0 = (int8_t)Rng();
+    for (int i = 0; i < NPU_LN1P_SEGS; ++i) {
+      int32_t tv = i < n_seg ? thr[i] : NPU_LN1P_THR_MAX;
+      if (tv > NPU_LN1P_THR_MAX) tv = NPU_LN1P_THR_MAX;
+      if (tv < NPU_LN1P_THR_MIN) tv = NPU_LN1P_THR_MIN;
+      seg[i] = (i < n_seg ? (uint32_t)(uint8_t)val[i] << 18 : 0u) |
+               ((uint32_t)tv & 0x3FFFFu);
+    }
+    for (int i = 0; i < rows; ++i) {
+      int32_t sum = 0;
+      for (int c = 0; c < cols; ++c) {
+        sum += (int8_t)tab[(uint8_t)mean[i] * 256 + (uint8_t)x[i * cols + c]];
+      }
+      int k = 0;
+      while (k < n_seg && thr[k] <= sum) ++k;
+      r_row[i] = k == 0 ? r0 : val[k - 1];
+    }
+    // the tail, as in NpuLnTailSelfTest
+    tflite::ArithmeticParams p[5];
+    for (int k = 0; k < 5; ++k) {
+      p[k] = tflite::ArithmeticParams();
+      p[k].input1_offset = (int32_t)(Rng() % 257u) - 128;
+      p[k].input2_offset = (int32_t)(Rng() % 257u) - 128;
+      p[k].output_offset = (int32_t)(Rng() % 256u) - 128;
+      p[k].quantized_activation_min = -128;
+      p[k].quantized_activation_max = 127;
+      if ((Rng() & 3u) == 0) {
+        p[k].quantized_activation_min = -128 + (int32_t)(Rng() % 100u);
+        p[k].quantized_activation_max = 127 - (int32_t)(Rng() % 100u);
+      }
+      p[k].output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      if (k < 3) {
+        p[k].output_shift = -(int)(Rng() % 12u);
+      } else {
+        p[k].left_shift = 20;
+        p[k].input1_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+        p[k].input2_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+        p[k].input1_shift = -(int)(Rng() % 3u);
+        p[k].input2_shift = -(int)(Rng() % 3u);
+        p[k].output_shift = -(14 + (int)(Rng() % 8u));
+      }
+    }
+    static fastops::ScaleTables t_sub, t_add;
+    fastops::BuildScaleTables(p[3], &t_sub);
+    fastops::BuildScaleTables(p[4], &t_add);
+    const fastops::MulOp f1 = {p[0]}, f2 = {p[1]}, f3 = {p[2]};
+    const fastops::AddLike f4 = {p[3], t_sub, fastops::kSub};
+    const fastops::AddLike f5 = {p[4], t_add, fastops::kAdd};
+    for (int i = 0; i < rows; ++i) {
+      for (int c = 0; c < cols; ++c) {
+        const int8_t sv = f1(r_row[i], gamma[c]);
+        const int8_t a = f2(x[i * cols + c], sv);
+        const int8_t m = f3(mean[i], sv);
+        const int8_t d = f4(beta[c], m);
+        want[i * cols + c] = f5(a, d);
+      }
+    }
+    NpuLnTailJob j;
+    j.x = x;
+    j.rows = rows;
+    j.cols = cols;
+    j.r = r_unused;
+    j.mean = mean;
+    j.gamma = gamma;
+    for (int c = 0; c < cols; ++c) {
+      beta_scaled[c] = t_sub.t1[static_cast<uint8_t>(beta[c])];
+    }
+    j.beta_scaled = beta_scaled;
+    j.sub_table2 = t_sub.t2;
+    j.add_table_a = t_add.t1;
+    j.add_table_d = t_add.t2;
+    for (int k = 0; k < 5; ++k) {
+      j.stage[k].multiplier = p[k].output_multiplier;
+      j.stage[k].shift = p[k].output_shift;
+      j.stage[k].output_offset = p[k].output_offset;
+      j.stage[k].activation_min = p[k].quantized_activation_min;
+      j.stage[k].activation_max = p[k].quantized_activation_max;
+      j.stage[k].off_a = k < 3 ? p[k].input1_offset : 0;
+      j.stage[k].off_b = k < 3 ? p[k].input2_offset : 0;
+    }
+    j.out = got;
+    if (!npu_lntail_supported(j) || !npu_lntail_one_pass_supported(j)) {
+      printf("selftest-ln1p: generated an unsupported job\n");
+      return 1;
+    }
+    const bool to_x = (Rng() & 1u) != 0;
+    // x into the Y store
+    npu_clean_range(x, (size_t)rows * cols);
+    cfu_op5(0, NPU_FC_X_SKIP, 0);
+    cfu_op5(0, NPU_FC_ROWS, rows);
+    cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_YLOAD);
+    cfu_op5(0, NPU_FC_FLAGS, 0);
+    cfu_op5(0, NPU_FC_ACCUM, cols);
+    cfu_op5(0, NPU_FC_X_PTR, x);
+    cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(rows * cols) / 4u);
+    npu_go(1);
+    NpuLnOnePass op;
+    op.tab = tab;
+    op.seg = seg;
+    op.r0 = r0;
+    npu_clean_range(tab, sizeof(tab));
+    npu_lntail_run(j, to_x, /*x_in_ystore=*/true, /*keep_y_out=*/true, &op);
+    const char* what = nullptr;
+    npu_read_rowsums(rows, sums);
+    for (int i = 0; i < rows && what == nullptr; ++i) {
+      int32_t sv = 0;
+      for (int c = 0; c < cols; ++c) sv += want[i * cols + c];
+      if (sv != sums[i]) what = "row sums";
+    }
+    // the result, from the Y store
+    NpuEwJob cj = {};
+    cj.op = NPU_OP_MUL;
+    cj.in1 = x;                 // (not read: store_operand)
+    cj.kind1 = 1;
+    cj.in2 = factor;
+    cj.kind2 = 3;
+    cj.out = got;
+    cj.rows = rows;
+    cj.cols = cols;
+    cj.output_multiplier = 1 << 30;
+    cj.output_shift = -5;
+    cj.activation_min = -128;
+    cj.activation_max = 127;
+    cj.store_operand = 1;
+    memset(got, 0x5A, sizeof(got));
+    npu_ew_run(cj);
+    const int n = rows * cols;
+    if (what == nullptr && memcmp(got, want, (size_t)n) != 0) what = "wrong value";
+    if (to_x && what == nullptr) {
+      static int8_t fw[32 * 512] __attribute__((aligned(32)));
+      static int8_t fy[125 * 32 + 64] __attribute__((aligned(32)));
+      static int8_t fwant[125 * 32];
+      static int32_t fb[32];
+      const int fc_out = 4 * (1 + (int)(Rng() % 8u));
+      NpuFcJob fj;
+      fj.filter = fw;
+      fj.bias = fb;
+      fj.rows = rows;
+      fj.accum_depth = cols;
+      fj.out_depth = fc_out;
+      fj.input_offset = (int32_t)(Rng() % 257u) - 128;
+      fj.output_multiplier = (int32_t)(0x40000000u + Rng() % 0x3FFFFFFFu);
+      fj.output_shift = -(int)(8 + Rng() % 8u);
+      fj.output_offset = (int32_t)(Rng() % 256u) - 128;
+      fj.activation_min = -128;
+      fj.activation_max = 127;
+      for (int i = 0; i < fc_out * cols; ++i) fw[i] = (int8_t)Rng();
+      for (int i = 0; i < fc_out; ++i) fb[i] = (int32_t)(Rng() % 200001u) - 100000;
+      for (int rr = 0; rr < rows; ++rr) {
+        for (int c = 0; c < fc_out; ++c) {
+          int32_t acc = fb[c];
+          for (int d = 0; d < cols; ++d) {
+            acc += fw[c * cols + d] * (want[rr * cols + d] + fj.input_offset);
+          }
+          acc = tflite::MultiplyByQuantizedMultiplier(acc, fj.output_multiplier,
+                                                      fj.output_shift);
+          acc += fj.output_offset;
+          acc = acc < -128 ? -128 : acc > 127 ? 127 : acc;
+          fwant[rr * fc_out + c] = (int8_t)acc;
+        }
+      }
+      fj.input = nullptr;
+      fj.output = fy;
+      memset(fy, 0x5A, sizeof(fy));
+      npu_fc_run(fj, false, true, NPU_LN_X_BASE);
+      if (memcmp(fy, fwant, (size_t)rows * fc_out) != 0) what = "FC from X store";
+    }
+    if (what != nullptr) {
+      ++fail;
+      printf("selftest-ln1p %d FAIL (%s): rows=%d cols=%d segs=%d few=%d to_x=%d\n",
+             t, what, rows, cols, n_seg, (int)few, (int)to_x);
+      if (strcmp(what, "wrong value") == 0) {
+        for (int i = 0, shown = 0; i < n && shown < 4; ++i) {
+          if (got[i] != want[i]) {
+            printf("  [%d][%d] got %d want %d (r %d, mean %d)\n", i / cols,
+                   i % cols, got[i], want[i], r_row[i / cols], mean[i / cols]);
+            ++shown;
+          }
+        }
+      }
+    }
+  }
+  printf("[cosim] selftest-ln1p: %d jobs, %s (%llu NPU cycles)\n", count,
+         fail == 0 ? "ALL PASS" : "FAIL",
+         (unsigned long long)npu_cosim_cycles());
+  npu_cosim_finish();
+  return fail == 0 ? 0 : 1;
+}
+#endif  // NPU_REV >= 20
+
 int NpuMatSelfTest(int count) {
   static int8_t pool_x[125 * 320 + 8192];
   static int8_t pool_w[512 * 320 + 8192];
@@ -2161,6 +2417,7 @@ int main(int argc, char** argv) {
   int selftest_mat = 0;
   int selftest_attn = 0;
   int selftest_ln = 0;
+  int selftest_ln1p = 0;
   int selftest_copy = 0;
   bool loose_ddr = false;
   bool read_ahead = true;
@@ -2210,6 +2467,14 @@ int main(int argc, char** argv) {
     } else if (a == "--ln-cpu") {
       // LayerNorm tails computed on the CPU instead of the NPU (ln_chain.h)
       lnchain::ForcedCpu() = 1;
+    } else if (a == "--no-pad-rows") {
+      // the gathered ADD without the rows kept since Prepare (fast_kernel.h)
+      fastkernel::ForcedNoGatheredPad() = 1;
+    } else if (a == "--ln-two-pass") {
+      // LayerNorm groups without the one-pass job of rev 20
+      lnchain::ForcedTwoPass() = 1;
+    } else if (a == "--selftest-ln1p" && i + 1 < argc) {
+      selftest_ln1p = atoi(argv[++i]);
 #endif
     } else if (a == "--axi-stall" && i + 1 < argc) {
       cosim_cfg.stall_percent = atoi(argv[++i]);
@@ -2238,6 +2503,9 @@ int main(int argc, char** argv) {
   if (selftest_copy > 0) return NpuCopySelfTest(selftest_copy);
 #if NPU_REV >= 3
   if (selftest_ln > 0) return NpuLnTailSelfTest(selftest_ln);
+#if NPU_REV >= 20
+  if (selftest_ln1p > 0) return NpuLnOnePassSelfTest(selftest_ln1p);
+#endif
 #endif
 #endif
 
