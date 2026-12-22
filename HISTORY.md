@@ -54,7 +54,7 @@ Every step was measured on the board.
 | 43   | `b6ff372` | Huffman decoder off (-3 k LUT), routing fixes: 100 MHz                  | 100 MHz | 6.68 M  | 66.8 ms   |
 | 44   | `8742f7f` | NPU rev 20: LayerNorm in one pass, `[PAD]` rows kept since Prepare, CPU bookkeeping | 100 MHz | 6.30 M  | 63.0 ms   |
 | 45   | `a74a7e2` | NPU rev 21: timing fixes for five path groups, general softmax off: 105 MHz; hot code placed again | 105 MHz | 6.24 M  | 59.4 ms   |
-| 46   | `COMMIT46` | NPU rev 22: command list for the whole encoder, uniform attention heads, FC write-back during the weights; CPU without BTB: 110 MHz | 110 MHz | 5.30 M  | 48.2 ms   |
+| 46   | `be40f6a` | NPU rev 22: command list for the whole encoder, uniform attention heads, FC write-back during the weights; CPU without BTB: 110 MHz | 110 MHz | 5.30 M  | 48.2 ms   |
 
 ## Final
 
