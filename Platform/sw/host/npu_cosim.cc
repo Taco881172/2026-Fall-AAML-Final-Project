@@ -29,6 +29,7 @@ uint64_t cycles = 0;
 uint64_t instructions = 0;
 uint64_t beats_done = 0;
 uint64_t write_beats_done = 0;
+uint64_t write_hash = 1469598103934665603ull;  // of every word written to DDR
 uint32_t rng = 1;
 
 // Write channel state: one burst at a time (AW, then its W beats, then B).
@@ -184,6 +185,14 @@ void Init() {
   top->clk = 0;
   top->rst_n = 1;
   top->eval();
+  // The NPU leaves reset one cycle after rst_n (NPU.v, n_rst_n); the CPU's
+  // first custom instruction comes thousands of cycles later.
+  for (int i = 0; i < 4; ++i) {
+    top->clk = 1;
+    top->eval();
+    top->clk = 0;
+    top->eval();
+  }
 }
 
 // One clock cycle. The AXI slave is a small behavioural model of
@@ -345,6 +354,8 @@ void Tick() {
   if (b_fire) b_wait = -1;
   if (w_fire) {
     WriteWord(w_addr, w_data);
+    write_hash = (write_hash ^ w_addr) * 1099511628211ull;
+    write_hash = (write_hash ^ w_data) * 1099511628211ull;
     ++write_beats_done;
     w_addr += 4;
     --w_beats_left;
@@ -368,6 +379,11 @@ uint64_t npu_cosim_cycles(void) { return cycles; }
 uint64_t npu_cosim_instructions(void) { return instructions; }
 uint64_t npu_cosim_beats(void) { return beats_done; }
 uint64_t npu_cosim_write_beats(void) { return write_beats_done; }
+uint64_t npu_cosim_write_hash(bool restart) {
+  const uint64_t h = write_hash;
+  if (restart) write_hash = 1469598103934665603ull;
+  return h;
+}
 
 uint64_t npu_cosim_cache_requests(void) { return dc_requests; }
 uint64_t npu_cosim_cache_ignored(void) { return dc_ignored; }
@@ -420,6 +436,14 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
     if (idx == 4) log_rows = (uint32_t)rs2;
     if (idx == 6) log_outc = (uint32_t)rs2;
   }
+  // NPU_INSN_LOG=<file>: every instruction, as the CPU sent it
+  static FILE* insn_log = nullptr;
+  static bool insn_checked = false;
+  if (!insn_checked) {
+    insn_checked = true;
+    const char* path = getenv("NPU_INSN_LOG");
+    if (path != nullptr && path[0] != 0) insn_log = fopen(path, "w");
+  }
   const uint64_t log_c0 = cycles;
   top->NPU_start = 1;
   Tick();
@@ -429,13 +453,19 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
   int guard = 0;
   while (!top->NPU_done) {
     Tick();
-    if (++guard > 40000000) Fail("NPU_done never came, funct3", funct3);
+    if (++guard > 8000000) Fail("NPU_done never came, funct3", funct3);
   }
   const uint32_t result = top->NPU_out;
   if (job_log && ((funct3 & 7u) == 6 || cycles - log_c0 > 8)) {
     fprintf(stderr, "@J f3=%u rs1=%u op=%u flags=0x%04x rows=%u outc=%u cycles=%llu\n",
             funct3 & 7u, (unsigned)((uint32_t)rs1 & 0xFFFFu), log_op, log_flags,
             log_rows, log_outc, (unsigned long long)(cycles - log_c0));
+  }
+  if (insn_log != nullptr) {
+    fprintf(insn_log, "I %u %u %x %x r=%x c=%llu\n", funct3 & 7u, funct7 & 0x7Fu,
+            (uint32_t)rs1, (uint32_t)rs2, result,
+            (unsigned long long)(cycles - log_c0));
+    fflush(insn_log);
   }
   Tick();  // the CPU needs at least a cycle before the next instruction
   if (!bursts.empty()) Fail("NPU finished with reads still outstanding", 0);

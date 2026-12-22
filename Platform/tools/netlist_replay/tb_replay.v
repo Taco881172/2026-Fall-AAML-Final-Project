@@ -36,6 +36,9 @@ module tb;
         if (fd == 0) begin $display("cannot open vector file"); $finish; end
         #200;                         // past the global set/reset
         clk = 1; #5; clk = 0; #1; rst_n = 1; #4;
+        // The NPU leaves reset one cycle after rst_n (NPU.v, n_rst_n): idle
+        // cycles before the first instruction, as in sw/host/npu_cosim.cc.
+        repeat (4) begin #5; clk = 1; #5; clk = 0; end
         while (!$feof(fd) && (limit == 0 || cyc < limit)) begin
             n = $fscanf(fd, "%h %h %h %h %h %h %h %h %h %h %h %h %h %h\n",
                         i_flags, i_f3, f7, rs1, rs2, rdata,

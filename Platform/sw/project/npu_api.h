@@ -85,6 +85,12 @@
 //        (SM_EN = 0): only the degenerate softmax (OP_SMDEG, rev 6) runs on
 //        the NPU, any other one takes the CPU path (npu_attn.h). Timing fixes
 //        for 105 MHz that the software does not see.
+//   22 + command lists (LIST, npu_seq.h): the NPU fetches its own instructions,
+//        with conditional jumps on what it found; OP_CSREQ into the X store of
+//        every lane (FLAGS.to_x, CS_BASE) and the "every row of the scores is
+//        one value" flag, for attention heads that are uniform; the column
+//        sums survive the attention jobs; FC with FLAGS.wb_overlap writes its
+//        output, split into heads or transposed, while the weights stream in
 // (Four weights per cycle, the read FIFO and the streaming write-back are not
 // visible to the software.)
 //
@@ -99,8 +105,59 @@
 #define NPU_WCOMP_ENABLE 0
 #endif
 #ifndef NPU_REV
-#define NPU_REV 21
+#define NPU_REV 22
 #endif
+
+// ---- recording the instructions (npu_seq.h) ------------------------------------
+// While hooks are set, every instruction sent below is also reported, and the
+// three questions the software asks the NPU are answered by the recorder.
+enum { NPU_SEQ_DENSE = 1, NPU_SEQ_OVERFLOW = 2, NPU_SEQ_NOT_UNIFORM = 3 };
+struct NpuSeqHooks {
+  void (*insn)(uint32_t f3, uint32_t f7, uint32_t rs1, uint32_t rs2);
+  bool (*decide)(int question, uint32_t threshold, bool actual);
+  void (*join)(void);
+  void (*cpu_data)(void);
+};
+// inline, not static inline: one pointer for the whole program.
+inline const NpuSeqHooks** npu_seq_hooks(void) {
+  static const NpuSeqHooks* hooks = nullptr;
+  return &hooks;
+}
+// `actual`: the answer from the NPU's own data; from here to npu_seq_join()
+// the instructions depend on it.
+static inline bool npu_seq_decide(int question, uint32_t threshold,
+                                  bool actual) {
+  const NpuSeqHooks* h = *npu_seq_hooks();
+  return h != nullptr ? h->decide(question, threshold, actual) : actual;
+}
+static inline void npu_seq_join(void) {
+  const NpuSeqHooks* h = *npu_seq_hooks();
+  if (h != nullptr) h->join();
+}
+// The CPU itself moves or computes tensor data here (no list can do that).
+static inline void npu_seq_cpu_data(void) {
+  const NpuSeqHooks* h = *npu_seq_hooks();
+  if (h != nullptr) h->cpu_data();
+}
+#define NPU_INSN(funct3, funct7, rs1, rs2)                                  \
+  ({                                                                        \
+    const CfuWord insn_a = (CfuWord)(rs1);                                  \
+    const CfuWord insn_b = (CfuWord)(rs2);                                  \
+    const uint32_t insn_r = cfu_raw_op(funct3, funct7, insn_a, insn_b);     \
+    const NpuSeqHooks* insn_h = *npu_seq_hooks();                           \
+    if (__builtin_expect(insn_h != nullptr, 0)) {                           \
+      insn_h->insn(funct3, funct7, (uint32_t)insn_a, (uint32_t)insn_b);     \
+    }                                                                       \
+    insn_r;                                                                 \
+  })
+#undef cfu_op1
+#undef cfu_op5
+#undef cfu_op6
+#undef cfu_op7
+#define cfu_op1(funct7, rs1, rs2) NPU_INSN(1, funct7, rs1, rs2)
+#define cfu_op5(funct7, rs1, rs2) NPU_INSN(5, funct7, rs1, rs2)
+#define cfu_op6(funct7, rs1, rs2) NPU_INSN(6, funct7, rs1, rs2)
+#define cfu_op7(funct7, rs1, rs2) NPU_INSN(7, funct7, rs1, rs2)
 
 #define NPU_MAX_N 2048        // bytes per dot product (npu_dot)
 #define NPU_OFFSET_MIN (-256) // offset is a signed 9-bit field
@@ -165,6 +222,7 @@ enum {
 #define NPU_FC_EW_RBASE 39 // row offset in Y store / rsum for EW jobs (rev 16)
 #define NPU_FC_CS_VTERM 40 // signed 20-bit v_term for OP_CSREQ (rev 16)
 #define NPU_FC_CS_PTERM 41 // signed 10-bit p_term for OP_CSREQ (rev 16)
+#define NPU_FC_CS_BASE 43  // OP_CSREQ: first column sum used (rev 22)
 #define NPU_FC_X_ZERO 42   // zero-value byte (-next_in_off) for compact_x (rev 18)
 static inline void npu_set_read_ahead(bool on) {
   cfu_op5(0, NPU_FC_RD_MODE, on ? 1u : 0u);
@@ -177,7 +235,7 @@ static inline void npu_set_read_ahead(bool on) {
 #define NPU_FLAG_FLAT 8u      // FC: write back channel by channel (transposed)
 #define NPU_FLAG_TO_X 16u     // FC: results into the X store, block FLAGS[6:5]
 #define NPU_FLAG_XBLK(b) ((uint32_t)(b) << 5)
-#define NPU_FLAG_WB_OVERLAP 128u  // element-wise: write rows back during the pass
+#define NPU_FLAG_WB_OVERLAP 128u  // write back during the pass: element-wise rows; FC heads / flat (rev 22)
 #define NPU_FLAG_RES_ADD 256u     // FC: residual ADD in the epilogue (rev 6)
 #define NPU_FLAG_X_BCAST 512u     // FC: x is one row, for every lane (rev 8)
 #define NPU_FLAG_TWO 1024u        // SQDIFF (row sums only, rev 9) / LNTAIL (rev 10): two elements per cycle
@@ -933,7 +991,9 @@ static inline bool npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false,
     cfu_op5(0, NPU_FC_W_BEATS, w_beats);
     npu_go(b == 0 && !x_in_store ? 1 : 0);
     last_outc = outc;
-    if (compact_x && b == 0 && (npu_read_act_info() & 0xFFFu) > 368u) {
+    if (compact_x && b == 0 &&
+        npu_seq_decide(NPU_SEQ_DENSE, 368u,
+                       (npu_read_act_info() & 0xFFFu) > 368u)) {
       // Block 0 is >71.9% active (projected >1472 channels): block 0's dense
       // result is already in the Y store, so copy it to X store block 0 and
       // run blocks 1..blocks-1 densely without re-running block 0.
@@ -950,7 +1010,7 @@ static inline bool npu_fc_run_to_x(const NpuFcJob& j, bool x_in_store = false,
     cfu_op5(0, NPU_FC_X_BASE, 0);
     *npu_last_fc_output() = nullptr;
     const uint32_t info = npu_read_act_info();
-    if ((info & (1u << 12)) != 0u) {
+    if (npu_seq_decide(NPU_SEQ_OVERFLOW, 0, (info & (1u << 12)) != 0u)) {
       // > 1536 active channels: X_in is still intact in block 3, re-run dense.
       return npu_fc_run_to_x(j, /*x_in_store=*/true, /*compact_x=*/false);
     }
@@ -1065,6 +1125,18 @@ static inline void npu_fc_run_colsums(const NpuFcJob& j, int32_t* sums,
   if (read_out) npu_read_colsums(j.out_depth, sums);
 }
 
+// The column sums left by the last transposed npu_fc_run_split(): sum over the
+// rows of channel c, for the V written to `vt`, as long as no other job than
+// the attention's own has run since (`job`).
+struct NpuAttnSums {
+  const int8_t* vt;
+  uint32_t job;
+};
+inline NpuAttnSums* npu_attn_sums(void) {
+  static NpuAttnSums sums = {nullptr, 0};
+  return &sums;
+}
+
 // The same FULLY_CONNECTED, with the output written head by head:
 //   transposed == false:  dst[h][r][d] = output[r][h * depth + d]
 //     what RESHAPE [rows, heads, depth] + TRANSPOSE (heads first) make of it
@@ -1089,7 +1161,10 @@ static inline void npu_fc_run_split(const NpuFcJob& j, int heads, int depth,
   }
   npu_prepare_output(dst, (size_t)j.rows * j.out_depth);
 
-  const uint32_t base_flags = transposed ? NPU_FLAG_FLAT : 0u;
+  // rev 22: all heads in one START, written while the weights stream in
+  const bool one_start = NPU_REV >= 22 && j.out_depth <= NPU_FC_MAX_OUTC;
+  const uint32_t base_flags = (transposed ? NPU_FLAG_FLAT : 0u) |
+                              (one_start ? NPU_FLAG_WB_OVERLAP : 0u);
   uint32_t cur_flags = base_flags;
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_FC);
   cfu_op5(0, NPU_FC_FLAGS, cur_flags);
@@ -1108,7 +1183,7 @@ static inline void npu_fc_run_split(const NpuFcJob& j, int heads, int depth,
   cfu_op5(0, NPU_FC_X_BEATS, (uint32_t)(j.rows * j.accum_depth) / 4u);
   cfu_op5(0, NPU_FC_OUTC, depth);
   if (x_base > 0) cfu_op5(0, NPU_FC_X_BASE, (uint32_t)x_base);
-  if (transposed && j.out_depth <= NPU_FC_MAX_OUTC) {
+  if ((transposed || one_start) && j.out_depth <= NPU_FC_MAX_OUTC) {
     const void* w_ptr = nullptr;
     uint32_t w_beats = 0;
     const bool wc = npu_wcomp_lookup(
@@ -1124,6 +1199,10 @@ static inline void npu_fc_run_split(const NpuFcJob& j, int heads, int depth,
     cfu_op5(0, NPU_FC_B_PTR, bias);
     cfu_op5(0, NPU_FC_Y_PTR, dst);
     npu_go(x_base < 0 ? 1 : 0);
+    // rev 22: the column sums of all channels stay in the NPU through the
+    // attention jobs that follow (npu_attn.h)
+    npu_attn_sums()->vt = transposed ? dst : nullptr;
+    npu_attn_sums()->job = *npu_job_counter();
   } else {
     for (int h = 0; h < heads; ++h) {
       const int8_t* raw_w = j.filter + (size_t)h * depth * j.accum_depth;
@@ -1825,6 +1904,8 @@ static inline void npu_fc_run_resadd(const NpuFcJob& j, bool x_in_store,
   cfu_op5(0, NPU_FC_FLAGS, 0);
   if (x_in_store && x_base != 0) cfu_op5(0, NPU_FC_X_BASE, 0);
   *npu_last_fc_output() = nullptr;
+  // (the dense / overflow alternatives of npu_fc_run_to_x end here)
+  npu_seq_join();
 }
 
 // ---------------------------------------------------------------------------

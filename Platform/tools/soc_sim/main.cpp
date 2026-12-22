@@ -172,6 +172,12 @@ int main(int argc, char** argv) {
   size_t prompts_seen = 0;
   while (cyc < max_cycles) {
     Tick();
+    // SOC_PROGRESS=1: cycle count and pc every 10M cycles
+    static const bool progress = getenv("SOC_PROGRESS") != nullptr;
+    if (progress && cyc % 10000000 == 0) {
+      fprintf(stderr, "[soc] %lluM cycles, pc %08x\n",
+              (unsigned long long)(cyc / 1000000), (unsigned)t->prof_pc);
+    }
     if (prof_file != nullptr) {
       // the sample: from the runner's "Running Test Case N" line (UART)
       if (!out.empty() && out.back() == '\n' && out.size() != p_seen) {

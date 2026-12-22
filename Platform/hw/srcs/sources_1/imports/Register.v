@@ -12,33 +12,31 @@ module Register #(parameter sp_init = 65536) (
     output [31:0] rd_data1_o,
     output [31:0] rd_data2_o
 );
-    reg [31:0] regs [0:31];
+    // Distributed RAM, written on the rising edge, with the value being
+    // written passed on to a read of the same register in that cycle. (It was
+    // 1024 flip-flops written on the falling edge, which gave a read in the
+    // same cycle the same value but left the write half a cycle.)
+    // A reset sets x2 (the boot ROM starts with sp = sp_init), as before; the
+    // other registers have no defined value after a reset in RISC-V, they
+    // start at 0 after configuration.
+    (* ram_style = "distributed" *) reg [31:0] regs [0:31];
+    integer i;
+    initial for (i = 0; i < 32; i = i + 1) regs[i] = 32'd0;
 
-    // Own copy of the reset, released on the falling edge the registers use
-    // (75 MHz): its release reaches them a full cycle later instead of half a
-    // cycle after the CPU reset register.
-    (* max_fanout = 300 *) reg rf_rst_n;
-    always @(negedge clk, negedge rst_n) begin
-        if (~rst_n) rf_rst_n <= 1'b0;
-        else        rf_rst_n <= 1'b1;
+    reg init_q;                 // reset is active, or was until this cycle
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) init_q <= 1'b1;
+        else        init_q <= 1'b0;
     end
-    
-    assign rd_data1_o = regs[rs1];
-    assign rd_data2_o = regs[rs2];
+    wire        we = init_q || (wr_en && rd != 5'd0);
+    wire [4:0]  wa = init_q ? 5'd2 : rd;
+    wire [31:0] wd = init_q ? sp_init : data_i;
+    always @(posedge clk) begin
+        if (we) regs[wa] <= wd;
+    end
 
-    always @(negedge clk, negedge rf_rst_n) begin
-        if(~rf_rst_n) begin
-            regs[0] <= 0; regs[1] <= 0; regs[2] <= sp_init; regs[3] <= 0;
-            regs[4] <= 0; regs[5] <= 0; regs[6] <= 0; regs[7] <= 0;
-            regs[8] <= 0; regs[9] <= 0; regs[10] <= 0; regs[11] <= 0;
-            regs[12] <= 0; regs[13] <= 0; regs[14] <= 0; regs[15] <= 0;
-            regs[16] <= 0; regs[17] <= 0; regs[18] <= 0; regs[19] <= 0;
-            regs[20] <= 0; regs[21] <= 0; regs[22] <= 0; regs[23] <= 0;
-            regs[24] <= 0; regs[25] <= 0; regs[26] <= 0; regs[27] <= 0;
-            regs[28] <= 0; regs[29] <= 0; regs[30] <= 0; regs[31] <= 0;
-        end
-        else if(wr_en)
-            regs[rd] <= (rd == 0) ? 0 : data_i;
-    end
+    wire pass = wr_en && (rd != 5'd0);
+    assign rd_data1_o = (pass && rd == rs1) ? data_i : regs[rs1];
+    assign rd_data2_o = (pass && rd == rs2) ? data_i : regs[rs2];
 
 endmodule

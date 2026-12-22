@@ -49,6 +49,10 @@ struct OpData {
   // about 800 cycles per element on the board.
   bool has_lut;
   int8_t lut[256];
+  // The same table for the NPU's ADD (rev 22): 64 * lut[v]. With a second
+  // operand of zero, multiplier 2^30 and shift 5, the requantization
+  // gives back lut[v] exactly.
+  alignas(4) int32_t npu_table[256];
 #endif
 };
 
@@ -172,6 +176,7 @@ TfLiteStatus TanhPrepare(TfLiteContext* context, TfLiteNode* node) {
           data->input_multiplier, data->input_left_shift, shape, all_inputs,
           shape, data->lut);
       data->has_lut = true;
+      for (int v = 0; v < 256; ++v) data->npu_table[v] = 64 * data->lut[v];
       fastnode::PlanRsqrt(context, node, data->lut, -128);
     }
     if (output != nullptr) micro_context->DeallocateTempTfLiteTensor(output);
@@ -184,9 +189,64 @@ TfLiteStatus TanhPrepare(TfLiteContext* context, TfLiteNode* node) {
 
 }  // namespace
 
+#if GRAPH_OPT_ENABLE
+// int8, whole rows of at most 512 values: one element-wise job of the NPU
+// (rev 22: this node can then be part of the command list, npu_seq.h).
+bool OnNpu(TfLiteContext* context, TfLiteNode* node) {
+#if NPU_ENABLE && NPU_REV >= 22
+  const TfLiteEvalTensor* input =
+      tflite::micro::GetEvalInput(context, node, kInputTensor);
+  TfLiteEvalTensor* output =
+      tflite::micro::GetEvalOutput(context, node, kOutputTensor);
+  const OpData& data = *(static_cast<const OpData*>(node->user_data));
+  if (input->type != kTfLiteInt8 || output->type != kTfLiteInt8 ||
+      !data.has_lut) {
+    return false;
+  }
+  const int in_index = node->inputs->data[kInputTensor];
+  const int out_index = node->outputs->data[kOutputTensor];
+  const int n = MatchingFlatSize(tflite::micro::GetTensorShape(input),
+                                 tflite::micro::GetTensorShape(output));
+  if (n > NPU_EW_MAX_COLS || !gplan::PlainTensor(in_index)) return false;
+  NpuEwJob job = {};
+  job.op = NPU_OP_ADD;
+  job.in1 = input->data.int8;
+  job.kind1 = 1;
+  job.in2 = reinterpret_cast<const int8_t*>(npu_zero_bias());
+  job.kind2 = 3;
+  job.out = output->data.int8;
+  job.rows = 1;
+  job.cols = n;
+  job.table1 = data.npu_table;
+  job.table2 = npu_zero_bias();
+  job.output_multiplier = 1 << 30;
+  job.output_shift = -5;
+  job.output_offset = 0;
+  job.activation_min = -128;
+  job.activation_max = 127;
+  if (!npu_ew_supported(job)) return false;
+  gplan::FreshOutput(out_index, false);
+  {
+    NpuPromiseScope promises;
+    if (gplan::InDdrPrefix(in_index, static_cast<size_t>(n))) {
+      npu_promise_in_ddr(job.in1);
+    }
+    npu_ew_run(job);
+  }
+  gplan::SetInDdr(out_index);
+  return true;
+#else
+  (void)context;
+  (void)node;
+  return false;
+#endif
+}
+#endif  // GRAPH_OPT_ENABLE
+
 TfLiteStatus TanhEval(TfLiteContext* context, TfLiteNode* node) {
 #if GRAPH_OPT_ENABLE
   if (gplan::IsDead(context, node)) return kTfLiteOk;
+  if (OnNpu(context, node)) return kTfLiteOk;
   if (fastnode::Run(node)) return kTfLiteOk;
 #endif
   const TfLiteEvalTensor* input =

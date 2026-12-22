@@ -27,6 +27,52 @@ limitations under the License.
 namespace tflite {
 namespace {
 
+#if GRAPH_OPT_ENABLE && NPU_ENABLE && NPU_REV >= 22
+// A layer with fewer than four outputs (the classifier) on the NPU, whose
+// jobs have a multiple of four: kept at Prepare with its weights and bias
+// filled up with zeros to four outputs. The extra results land in the
+// padding of the output tensor's buffer (the arena rounds sizes up to 16).
+struct PaddedLayer {
+  const int8_t* filter;   // the model's weights: the key
+  const int8_t* weights;  // 4 x accum_depth
+  const int32_t* bias;    // 4
+};
+PaddedLayer padded_layers[4];
+int padded_next = 0;
+
+const PaddedLayer* PaddedFor(const int8_t* filter) {
+  for (const PaddedLayer& p : padded_layers) {
+    if (p.filter == filter && filter != nullptr) return &p;
+  }
+  return nullptr;
+}
+void PlanPadded(TfLiteContext* context, const int8_t* filter,
+                const int32_t* bias, int out_depth, int accum_depth) {
+  if (out_depth >= 4 || out_depth < 1 || (accum_depth & 3) != 0) return;
+  const size_t w_bytes = static_cast<size_t>(4) * accum_depth;
+  int8_t* w = static_cast<int8_t*>(
+      context->AllocatePersistentBuffer(context, w_bytes + 4 * sizeof(int32_t)));
+  if (w == nullptr) return;
+  int32_t* b = reinterpret_cast<int32_t*>(w + w_bytes);
+  memset(w, 0, w_bytes);
+  memcpy(w, filter, static_cast<size_t>(out_depth) * accum_depth);
+  for (int i = 0; i < 4; ++i) {
+    b[i] = (bias != nullptr && i < out_depth) ? bias[i] : 0;
+  }
+  PaddedLayer* p = nullptr;
+  for (PaddedLayer& q : padded_layers) {
+    if (q.filter == filter) p = &q;   // (the same model set up again)
+  }
+  if (p == nullptr) {
+    p = &padded_layers[padded_next];
+    padded_next = (padded_next + 1) % 4;
+  }
+  p->filter = filter;
+  p->weights = w;
+  p->bias = b;
+}
+#endif
+
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
   TFLITE_DCHECK(context->AllocatePersistentBuffer != nullptr);
   return context->AllocatePersistentBuffer(context,
@@ -503,6 +549,36 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               }
             }
 #endif
+#if NPU_ENABLE && NPU_REV >= 22
+            if (rows == 1 && batches == 1 && !has_split && out_depth < 4 &&
+                op_params.weights_offset == 0) {
+              const PaddedLayer* p4 = PaddedFor(filter_data);
+              if (p4 != nullptr) {
+                NpuFcJob job;
+                job.input = in_data;
+                job.filter = p4->weights;
+                job.bias = p4->bias;
+                job.output = out_data;
+                job.rows = 1;
+                job.accum_depth = accum_depth;
+                job.out_depth = 4;
+                job.input_offset = op_params.input_offset;
+                job.output_multiplier = op_params.output_multiplier;
+                job.output_shift = op_params.output_shift;
+                job.output_offset = op_params.output_offset;
+                job.activation_min = op_params.quantized_activation_min;
+                job.activation_max = op_params.quantized_activation_max;
+                if (npu_fc_supported(job)) {
+                  npu_clean_range(p4->weights,
+                                  static_cast<size_t>(4) * accum_depth + 16);
+                  npu_clean_range(p4->bias, 16);
+                  npu_fc_run(job);
+                  gplan::SetInDdr(out_index);
+                  break;
+                }
+              }
+            }
+#endif
             if (rows < batches) {
               const int32_t in_dims[2] = {rows, accum_depth};
               const int32_t out_dims[2] = {rows, out_depth};
@@ -626,6 +702,14 @@ TfLiteStatus PrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
         data->filter_zero_point == 0 && filter->data.int8 != nullptr) {
       gplan::RegisterFcWeights(out_index, filter->data.int8, out_depth,
                                accum_depth);
+#if NPU_ENABLE && NPU_REV >= 22
+      TfLiteTensor* bias = micro_context->AllocateTempInputTensor(
+          node, kFullyConnectedBiasTensor);
+      PlanPadded(context, filter->data.int8,
+                 bias != nullptr ? bias->data.i32 : nullptr, out_depth,
+                 accum_depth);
+      if (bias != nullptr) micro_context->DeallocateTempTfLiteTensor(bias);
+#endif
     }
   }
   if (input != nullptr) micro_context->DeallocateTempTfLiteTensor(input);

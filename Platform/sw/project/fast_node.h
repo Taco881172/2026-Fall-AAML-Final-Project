@@ -94,6 +94,11 @@ void GroupTail(TfLiteContext* context, const gplan::LnChain& chain,
 bool GroupRun(const TfLiteNode* node);
 // At any node of a group: true = GroupRun has done it already.
 bool Absorbed(const TfLiteNode* node);
+// LayerNorm group k (in no particular order), for finding the nodes a command
+// list can replace (npu_seq.h): its first MEAN's and its last ADD's output,
+// and whether it ran in one pass last time (then the CPU computed nothing).
+// False: no such group.
+bool GroupInfo(int k, int* mean, int* y, bool* one_pass);
 // Fast InvokeSubgraph check (when no per-node profiler is attached): skips
 // dead nodes, absorbed LayerNorm nodes, and RESHAPE / TRANSPOSE chain tails
 // whose end tensor was already provided.

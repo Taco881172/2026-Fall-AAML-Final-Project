@@ -1,7 +1,7 @@
 // Forwarding for the 5-stage pipeline, with the select computed one cycle early.
 //
-// The register file writes on negedge (Register.v), which gives WB->ID
-// write-through for free, so only the two stages that sit between a producer
+// The register file passes a value being written on to a read in the same
+// cycle (Register.v), so only the two stages that sit between a producer
 // and a consumer in EX need explicit forwarding paths:
 //
 //   MEM -> EX : producer one instruction ahead (EX/MEM register). A load's
@@ -70,10 +70,33 @@ wire       mem_wr_n = MEM_en ? (MEM_clear ? 1'b0 : MEM_wr_d) : MEM_wr;
 wire [4:0] wb_rd_n  = WB_en  ? (WB_clear  ? 5'd0 : WB_rd_d)  : WB_rd;
 wire       wb_wr_n  = WB_en  ? (WB_clear  ? 1'b0 : WB_wr_d)  : WB_wr;
 
-wire [1:0] next_sel1 = redirect_flush ? sel(rs1_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
-                                      : sel(rs1_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
-wire [1:0] next_sel2 = redirect_flush ? sel(rs2_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
-                                      : sel(rs2_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+// The same function with the late controls last (105 MHz): EX_en and
+// EX_clear_nf come from the load-use / stall logic and used to go through the
+// rs mux, the compares and the priority (8 levels to the select registers).
+// Both candidates are compared in parallel instead, ID's rs (the instruction
+// entering EX) and EX's own rs (it stays), and the controls pick one in the
+// last LUT. A cleared ID/EX has rs = 0, which never matches: SEL_REG.
+//   EX_en ? ((EX_clear_nf | redirect_flush) ? SEL_REG : sel(ID_rs)) : sel(EX_rs)
+wire [1:0] sel1_id = sel(ID_rs1, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+wire [1:0] sel2_id = sel(ID_rs2, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+wire [1:0] sel1_ex = sel(EX_rs1, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+wire [1:0] sel2_ex = sel(EX_rs2, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+wire       ex_none = EX_clear_nf || redirect_flush;
+wire [1:0] next_sel1 = EX_en ? (ex_none ? SEL_REG : sel1_id) : sel1_ex;
+wire [1:0] next_sel2 = EX_en ? (ex_none ? SEL_REG : sel2_id) : sel2_ex;
+`ifndef SYNTHESIS
+// the form this replaces
+wire [1:0] old_sel1 = redirect_flush ? sel(rs1_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
+                                     : sel(rs1_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+wire [1:0] old_sel2 = redirect_flush ? sel(rs2_f, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n)
+                                     : sel(rs2_n, mem_rd_n, wb_rd_n, mem_wr_n, wb_wr_n);
+always @(posedge clk) begin
+    if (rst_n && (next_sel1 !== old_sel1 || next_sel2 !== old_sel2)) begin
+        $display("ForwardUnit: late-select form differs at %0t", $time);
+        $fatal;
+    end
+end
+`endif
 
 // ---- 2. compare now, use next cycle (reset: everything 0 -> regfile) ----
 always @(posedge clk or negedge rst_n) begin

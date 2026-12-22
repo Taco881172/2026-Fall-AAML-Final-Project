@@ -210,6 +210,7 @@ struct LnGroup {
   NpuLnTailJob tail;
   bool full, mean_use;
   bool x_local, y_onchip;
+  bool ran_one_pass;       // how GroupRun last did it (GroupInfo)
   NpuLnOnePass one_pass;   // rev 20; tab == nullptr: not available
   // The first MEAN's result for rows whose sums are not in the NPU
   // (graph_plan.h, SetRowSumsKept), computed at Prepare from the kept sums.
@@ -373,6 +374,9 @@ int LnRole(TfLiteContext* context, int tensor) {
 // normally, which writes all of it again).
 inline bool LutBytes(const int8_t* in, int8_t* o, const int8_t* lut, int count,
                      int min_in) {
+#if NPU_ENABLE
+  npu_seq_cpu_data();
+#endif
   typedef uint32_t __attribute__((may_alias)) Word;
   int k = 0;
   if (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(o)) &
@@ -1031,6 +1035,7 @@ bool GroupRun(const TfLiteNode* node) {
     if (cpu_sums == nullptr) return false;
   }
   group_open = -1;
+  g.ran_one_pass = false;
 
   const bool keep_x_onchip = (NPU_REV >= 14) && from_ystore && g.x_local;
 #if NPU_REV >= 20
@@ -1047,7 +1052,9 @@ bool GroupRun(const TfLiteNode* node) {
         attn::ForcedFallback() == 0;
     if (e.var == g.var && gplan::PlainTensor(e.scalar) &&
         !attn::Pending(e.scalar) && e.e_scalar->data.int8[0] == e.value &&
-        lnchain::WouldKeepOut(g.tail, keep_y_onchip)) {
+        // (rev 22: when Y is wanted in memory, the job leaves it in the Y
+        // store all the same and a copy job writes it out)
+        lnchain::WouldKeepOut(g.tail, keep_y_onchip || NPU_REV >= 22)) {
       {
         NpuPromiseScope promises;
         npu_promise_in_ddr(g.thr1);
@@ -1056,6 +1063,7 @@ bool GroupRun(const TfLiteNode* node) {
         gplan::SetPeriod(g.mean, 0);
         if (mean_patched) {
           // (written by the CPU: the tail's load of the means walks the cache)
+          npu_seq_cpu_data();
           memcpy(g.out1 + kept_from, g.kept_mean + kept_from,
                  static_cast<size_t>(g.rows1 - kept_from));
         } else {
@@ -1084,12 +1092,24 @@ bool GroupRun(const TfLiteNode* node) {
       lnchain::FinishJob(g.chain, g.tail, g.full, g.mean_use, g.y,
                          /*x_in_ystore=*/true, /*keep_y_out=*/true,
                          &g.one_pass);
+      if (!keep_y_onchip) {
+        npu_ystore_flush(g.tail.out, g.tail.rows, g.cols);
+        gplan::FreshOutput(g.y, false);
+        if (g.full) {
+          gplan::SetInDdr(g.y);
+        } else {
+          gplan::SetInDdrPrefix(g.y, static_cast<uint32_t>(g.tail.rows) *
+                                         static_cast<uint32_t>(g.cols));
+        }
+      }
       absorbed[g.y] = 1;
+      g.ran_one_pass = !mean_patched;
       FAST_NODE_COUNT(hits, kLnTail);
       return true;
     }
   }
 #endif
+  npu_seq_cpu_data();  // (steps 4 and 5 below are the CPU's)
   if (from_ystore) {
     // 1. MEAN(X): the NPU, from the row sums (reduce_common.cc, MeanFast)
     {
@@ -1218,6 +1238,19 @@ void GroupSqKept(int, bool) {}
 void GroupTail(TfLiteContext*, const gplan::LnChain&, const NpuLnTailJob&, int,
                bool, bool) {}
 bool GroupRun(const TfLiteNode*) { return false; }
+#endif
+
+#if NPU_ENABLE && NPU_REV >= 20
+bool GroupInfo(int k, int* mean, int* y, bool* one_pass) {
+  if (k < 0 || k >= group_used) return false;
+  const LnGroup& g = group_pool[k];
+  *mean = g.stage == 4 ? g.mean : -1;
+  *y = g.stage == 4 ? g.y : -1;
+  *one_pass = g.stage == 4 && g.ran_one_pass;
+  return true;
+}
+#else
+bool GroupInfo(int, int*, int*, bool*) { return false; }
 #endif
 
 bool Absorbed(const TfLiteNode* node) {

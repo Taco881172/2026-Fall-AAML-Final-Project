@@ -60,6 +60,7 @@ struct State {
   int merged_stride;
   size_t merged_bytes;
   bool to_x_store;
+  const int8_t* sums_vt;   // first head's V whose column sums the NPU has
 };
 
 State st = {};
@@ -207,6 +208,7 @@ bool EndCapture(int tensor, const int8_t* operand0, size_t bytes0,
 
 void Keep(int which) {
   if (which < 0 || which > 1 || st.kept[which]) return;
+  npu_seq_cpu_data();
   const int8_t* src = st.operand[which];
   const size_t bytes = st.operand_bytes[which];
   // Same position within a cache line (so same word alignment) as the source.
@@ -361,6 +363,17 @@ bool ExecHead(const int8_t* vt, int v_rows, int keys, int rows,
       j.to_x_base = kAttnXStoreBase + st.exec_head * (v_rows / 4);
     }
   }
+  if (st.exec_head == 0) {
+    // Are the column sums of this V (all heads) still in the NPU? The jobs of
+    // the heads themselves leave them alone.
+    st.sums_vt = (NPU_REV >= 22 && npu_attn_sums()->vt == vt &&
+                  npu_attn_sums()->job == *npu_job_counter() && rows == keys)
+                     ? vt : nullptr;
+  }
+  if (st.sums_vt != nullptr &&
+      vt == st.sums_vt + static_cast<size_t>(st.exec_head) * v_rows * keys) {
+    j.v_sums_base = st.exec_head * v_rows;
+  }
   if (m.rows != rows || m.w_rows != keys || !NpuAttnSupported(j)) {
     st.exec_ok = false;
     return false;
@@ -381,6 +394,7 @@ bool EndExec() {
 }
 
 void MaterializeTable(int8_t* dst, size_t bytes) {
+  npu_seq_cpu_data();
   // dst is being written head by head while later heads still read their
   // operands: an operand that lies under dst is copied aside first.
   for (int i = 0; i < 2; ++i) {

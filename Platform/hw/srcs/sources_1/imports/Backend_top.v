@@ -638,9 +638,8 @@ EX_MEM_Reg m_EX_MEM(
 // (Exec.v) is unqualified by is_npu_o and EX just keeps stalling until
 // NPU_done_i pulses, so the extra cycle needs no change there -- the
 // existing blocking-stall interlock absorbs it transparently.
-// rs2 carries the NPU config data into ~40 config registers spread over the
-// NPU; replicate it so each copy only has to reach nearby ones (85 MHz).
-(* max_fanout = 8 *) reg [31:0] npu_rs2_r;
+// (NPU.v registers them once more before its config registers, rev 22.)
+reg [31:0] npu_rs2_r;
 reg [31:0] npu_rs1_r, npu_funct7_r;
 reg [ 3:0] npu_funct3_r;
 reg        npu_start_r;
@@ -815,13 +814,36 @@ wire        d_cache_flush      = ( mem_dcache_flush | npu_dcache_flush_r );
 // registers in front of its arrays): the same mux as d_cache_daddr, on what
 // each of its registers samples at this clock edge. EX_MEM_Reg's address is
 // mirrored as PipelineRegister does it: en ? (clear ? 0 : d) : q.
-wire [31:0] ex_mem_addr_n      = MEM_en ? (MEM_clear ? 32'd0
+// (110 MHz) Whether the access in MEM is still unfinished is known last
+// (LSU / D-cache completion): it only picks one of two finished addresses, in
+// the last LUT, through a copy of its own (MEM_en itself has 230 loads).
+//   MEM_en = ~hold & (buffer_valid | EX_en)          (PipelineCtrl.v)
+(* keep = "true" *) wire mem_hold_a = mem_busy & ~mem_writeback_valid;
+wire        npu_dcache_sel_n   = npu_dcache_wb_i | npu_dcache_invalidate_i | npu_dcache_flush_i;
+wire [31:0] addr_held          = npu_dcache_sel_n     ? npu_dcache_addr_i
+                               : mem_dcache_sel_mmu_n ? mem_dcache_mmu_addr_n
+                               : MEM_mem_addr;
+wire [31:0] addr_moving        = npu_dcache_sel_n     ? npu_dcache_addr_i
+                               : mem_dcache_sel_mmu_n ? mem_dcache_mmu_addr_n
+                               : buffer_valid         ? pending_mem_addr
+                               : !EX_en               ? MEM_mem_addr
+                               : !EX_has_result       ? 32'd0 : EX_mem_addr_out;
+wire [31:0] d_cache_daddr_n    = mem_hold_a ? addr_held : addr_moving;
+`ifndef SYNTHESIS
+// the form this replaces
+wire [31:0] old_ex_mem_addr_n  = MEM_en ? (MEM_clear ? 32'd0
                                           : buffer_valid ? pending_mem_addr : EX_mem_addr_out)
                                         : MEM_mem_addr;
-wire        npu_dcache_sel_n   = npu_dcache_wb_i | npu_dcache_invalidate_i | npu_dcache_flush_i;
-wire [31:0] d_cache_daddr_n    = npu_dcache_sel_n     ? npu_dcache_addr_i
+wire [31:0] old_daddr_n        = npu_dcache_sel_n     ? npu_dcache_addr_i
                                : mem_dcache_sel_mmu_n ? mem_dcache_mmu_addr_n
-                               : ex_mem_addr_n;
+                               : old_ex_mem_addr_n;
+always @(posedge clk) begin
+    if (rst_n && (d_cache_daddr_n !== old_daddr_n)) begin
+        $display("Backend_top: d_cache_daddr_n %08x != %08x at %0t", d_cache_daddr_n, old_daddr_n, $time);
+        $fatal;
+    end
+end
+`endif
 
 // Pre-register the full 32-bit D-cache address from d_cache_daddr_n (105 MHz):
 // removes both 32-bit combinational muxes (sel_mmu in MEM.v and

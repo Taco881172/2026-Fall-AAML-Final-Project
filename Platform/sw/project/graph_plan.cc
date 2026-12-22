@@ -7,6 +7,7 @@
 #if GRAPH_OPT_ENABLE
 
 #include "fast_node.h"
+#include "npu_seq.h"
 
 #ifdef GPLAN_TRACE
 #include <stdio.h>
@@ -246,6 +247,9 @@ void Reset() {
 #if NPU_ENABLE
   npu_wcomp_reset();
   npu_outer_reset();
+#if NPU_REV >= 22
+  npuseq::Reset();
+#endif
 #endif
   fastnode::Reset();
 }
@@ -2170,6 +2174,146 @@ void DropColumnSums(int tensor) {
     column_sums_in_npu = false;
   }
 }
+
+#if NPU_ENABLE && NPU_REV >= 22
+namespace {
+struct NpuState {
+  int xstore_tensor;
+  bool xstore_compacted;
+  NpuFcJob xstore_job;
+  int xcopy_tensor, xcopy_rows, xcopy_cols, xcopy_base;
+  uint32_t xcopy_job;
+  int rescopy_tensor, rescopy_rows, rescopy_cols;
+  int ystore_tensor, ystore_rows, ystore_cols;
+  bool ystore_deferred, ystore_shared;
+  NpuFcJob ystore_job;
+  bool ystore_x_in_store, ystore_input_in_ddr;
+  int ystore_x_base;
+  int column_sums_tensor, column_sums_count;
+  bool column_sums_in_npu;
+  uint32_t column_sums_job;
+  int row_sums_tensor, kept_from;
+  const int32_t* kept_sums;
+  int row_sums_rows, row_sums_cols;
+  bool row_sums_in_npu;
+  uint32_t row_sums_job;
+  uint32_t jobs;   // npu_job_counter()
+};
+NpuState npu_state[2];
+// Tensors written by the nodes of the list and read after them.
+const int kSeqTensors = 16;
+int seq_tensors = 0;
+int16_t seq_tensor[kSeqTensors];
+TensorForm seq_form[kSeqTensors];
+TensorBits seq_bits[kSeqTensors];
+uint32_t seq_group[kSeqTensors][2];
+}  // namespace
+
+void SetSeqRange(int first_node, int last_node) {
+  seq_tensors = 0;
+  if (plan_graph == nullptr) return;
+  const auto* ops = plan_graph->operators();
+  int kept = 0;
+  bool fits = true;
+  for (int n = first_node; n <= last_node; ++n) {
+    const auto* outs = ops->Get(n)->outputs();
+    for (uint32_t i = 0; outs != nullptr && i < outs->size(); ++i) {
+      const int t = outs->Get(i);
+      bool read = false;
+      for (uint32_t m = last_node + 1; m < ops->size() && !read; ++m) {
+        const auto* ins = ops->Get(m)->inputs();
+        for (uint32_t k = 0; ins != nullptr && k < ins->size(); ++k) {
+          read = read || ins->Get(k) == t;
+        }
+      }
+      if (!read) continue;
+      if (kept >= kSeqTensors || !InRange(t)) {
+        fits = false;
+      } else {
+        seq_tensor[kept++] = static_cast<int16_t>(t);
+      }
+    }
+  }
+  seq_tensors = kept;
+  if (fits && kept > 0) npuseq::SetRange(first_node, last_node);
+}
+
+void SaveNpuState(int slot) {
+  npu_state[slot] = NpuState{
+      xstore_tensor, xstore_compacted, xstore_job,
+      xcopy_tensor, xcopy_rows, xcopy_cols, xcopy_base, xcopy_job,
+      rescopy_tensor, rescopy_rows, rescopy_cols,
+      ystore_tensor, ystore_rows, ystore_cols, ystore_deferred, ystore_shared,
+      ystore_job, ystore_x_in_store, ystore_input_in_ddr, ystore_x_base,
+      column_sums_tensor, column_sums_count, column_sums_in_npu,
+      column_sums_job,
+      row_sums_tensor, kept_from, kept_sums, row_sums_rows, row_sums_cols,
+      row_sums_in_npu, row_sums_job, *npu_job_counter()};
+  if (slot != 1) return;
+  for (int k = 0; k < seq_tensors; ++k) {
+    const int t = seq_tensor[k];
+    seq_form[k] = form[t];
+    seq_bits[k] = bits[t];
+    seq_group[k][0] = group_row[t];
+    seq_group[k][1] = group_reps[t];
+  }
+}
+
+// The list starts with layers that take x from the X store and the residual
+// from the residual store, both left by the LayerNorm before it.
+bool NpuStateIs(int slot) {
+  const NpuState& s = npu_state[slot];
+  return xstore_tensor == s.xstore_tensor && ystore_tensor == s.ystore_tensor &&
+         xcopy_tensor == s.xcopy_tensor && xcopy_rows == s.xcopy_rows &&
+         xcopy_cols == s.xcopy_cols && xcopy_base == s.xcopy_base &&
+         (xcopy_job == *npu_job_counter()) == (s.xcopy_job == s.jobs) &&
+         rescopy_tensor == s.rescopy_tensor && rescopy_rows == s.rescopy_rows &&
+         rescopy_cols == s.rescopy_cols;
+}
+
+void RestoreNpuState(int slot) {
+  const NpuState& s = npu_state[slot];
+  xstore_tensor = s.xstore_tensor;
+  xstore_compacted = s.xstore_compacted;
+  xstore_job = s.xstore_job;
+  xcopy_tensor = s.xcopy_tensor;
+  xcopy_rows = s.xcopy_rows;
+  xcopy_cols = s.xcopy_cols;
+  xcopy_base = s.xcopy_base;
+  xcopy_job = s.xcopy_job;
+  rescopy_tensor = s.rescopy_tensor;
+  rescopy_rows = s.rescopy_rows;
+  rescopy_cols = s.rescopy_cols;
+  ystore_tensor = s.ystore_tensor;
+  ystore_rows = s.ystore_rows;
+  ystore_cols = s.ystore_cols;
+  ystore_deferred = s.ystore_deferred;
+  ystore_shared = s.ystore_shared;
+  ystore_job = s.ystore_job;
+  ystore_x_in_store = s.ystore_x_in_store;
+  ystore_input_in_ddr = s.ystore_input_in_ddr;
+  ystore_x_base = s.ystore_x_base;
+  column_sums_tensor = s.column_sums_tensor;
+  column_sums_count = s.column_sums_count;
+  column_sums_in_npu = s.column_sums_in_npu;
+  column_sums_job = s.column_sums_job;
+  row_sums_tensor = s.row_sums_tensor;
+  kept_from = s.kept_from;
+  kept_sums = s.kept_sums;
+  row_sums_rows = s.row_sums_rows;
+  row_sums_cols = s.row_sums_cols;
+  row_sums_in_npu = s.row_sums_in_npu;
+  row_sums_job = s.row_sums_job;
+  *npu_job_counter() = s.jobs;
+  for (int k = 0; k < seq_tensors; ++k) {
+    const int t = seq_tensor[k];
+    form[t] = seq_form[k];
+    bits[t] = seq_bits[k];
+    group_row[t] = seq_group[k][0];
+    group_reps[t] = seq_group[k][1];
+  }
+}
+#endif  // NPU_REV >= 22
 
 }  // namespace gplan
 

@@ -160,6 +160,7 @@ inline void FullyConnected(
     }
   }
 
+  npu_seq_cpu_data();
 #if !NPU_HAS_DOT
   // Small trailing layers (e.g. [1, 512] x [2, 512] classifier head) miss the
   // 4-channel matrix engine minimum: unpack four input bytes per 32-bit load

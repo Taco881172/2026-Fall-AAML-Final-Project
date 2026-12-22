@@ -51,6 +51,13 @@ wire        btb_lookup_is_jump;
 wire [31:0] btb_lookup_target;
 wire        prediction_taken = btb_lookup_predict_taken;
 
+// No branch prediction (rev 22): the encoder runs from the NPU's command list,
+// so the CPU's instructions per cycle hardly show in the time of an inference,
+// while the predictor's 1.9k flip-flops, its lookup in front of the next PC and
+// its counter update were among the longest paths of the chip. Predictions were
+// always checked in EX: "never taken" only costs the redirect.
+localparam BTB_EN = 0;
+generate if (BTB_EN) begin : g_btb
 BTB #(.ENTRY_NUM(32)) m_btb (
     .clk               (clk),
     .rst_n             (rst_n),
@@ -65,6 +72,12 @@ BTB #(.ENTRY_NUM(32)) m_btb (
     .update_is_jump_i  (resolve_is_jump_i),
     .update_taken_i    (resolve_taken_i)
 );
+end else begin : g_no_btb
+    assign btb_lookup_hit           = 1'b0;
+    assign btb_lookup_predict_taken = 1'b0;
+    assign btb_lookup_is_jump       = 1'b0;
+    assign btb_lookup_target        = 32'd0;
+end endgenerate
 
 // I_bus registers the PC of an accepted request for the returned instruction.
 // Register the prediction on the exact same handshake so metadata stays

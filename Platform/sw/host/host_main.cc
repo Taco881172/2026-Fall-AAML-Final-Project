@@ -17,6 +17,7 @@
 //              [--axi-latency C] [--axi-stall PERCENT]
 //              [--attn-fallback 1|2] [--ln-cpu] [--loose-ddr]
 
+#include <algorithm>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,7 @@
 #include "npu_api.h"
 #include "attn_chain.h"
 #include "ln_chain.h"
+#include "npu_seq.h"
 #include "npu_attn.h"
 #include "npu_cosim.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
@@ -1150,6 +1152,8 @@ int NpuAttnSelfTest(int count) {
   static int8_t scores[125 * 125], probs[125 * 125], want[125 * 128];
   static int8_t lut[256];
   static int32_t exp_acc[256], exp_0[256];
+  static int8_t fcopy_out[125 * 512] __attribute__((aligned(32)));
+  int uniform_heads = 0, sums_heads = 0;
   const int kGuard = 96;
   int fail = 0;
   for (int t = 0; t < count && fail < 5; ++t) {
@@ -1160,6 +1164,7 @@ int NpuAttnSelfTest(int count) {
     j.v_rows = 4 * (1 + (int)(Rng() % 32u));
     if ((Rng() & 3u) == 0) j.v_rows = 1 + (int)(Rng() % 100u);  // padded rows
     while ((j.v_rows * j.keys) & 3) ++j.v_rows;
+    if (NPU_REV >= 22 && t % 3 != 1) j.v_rows = 4 << (Rng() % 6u);
     if (t == 0) { j.rows = 125; j.keys = 125; j.depth = 64; j.v_rows = 64; }
     if (SmallJobs()) {
       bool wide;
@@ -1180,6 +1185,17 @@ int NpuAttnSelfTest(int count) {
     const bool few = (Rng() & 1u) != 0;
     for (int i = 0; i < 256; ++i) {
       lut[i] = few ? (int8_t)(120 + (int)(Rng() % 4u)) : (int8_t)Rng();
+    }
+    // rev 22: heads whose scores are all one value after the table, and heads
+    // where a few scores of a few rows are not (jobs with the sums of V).
+    const bool sums_job = NPU_REV >= 22 && t % 3 != 1;
+    if (sums_job) {
+      const int8_t v = (int8_t)Rng();
+      memset(lut, (uint8_t)v, sizeof(lut));
+      const int others = t % 3 == 0 ? 0 : 1 + (int)(Rng() % 2u);
+      for (int i = 0; i < others; ++i) {
+        lut[Rng() % 256u] = (int8_t)(v + ((Rng() & 1u) ? 1 : -1));
+      }
     }
     memset(pool_y, 0x5A, sizeof(pool_y));
 
@@ -1293,9 +1309,49 @@ int NpuAttnSelfTest(int count) {
 #if NPU_REV >= 15
     // Direct P.V into X store at to_x_base (0 DDR writes), verified by a
     // downstream FULLY_CONNECTED reading x from X_BASE = to_x_base.
-    if (!bad && (j.v_rows & 3) == 0 && (t & 1) == 0) {
+    if (!bad && (j.v_rows & 3) == 0 && ((t & 1) == 0 || sums_job)) {
       NpuAttnJob jx = j;
       jx.to_x_base = 128 + 4 * (int)(Rng() % 16u);
+      if (sums_job && (j.v_rows & (j.v_rows - 1)) == 0) {
+        // The column sums of V, from a layer that copies it: output channel
+        // head * v_rows + c = V's channel c, for the head under test; the
+        // other heads get its negative, so a wrong CS_BASE shows.
+        static int8_t cp_x[125 * 128] __attribute__((aligned(32)));
+        static int8_t cp_w[512 * 128] __attribute__((aligned(32)));
+        const int heads = 1 + (int)(Rng() % (uint32_t)(NPU_FC_MAX_OUTC / j.v_rows));
+        const int head = (int)(Rng() % (uint32_t)heads);
+        for (int d = 0; d < j.keys; ++d) {
+          for (int c = 0; c < j.v_rows; ++c) {
+            cp_x[d * j.v_rows + c] = vt[c * j.keys + d];
+          }
+        }
+        memset(cp_w, 0, sizeof(cp_w));
+        for (int o = 0; o < heads * j.v_rows; ++o) {
+          cp_w[o * j.v_rows + o % j.v_rows] = o / j.v_rows == head ? 64 : -64;
+        }
+        NpuFcJob cj;
+        cj.input = cp_x;
+        cj.filter = cp_w;
+        cj.bias = nullptr;
+        cj.output = fcopy_out;
+        cj.rows = j.keys;
+        cj.accum_depth = j.v_rows;
+        cj.out_depth = heads * j.v_rows;
+        cj.input_offset = 0;
+        cj.output_multiplier = 1 << 30;
+        cj.output_shift = -5;
+        cj.output_offset = 0;
+        cj.activation_min = -128;
+        cj.activation_max = 127;
+        npu_clean_range(cp_x, sizeof(cp_x));
+        npu_clean_range(cp_w, sizeof(cp_w));
+        npu_fc_run_colsums(cj, nullptr, -1, /*read_out=*/false);
+        jx.v_sums_base = head * j.v_rows;
+        uniform_heads += NpuAttnUniformOk(jx) &&
+                         std::all_of(scores, scores + j.rows * j.keys,
+                                     [&](int8_t v) { return v == scores[0]; });
+        ++sums_heads;
+      }
       if (NpuAttnSupported(jx)) {
         memset(pool_y, 0x5A, sizeof(pool_y));
         NpuAttnRun(jx, false);
@@ -1350,6 +1406,8 @@ int NpuAttnSelfTest(int count) {
     }
 #endif
   }
+  printf("selftest-attn: %d heads with the sums of V, %d of them uniform\n",
+         sums_heads, uniform_heads);
   printf("[cosim] selftest-attn: %d heads, %s (%llu NPU cycles, %llu "
          "instructions)\n",
          count, fail == 0 ? "ALL PASS" : "FAIL",
@@ -2591,7 +2649,10 @@ int main(int argc, char** argv) {
   if (!dump_dir.empty()) mkdir(dump_dir.c_str(), 0755);
 
   int fail = 0;
+  // HOST_ONLY=<k>: run sample k alone (samples can then run in parallel).
+  const char* only = getenv("HOST_ONLY");
   for (size_t k = 0; k < samples.size(); ++k) {
+    if (only != nullptr && static_cast<size_t>(atoi(only)) != k) continue;
     Sample& s = samples[k];
     memcpy(in_mask->data.i32, s.mask, sizeof(s.mask));
     memcpy(in_ids->data.i32, s.ids, sizeof(s.ids));
@@ -2607,11 +2668,23 @@ int main(int argc, char** argv) {
 
     dump_ctx.label = label;
     if (!no_profiler) tracer.BeginInvoke();
+#if defined(HOST_COSIM) && HOST_COSIM && NPU_REV >= 22
+    // HOST_SEQ=0: without the command list. The hash below must not change.
+    npuseq::test_off = getenv("HOST_SEQ") != nullptr && atoi(getenv("HOST_SEQ")) == 0;
+    npu_cosim_write_hash(true);
+    const uint64_t cycles0 = npu_cosim_cycles(), beats0 = npu_cosim_write_beats();
+#endif
     if (interpreter.Invoke() != kTfLiteOk) {
       fprintf(stderr, "Invoke failed on %s\n", s.name.c_str());
       return 1;
     }
     memcpy(s.actual, output->data.data, sizeof(s.actual));
+#if defined(HOST_COSIM) && HOST_COSIM && NPU_REV >= 22
+    printf("[ddr] %s NPU wrote %llu words, hash %016llx, %llu NPU cycles\n", label,
+           (unsigned long long)(npu_cosim_write_beats() - beats0),
+           (unsigned long long)npu_cosim_write_hash(false),
+           (unsigned long long)(npu_cosim_cycles() - cycles0));
+#endif
 
     int valid = 0;
     for (int i = 0; i < kSeqLen; ++i) valid += s.mask[i];
@@ -2631,6 +2704,11 @@ int main(int argc, char** argv) {
   }
 
   PrintCosimStats();
+#if NPU_ENABLE && NPU_REV >= 22 && GRAPH_OPT_ENABLE
+  printf("command list: nodes %d..%d, %d entries, ran %u times\n",
+         npuseq::First(), npuseq::Last(), npuseq::Entries(),
+         (unsigned)npuseq::Runs());
+#endif
 
   if (!header_prefix.empty()) {
     // Groups of 5 random samples, each a drop-in for public_testbench.h.

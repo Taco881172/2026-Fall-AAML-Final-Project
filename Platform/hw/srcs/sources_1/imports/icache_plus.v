@@ -8,7 +8,7 @@ module icache_plus(
     input flush_i,
     output flush_status_o,
     output icache_rdy_o,
-    output reg [31:0] cpu_inst_o,
+    output [31:0] cpu_inst_o,
     output reg i_exception,
     output hit_o,
     output reg icache_vld_o,
@@ -69,7 +69,6 @@ module icache_plus(
             cs <= IDLE; req_rm <= 0; fifo_en <= 0;
             i_exception <= 0; mem_addr <= 0; icache_vld_o <= 0;
             invld_s <= 0; flush_s <= 0;
-            cpu_inst_o <= 32'h00000013; // NOP
             sweeping <= 1'b1;
             sweep_idx <= 10'd0;
         end else if (sweeping) begin
@@ -97,7 +96,6 @@ module icache_plus(
                         icache_vld_o <= 0;
                     end else if (hit && fetch_vld) begin
                         cs <= IDLE; icache_vld_o <= 1;
-                        cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
                     end else if (fetch_vld) begin
                         cs <= RM; req_rm <= 1; icache_vld_o <= 0;
                     end else begin
@@ -136,6 +134,18 @@ module icache_plus(
             endcase
         end
     end
+
+    // (110 MHz) Both ways' instructions are kept and the way is chosen after
+    // the register, not between the tag compare and it. cpu_inst_o only counts
+    // in the cycle icache_vld_o is set (I_bus.v).
+    reg [31:0] inst_0_q, inst_1_q;
+    reg        way1_q;
+    always @(posedge clk) begin
+        inst_0_q <= cpu_inst_0;
+        inst_1_q <= cpu_inst_1;
+        way1_q   <= match1;
+    end
+    assign cpu_inst_o = way1_q ? inst_1_q : inst_0_q;
 
     wire refill_we = !sweeping && (cs == UPDATE) && rm_complete && rm_success;
     wire tv_vld    = !sweeping && (!invld_s) && (!invalidate_i);

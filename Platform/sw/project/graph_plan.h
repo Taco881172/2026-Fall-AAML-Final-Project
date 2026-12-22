@@ -260,6 +260,18 @@ void KeepXCopy();
 void SetResCopy(int tensor, int rows, int cols);
 bool ResCopy(int tensor, int rows, int cols);
 
+// ---- the command list (npu_seq.h) ---------------------------------------------
+// What the NPU holds (Y store, X store, residual store, row and column sums)
+// as the plan knows it, at two points of an Invoke: slot 0 before the first
+// node the list replaces, slot 1 after the last. NpuStateIs: is what matters
+// to the list now as it was when slot `slot` was saved? RestoreNpuState: the
+// list has run, so everything is as it was then; also what the producers of
+// the tensors read after the list left (forms).
+void SetSeqRange(int first_node, int last_node);
+void SaveNpuState(int slot);
+bool NpuStateIs(int slot);
+void RestoreNpuState(int slot);
+
 // ---- reshape / transpose chains around BATCH_MATMUL -------------------------
 // Split:  FULLY_CONNECTED [N, H*D] -> RESHAPE [1,N,H,D] -> TRANSPOSE(0,2,1,3)
 //         [1,H,N,D] -> BATCH_MATMUL operand.   The FULLY_CONNECTED may write

@@ -27,7 +27,9 @@ void npu_cosim_configure(const NpuCosimConfig& config);
 uint64_t npu_cosim_cycles(void);        // NPU clock cycles simulated so far
 uint64_t npu_cosim_instructions(void);  // custom instructions executed
 uint64_t npu_cosim_beats(void);         // AXI read beats transferred
-uint64_t npu_cosim_write_beats(void);   // AXI write beats transferred
+uint64_t npu_cosim_write_beats(void);
+// Hash of the addresses and data of all words written since the last restart.
+uint64_t npu_cosim_write_hash(bool restart);   // AXI write beats transferred
 void npu_cosim_finish(void);
 
 // Strict DDR model. The host has one memory; the board has two views of it:

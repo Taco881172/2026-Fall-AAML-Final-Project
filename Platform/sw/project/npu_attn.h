@@ -139,7 +139,28 @@ struct NpuAttnJob {
   // rev 15: >= 0 writes context directly into the X store at this word offset
   // (0 DDR write bursts; v_rows must be a multiple of 4).
   int to_x_base = -1;
+  // rev 22: >= 0: the column sums of V (sum over the keys, for each of the
+  // v_rows channels of this head) are in the NPU from this index on. A head
+  // whose rows of scores are each one value repeated then skips the softmax
+  // and the product: every row of the context is the same.
+  int v_sums_base = -1;
 };
+
+// Can the sums stand in for P.V? Every p is table[keys]'s P then, so
+//   sum_c (v + v_offset) * (p + p_offset) = (p + p_offset) * (S + keys * v_offset)
+inline bool NpuAttnUniformOk(const NpuAttnJob& j) {
+  if (NPU_REV < 22 || j.v_sums_base < 0 || j.to_x_base < 0 ||
+      j.degenerate == nullptr || (j.v_rows & 3) != 0 ||
+      (j.v_rows & (j.v_rows - 1)) != 0 || j.v_sums_base % j.v_rows != 0 ||
+      j.v_sums_base + j.v_rows > NPU_FC_MAX_OUTC) {
+    return false;
+  }
+  const int32_t p_term =
+      (int32_t)(int8_t)(uint8_t)j.degenerate[j.keys] + j.p_offset;
+  const int32_t v_term = j.keys * j.v_offset;
+  return p_term >= -512 && p_term <= 511 && v_term >= -524288 &&
+         v_term <= 524287;
+}
 
 inline bool NpuAttnSupported(const NpuAttnJob& j) {
   const int padded = (j.v_rows + 3) & ~3;
@@ -250,6 +271,36 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   cfu_op5(0, NPU_FC_ACT_MAX, j.score_max);
   npu_go(1);
 
+  const bool may_be_uniform = deg && NpuAttnUniformOk(j);
+  if (may_be_uniform) {
+    const bool uniform =
+        !npu_seq_decide(NPU_SEQ_NOT_UNIFORM, 0,
+                        (npu_read_act_info() & (1u << 13)) == 0u);
+    if (uniform) {
+      cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_CSREQ);
+      cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_TO_X | NPU_FLAG_KEEP_Y);
+      cfu_op5(0, NPU_FC_XW_BASE, (uint32_t)j.to_x_base);
+      cfu_op5(0, NPU_FC_CS_BASE, (uint32_t)j.v_sums_base);
+      cfu_op5(0, NPU_FC_ROWS, 1);
+      cfu_op5(0, NPU_FC_OUTC, j.v_rows);
+      cfu_op5(0, NPU_FC_CS_VTERM, (uint32_t)(j.keys * j.v_offset));
+      cfu_op5(0, NPU_FC_CS_PTERM,
+              (uint32_t)((int32_t)(int8_t)(uint8_t)j.degenerate[j.keys] +
+                         j.p_offset));
+      cfu_op5(0, NPU_FC_MULT, j.out_multiplier);
+      cfu_op5(0, NPU_FC_RSHIFT, -j.out_shift);
+      cfu_op5(0, NPU_FC_OUT_OFF, j.out_offset);
+      cfu_op5(0, NPU_FC_ACT_MIN, j.out_min);
+      cfu_op5(0, NPU_FC_ACT_MAX, j.out_max);
+      npu_go(0);
+      cfu_op5(0, NPU_FC_FLAGS, 0);
+      cfu_op5(0, NPU_FC_XW_BASE, 0);
+      cfu_op5(0, NPU_FC_CS_BASE, 0);
+      npu_seq_join();
+      return;
+    }
+  }
+
   if (deg) {
     // 2-4. the whole softmax in one pass over the scores
     cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_SMDEG);
@@ -302,8 +353,10 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
     cfu_op5(0, NPU_FC_FLAGS, 0);
     cfu_op5(0, NPU_FC_XW_BASE, 0);
   }
+  if (may_be_uniform) npu_seq_join();
 
   if (!direct) {
+    npu_seq_cpu_data();
     for (int r = 0; r < j.rows; ++r) {
       const int8_t* src = y + (size_t)r * padded_out;
       int8_t* dst = j.out + (size_t)r * stride;

@@ -196,6 +196,17 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 - **熱程式碼重新擺放**：`sw/runtime/hot_text.ld` 改用「交件版韌體」的剖析重新產生。整顆 SoC 模擬的 PC 剖析原本靠 OpTracer 的符號劃分節點，所以只能剖析帶追蹤的韌體，熱點分布和交件版不同（第 43 步用那種剖析重排反而變慢）；把 `SOC_PROF_SYMS` 設成 `MicroInterpreter::Invoke`（兩次）與 `perf_print_cycles` 的位址就能直接剖析交件版。原擺放有 175 條執行到的程式碼行超出所屬 I-cache 組的 2 way，新擺放剩 38 條；板上每筆少約 7.8 萬 cycles。
 - **結果**：105 MHz，WNS +0.024 ns、WHS +0.010 ns、WPWS +0.206 ns，55.0 k LUT。板上 5 / 5 PASS，5 筆合計 **296 ms**（`31,183,254` cycles，每筆 54–62 ms；只升頻、不重排時是 300 ms），逐節點 checksum（`37_105mhz_timing.trace`）與 host 參考 0 mismatch。
 
+## 第 46 步：NPU rev 22，命令表、均勻 head 捷徑、邊算邊寫（110 MHz，板上 5 筆 240 ms）
+
+- **問題**：一筆推論有 0.66 M cycles 花在 CPU（設定 NPU、簿記、cache miss），這段時間 NPU 和 AXI 都在等。把 8 筆輸入送給 NPU 的指令逐條比對，從第 0 層到分類器只有 FFN 的 dense / 外積選擇會隨輸入改變，其餘逐字相同。
+- **命令表**（`NPU.v` 的執行器，`sw/project/npu_seq.cc`）：每條 8 byte，一次讀 32 條進緩衝，用的是既有的小記憶體載入路徑。條件跳轉的條件由 NPU 自己提供（`act_cnt`、`act_overflow`、`all_tied`）。`Prepare` 結束時用全 0 的 token 跑三次錄製，兩種答案都錄到，再合併；暫存器寫入只留下值真的改變的。CPU 端（`micro_graph.cc`）送出一道 `LIST` 指令，回來後從 node 357 繼續；簿記狀態用錄製時存下的那一份（`gplan::RestoreNpuState`）。
+- **防呆**：錄製期間 CPU 只要自己讀寫 tensor 資料（`npu_seq_cpu_data`），或三次錄製在共同段落不一致，就不產生命令表，全部走原本的 kernel。
+- **均勻 head**：分數經過查表後每列都是同一個值時（`all_tied`），softmax 是均分，`P·V` 每列相同，直接由 `V` 的欄總和算出，寫進每條 lane 的 X store（`OP_CSREQ` 搭配 `FLAGS.to_x`、`CS_BASE`）。attention 的兩個 FC 工作不再覆寫 `colsum`。
+- **邊算邊寫**：`Q`、`K`、`V` 一次 START 算完全部 head，寫回器跟在已完成的 head（或 flat 的 word）後面寫。
+- **時序**：NPU 的啟動晚一拍，模式旗標全部先解碼進暫存器；主 requantize 的 32 x 32 乘積拆成四個部分乘積；reset 在 NPU 內打一拍。CPU 拿掉 BTB、暫存器檔改 LUTRAM、forwarding 與 D-cache 位址改成晚到的訊號最後才選、I-cache 的 way 選擇移到暫存器之後。每項都有模擬斷言和舊算法逐拍比對。
+- **驗證**：NPU 自測 14 組、含隨機均勻 head 的 attention 自測、4 個突變全部被抓到；有無命令表時 NPU 寫回 DDR 的位址與資料雜湊相同；8 筆輸入逐節點與 host 參考相同；整顆 SoC 模擬；板上 5 / 5 PASS。
+- **結果**：110 MHz，WNS +0.019 ns、WHS +0.008 ns、WPWS +0.206 ns，54.3 k LUT。板上 5 筆合計 **240 ms**（`26,486,763` cycles，每筆 43–51 ms）。
+
 ## 驗證
 
 每個改動都跑：

@@ -47,7 +47,8 @@ INCLUDES := -I$(SW_DIR)/app -I$(SW_DIR)/project -I$(SW_DIR)/models -I$(SRC) \
             -I$(SRC)/third_party/gemmlowp -I$(SRC)/third_party/ruy
 APP_SRCS := $(SW_DIR)/host/host_main.cc $(SW_DIR)/project/tflm_ops.cc \
             $(SW_DIR)/project/op_tracer.cc $(SW_DIR)/project/graph_plan.cc \
-            $(SW_DIR)/project/attn_chain.cc $(SW_DIR)/project/fast_node.cc
+            $(SW_DIR)/project/attn_chain.cc $(SW_DIR)/project/fast_node.cc \
+            $(SW_DIR)/project/npu_seq.cc
 EXTRA_OBJS :=
 EXTRA_LIBS :=
 

@@ -18,6 +18,7 @@ limitations under the License.
 #include "fast_node.h"
 #include "flatbuffers/flatbuffers.h"  // from @flatbuffers
 #include "graph_plan.h"
+#include "npu_seq.h"
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/compatibility.h"
 #include "tensorflow/lite/micro/flatbuffer_utils.h"
@@ -156,7 +157,7 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
   uint32_t operators_size = NumSubgraphOperators(model_, subgraph_idx);
   NodeAndRegistration* nar =
       subgraph_allocations_[subgraph_idx].node_and_registrations;
-#if defined(TFLM_MODEL_ENABLED) && GRAPH_OPT_ENABLE
+#if GRAPH_OPT_ENABLE
   if (context_->profiler == nullptr && subgraph_idx == 0) {
     // Most nodes are skipped (dead, or done by an earlier node's NPU job).
     // What the skip test needs of a node, its single output tensor and
@@ -182,7 +183,19 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
       skip_count = operators_size;
     }
     gplan::SetNodesChecked(true);
+#if NPU_ENABLE && NPU_REV >= 22
+    // Nodes seq_first .. seq_last are one NPU command list (npu_seq.h).
+    const int seq_first = npuseq::First();
+    const int seq_last = npuseq::Last();
+#endif
     for (size_t i = 0; i < operators_size; ++i) {
+#if NPU_ENABLE && NPU_REV >= 22
+      if (static_cast<int>(i) == seq_first && npuseq::Enter()) {
+        i = static_cast<size_t>(seq_last);
+        continue;
+      }
+      if (static_cast<int>(i) == seq_last + 1) npuseq::Leave();
+#endif
       if (i < kSkipNodes && skip_out[i] >= 0) {
         if (fastnode::SkipOutput(context_, skip_out[i], skip_rt[i] != 0)) {
           continue;
@@ -267,6 +280,67 @@ TfLiteStatus MicroGraph::ResetVariableTensors() {
   if (resource_variables_ != nullptr) {
     resource_variables_->ResetAll();
   }
+#if GRAPH_OPT_ENABLE && NPU_ENABLE && NPU_REV >= 22
+  // The last step of AllocateTensors(): record the encoder's NPU command list
+  // (npu_seq.h), once per plan. The nodes: after the first LayerNorm (the
+  // embeddings, which depend on the token ids) up to the classifier, or to the
+  // first LayerNorm that needs the CPU, if there is one.
+  if (context_->profiler == nullptr && subgraphs_->size() == 1) {
+    const SubGraph* graph = (*subgraphs_)[0];
+    const int nodes = static_cast<int>(NumSubgraphOperators(model_, 0));
+    if (npuseq::WantRecord()) {
+      for (size_t i = 0; i < graph->inputs()->size(); ++i) {
+        size_t bytes = 0;
+        TfLiteEvalTensor* t = GetSubgraphInput(0, i);
+        TF_LITE_ENSURE_STATUS(TfLiteEvalTensorByteLength(t, &bytes));
+        memset(t->data.raw, 0, bytes);
+      }
+      // Once without recording: everything built on first use is there then,
+      // and it is known which LayerNorms the NPU does alone.
+      TF_LITE_ENSURE_STATUS(InvokeSubgraph(0));
+      {
+        int first = -1, last = -1, last_y = -1;
+        for (int n = 0; n < nodes && last < 0; ++n) {
+          const auto* outs = graph->operators()->Get(n)->outputs();
+          if (outs == nullptr || outs->size() != 1) continue;
+          int mean, y;
+          bool one_pass;
+          for (int k = 0; fastnode::GroupInfo(k, &mean, &y, &one_pass); ++k) {
+            if (first < 0 && y == outs->Get(0)) first = n + 1;
+            if (y == outs->Get(0)) last_y = n;
+            if (first >= 0 && mean == outs->Get(0) && !one_pass) last = n - 1;
+          }
+        }
+        if (first >= 0 && last < 0 && last_y >= first) {
+          // All of them: go on through the pooler and the classifier.
+          last = last_y;
+          while (last + 1 < nodes) {
+            const int code = subgraph_allocations_[0]
+                                 .node_and_registrations[last + 1]
+                                 .registration->builtin_code;
+            if (code != BuiltinOperator_STRIDED_SLICE &&
+                code != BuiltinOperator_FULLY_CONNECTED &&
+                code != BuiltinOperator_TANH) {
+              break;
+            }
+            ++last;
+          }
+        }
+        if (first >= 0 && last > first) gplan::SetSeqRange(first, last);
+      }
+      const int passes = npuseq::First() >= 0 ? npuseq::kPasses : 0;
+      for (int pass = 0; pass < passes; ++pass) {
+        npuseq::BeginPass(pass);
+        const TfLiteStatus status = InvokeSubgraph(0);
+        npuseq::EndPass();
+        TF_LITE_ENSURE_STATUS(status);
+      }
+      if (!npuseq::Assemble()) {
+        MicroPrintf("NPU command list not available, using the kernels");
+      }
+    }
+  }
+#endif
 
   return kTfLiteOk;
 }

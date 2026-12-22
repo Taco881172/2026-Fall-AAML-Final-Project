@@ -15,6 +15,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/reference/strided_slice.h"
 
 #include "graph_plan.h"
+#include "npu_api.h"
 
 #include <cmath>
 #include <cstring>
@@ -236,6 +237,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       if (in_ddr) gplan::SetInDdrPrefix(out_idx, static_cast<uint32_t>(n));
       if (has_xcopy) gplan::SetXCopy(out_idx, 1, static_cast<int>(n), xc_base);
     } else {
+#if NPU_ENABLE
+      npu_seq_cpu_data();
+#endif
       std::memcpy(tflite::micro::GetTensorData<int8_t>(output), src, n);
     }
     return kTfLiteOk;
