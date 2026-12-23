@@ -58,7 +58,7 @@ Every step was measured on the board.
 | 47   | `wt_seq`  | NPU rev 23: neighbouring active FFN channels in one read, channel order chosen at Prepare, output while computing; CPU with a two-cycle EX: 115 MHz | 115 MHz | 5.13 M  | 44.6 ms   |
 | 48   | `seq_120r`| 120 MHz timing closure: CPU 3-cycle mem/branch EX, registered D-cache read-way select & NPU vec readback, pipelined EW 4-lane row sum | 120 MHz | 5.14 M  | 42.8 ms   |
 | 49   | `ff257e5` | NPU rev 24: zero-public-sample FFN co-activation order, 8-group/8-ch outer-product bursts, 4-lane ADD & gathered Emb stream, packed VLOAD, zero-bias skip, 2 LUT muls to freed DSPs: 125 MHz | 125 MHz | 5.09 M  | 40.7 ms   |
-| 50   | `rev25`   | NPU rev 25: 4-tok/cyc `Q·K^T` drain, 64-entry list buffer & 1-cyc inline jumps, 1-cyc/ch `OAR_SCAN` & 0-wait `O_MAC`, on-chip `OP_MEAN->rowvec2`, exact `S_WFIN`, 4-lane copy/flush, non-overlapping `[PAD]` Emb, `MUL_EN=0` & 1-port `colsum` + regional `rq4`/`cfg_ln`/`vw` regs: 125 MHz | 125 MHz | 4.98 M  | 39.9 ms   |
+| 50   | `53831d4` | NPU rev 25: 4-tok/cyc `Q·K^T` drain, 64-entry list buffer & 1-cyc inline jumps, 1-cyc/ch `OAR_SCAN` & 0-wait `O_MAC`, on-chip `OP_MEAN->rowvec2`, exact `S_WFIN`, 4-lane copy/flush, non-overlapping `[PAD]` Emb, `MUL_EN=0` & 1-port `colsum` + regional `rq4`/`cfg_ln`/`vw` regs: 125 MHz | 125 MHz | 4.98 M  | 39.9 ms   |
 
 ## Final
 
