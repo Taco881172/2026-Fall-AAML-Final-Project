@@ -57,7 +57,7 @@ Every step was measured on the board.
 | 46   | `be40f6a` | NPU rev 22: command list for the whole encoder, uniform attention heads, FC write-back during the weights; CPU without BTB: 110 MHz | 110 MHz | 5.30 M  | 48.2 ms   |
 | 47   | `wt_seq`  | NPU rev 23: neighbouring active FFN channels in one read, channel order chosen at Prepare, output while computing; CPU with a two-cycle EX: 115 MHz | 115 MHz | 5.13 M  | 44.6 ms   |
 | 48   | `seq_120r`| 120 MHz timing closure: CPU 3-cycle mem/branch EX, registered D-cache read-way select & NPU vec readback, pipelined EW 4-lane row sum | 120 MHz | 5.14 M  | 42.8 ms   |
-| 49   | `HEAD`    | NPU rev 24: zero-public-sample FFN co-activation order, 8-group/8-ch outer-product bursts, 4-lane ADD & gathered Emb stream, packed VLOAD, zero-bias skip, 2 LUT muls to freed DSPs: 125 MHz | 125 MHz | 5.09 M  | 40.7 ms   |
+| 49   | `ff257e5` | NPU rev 24: zero-public-sample FFN co-activation order, 8-group/8-ch outer-product bursts, 4-lane ADD & gathered Emb stream, packed VLOAD, zero-bias skip, 2 LUT muls to freed DSPs: 125 MHz | 125 MHz | 5.09 M  | 40.7 ms   |
 
 ## Final
 
