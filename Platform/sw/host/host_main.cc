@@ -108,7 +108,7 @@ static int SmallRows(bool* wide) {
     return 125;
   }
   *wide = true;
-  return 1 + (int)(Rng() % 9u);
+  return 1 + (int)(Rng() % 19u);
 }
 
 // [CLS] tokens... [SEP] then padding, like the public cases.
@@ -1716,11 +1716,16 @@ int NpuLnTailSelfTest(int count) {
       static int32_t sq_t1[256] __attribute__((aligned(32)));
       static int32_t sq_t2[256] __attribute__((aligned(32)));
       for (int i = 0; i < n; ++i) poison_x[i] = (int8_t)(x[i] ^ 0x7F);
-      // 1) Load x into Y store (via element-wise MUL by 64, keep_y):
+      // 1) Load x into Y store (via identity element-wise ADD):
+      static int32_t id_t1[256] __attribute__((aligned(32)));
+      static int32_t id_t2[256] __attribute__((aligned(32)));
+      for (int u = 0; u < 256; ++u) { id_t1[u] = (int32_t)(int8_t)u * 64; id_t2[u] = 0; }
       NpuEwJob ld = {};
       static int8_t c64[NPU_EW_MAX_COLS] __attribute__((aligned(32)));
-      for (int c = 0; c < cols; ++c) c64[c] = 64;
-      ld.op = NPU_OP_MUL;
+      for (int c = 0; c < cols; ++c) c64[c] = 0;
+      ld.op = NPU_OP_ADD;
+      ld.table1 = id_t1;
+      ld.table2 = id_t2;
       ld.in1 = x;
       ld.kind1 = 1;
       ld.in2 = c64;
@@ -1994,6 +1999,38 @@ int NpuLnOnePassSelfTest(int count) {
       return 1;
     }
     const bool to_x = (Rng() & 1u) != 0;
+    const bool use_onchip_mean = NPU_REV >= 25 && (t & 1) != 0;
+    if (use_onchip_mean) {
+      static int8_t m_src[125 * 4] __attribute__((aligned(32)));
+      static int32_t m_thr[256] __attribute__((aligned(32)));
+      for (int i = 0; i < 255; ++i) m_thr[i] = -127 + i;
+      m_thr[255] = INT32_MAX;
+      memset(m_src, 0, sizeof(m_src));
+      for (int i = 0; i < rows; ++i) m_src[i * 4] = mean[i];
+      static int32_t id_t1[256] __attribute__((aligned(32)));
+      static int32_t id_t2[256] __attribute__((aligned(32)));
+      for (int u = 0; u < 256; ++u) { id_t1[u] = (int32_t)(int8_t)u * 64; id_t2[u] = 0; }
+      NpuEwJob mj = {};
+      mj.op = NPU_OP_ADD;
+      mj.table1 = id_t1;
+      mj.table2 = id_t2;
+      mj.in1 = m_src;
+      mj.kind1 = 1;
+      mj.in2 = factor;
+      mj.kind2 = 3;
+      mj.out = got;
+      mj.rows = rows;
+      mj.cols = 4;
+      mj.output_multiplier = 1 << 30;
+      mj.output_shift = -5;
+      mj.activation_min = -128;
+      mj.activation_max = 127;
+      mj.sums_only = true;
+      npu_ew_run(mj);
+      npu_clean_range(m_thr, sizeof(m_thr));
+      npu_mean_run(m_thr, rows, r_unused, /*keep_onchip=*/true);
+      j.mean = r_unused;
+    }
     // x into the Y store
     npu_clean_range(x, (size_t)rows * cols);
     cfu_op5(0, NPU_FC_X_SKIP, 0);
@@ -2009,7 +2046,8 @@ int NpuLnOnePassSelfTest(int count) {
     op.seg = seg;
     op.r0 = r0;
     npu_clean_range(tab, sizeof(tab));
-    npu_lntail_run(j, to_x, /*x_in_ystore=*/true, /*keep_y_out=*/true, &op);
+    npu_lntail_run(j, to_x, /*x_in_ystore=*/true, /*keep_y_out=*/true, &op,
+                   use_onchip_mean);
     const char* what = nullptr;
     npu_read_rowsums(rows, sums);
     for (int i = 0; i < rows && what == nullptr; ++i) {
@@ -2018,8 +2056,13 @@ int NpuLnOnePassSelfTest(int count) {
       if (sv != sums[i]) what = "row sums";
     }
     // the result, from the Y store
+    static int32_t id_t1c[256] __attribute__((aligned(32)));
+    static int32_t id_t2c[256] __attribute__((aligned(32)));
+    for (int u = 0; u < 256; ++u) { id_t1c[u] = (int32_t)(int8_t)u * 64; id_t2c[u] = 0; }
     NpuEwJob cj = {};
-    cj.op = NPU_OP_MUL;
+    cj.op = NPU_OP_ADD;
+    cj.table1 = id_t1c;
+    cj.table2 = id_t2c;
     cj.in1 = x;                 // (not read: store_operand)
     cj.kind1 = 1;
     cj.in2 = factor;
@@ -2201,8 +2244,9 @@ int NpuEwSelfTest(int count) {
     int op = 1 + (int)(Rng() % 5u);
     if ((!NPU_SQD_ENABLE && op == NPU_OP_SQDIFF) ||
         (!NPU_SUB_ENABLE && op == NPU_OP_SUB) ||
-        (!NPU_ROWSUM_ENABLE && op == NPU_OP_ROWSUM)) {
-      op = (Rng() & 1u) ? NPU_OP_ADD : NPU_OP_MUL;
+        (!NPU_ROWSUM_ENABLE && op == NPU_OP_ROWSUM) ||
+        (!NPU_MUL_ENABLE && op == NPU_OP_MUL)) {
+      op = (!NPU_MUL_ENABLE || (Rng() & 1u)) ? NPU_OP_ADD : NPU_OP_MUL;
     }
     int rows = (Rng() & 7u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
     int cols = (Rng() & 7u) == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));

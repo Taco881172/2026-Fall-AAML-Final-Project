@@ -496,17 +496,6 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
                       keep_candidate && ForcedResAddFallback() != 2;
   job.sums_only = keep_y;
   int32_t* row_sums = gplan::RowSumBuffer();
-  // The cache, once for everything the NPU will read and write. (The table
-  // is model data: the CPU never writes it.)
-  if (other_full && !gplan::InDdrPrefix(t_other, cols * static_cast<size_t>(rows))) {
-    npu_clean_range(other, cols * static_cast<size_t>(rows));
-  }
-  if (!keep_y) npu_prepare_output(out, cols * static_cast<size_t>(rows));
-  NpuPromiseScope promises;
-  if (other_full && gplan::InDdrPrefix(t_other, cols * static_cast<size_t>(rows))) {
-    npu_promise_in_ddr(other);
-  }
-  npu_promise_in_ddr(row0);
   // The run of table row 0 at the end, when its rows are kept (see above) and
   // loading them is the cheaper way: rows live.. are not computed.
   int live = rows;
@@ -515,9 +504,28 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
                       s1 != nullptr)) {
     int first = rows;
     while (first > 0 && src->index[first - 1] == 0) --first;
+#if NPU_REV >= 25
+    if (rows - first >= 2) live = first;
+#else
     // a kept row costs nothing more; each computed row before it a second load
     if (rows - first >= 2 && (rows - first) * 4 > first) live = first;
+#endif
   }
+  const size_t other_read_bytes =
+      cols * static_cast<size_t>((NPU_REV >= 25 && live < rows) ? live : rows);
+  // The cache, once for everything the NPU will read and write. (The table
+  // is model data: the CPU never writes it.)
+  if (other_full && other_read_bytes > 0 &&
+      !gplan::InDdrPrefix(t_other, other_read_bytes)) {
+    npu_clean_range(other, other_read_bytes);
+  }
+  if (!keep_y) npu_prepare_output(out, cols * static_cast<size_t>(rows));
+  NpuPromiseScope promises;
+  if (other_full && other_read_bytes > 0 &&
+      gplan::InDdrPrefix(t_other, other_read_bytes)) {
+    npu_promise_in_ddr(other);
+  }
+  npu_promise_in_ddr(row0);
   if (keep_y && other_full && rows > 1) {
     cfu_op5(0, NPU_FC_EW_RBASE, 0);
     cfu_op5(0, NPU_FC_X_SKIP, 0);
@@ -526,6 +534,23 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
     cfu_op5(0, NPU_FC_FLAGS, 0);
     cfu_op5(0, NPU_FC_ACCUM, g.cols);
     if (live < rows) {
+#if NPU_REV >= 25
+      cfu_op5(0, NPU_FC_EW_RBASE, static_cast<uint32_t>(live));
+      cfu_op5(0, NPU_FC_ROWS, rows - live);
+      cfu_op5(0, NPU_FC_X_PTR,
+              GatheredPadState().rows_data + static_cast<size_t>(live) * cols);
+      cfu_op5(0, NPU_FC_X_BEATS,
+              static_cast<uint32_t>(cols * static_cast<size_t>(rows - live)) / 4u);
+      npu_go(1);
+      cfu_op5(0, NPU_FC_EW_RBASE, 0);
+      if (live > 0) {
+        cfu_op5(0, NPU_FC_ROWS, live);
+        cfu_op5(0, NPU_FC_X_PTR, other);
+        cfu_op5(0, NPU_FC_X_BEATS,
+                static_cast<uint32_t>(cols * static_cast<size_t>(live)) / 4u);
+        npu_go(1);
+      }
+#else
       // every row from the kept results, then the other operand's rows over
       // the ones still to be computed
       cfu_op5(0, NPU_FC_X_PTR, GatheredPadState().rows_data);
@@ -539,6 +564,7 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
                 static_cast<uint32_t>(cols * static_cast<size_t>(live)) / 4u);
         npu_go(1);
       }
+#endif
       gplan::SetResCopy(-1, 0, 0);   // the residual store holds a mix now
     } else {
       cfu_op5(0, NPU_FC_X_PTR, other);

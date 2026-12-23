@@ -35,8 +35,8 @@ const int kMaxEntries = 4096;
 #endif
 SEQ_NOINIT Entry tokens[kPasses][kMaxTokens];
 int token_count[kPasses];
-// (+ 32: the NPU reads 32 entries at a time and may read past the end)
-SEQ_NOINIT alignas(64) Entry list[kMaxEntries + 32];
+// (+ 128: the NPU reads 128 entries at a time and may read past the end)
+SEQ_NOINIT alignas(1024) Entry list[kMaxEntries + 128];
 int entries = 0;
 
 int first_node = -1;
@@ -291,18 +291,31 @@ bool Build() {
     } else {
       return false;
     }
-    for (int k = first_side; k < side_count; ++k) sides[k].join = entries;
+    if (first_side < side_count) {
+      const int skip_patch = entries;
+      Put(&o, (uint32_t)kOpJump << 28, 0);
+      int join_patches[4];
+      for (int k = first_side; k < side_count && o.ok; ++k) {
+        Side& s = sides[k];
+        list[s.patch].data = AddressOf(entries);
+        Walk(&o, &s.regs, s.pass, s.from, s.to);
+        if (k + 1 < side_count) {
+          join_patches[k - first_side] = entries;
+          Put(&o, (uint32_t)kOpJump << 28, 0);
+        }
+      }
+      const uint32_t join_addr = AddressOf(entries);
+      list[skip_patch].data = join_addr;
+      for (int k = first_side; k + 1 < side_count; ++k) {
+        list[join_patches[k - first_side]].data = join_addr;
+      }
+      side_count = first_side;
+    }
   }
   Flush(&o, &r);
   Put(&o, (uint32_t)kOpEnd << 28, 0);
-  for (int k = 0; k < side_count && o.ok; ++k) {
-    Side& s = sides[k];
-    list[s.patch].data = AddressOf(entries);
-    Walk(&o, &s.regs, s.pass, s.from, s.to);
-    Put(&o, (uint32_t)kOpJump << 28, AddressOf(s.join));
-  }
   if (!o.ok) return false;
-  memset(&list[entries], 0, sizeof(Entry) * 32);
+  memset(&list[entries], 0, sizeof(Entry) * 128);
   return true;
 }
 
@@ -344,7 +357,7 @@ bool Assemble() {
   recorded = true;
   ready = first_node >= 0 && !failed && Build();
   if (ready) {
-    npu_clean_range_force(list, sizeof(Entry) * (size_t)(entries + 32));
+    npu_clean_range_force(list, sizeof(Entry) * (size_t)(entries + 128));
   }
   return ready;
 }

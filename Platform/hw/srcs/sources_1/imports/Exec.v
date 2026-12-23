@@ -311,7 +311,7 @@ assign MUL_DIV_start_o = EX_start_o && is_MUL_DIV_o;
 assign NPU_start_o = EX_start_o && is_npu_o;
 // The start pulse of a memory access, from a register of its own (125 MHz): the
 // access leaves EX on the cycle it starts, so `started` never matters here.
-reg mem_req_q;
+(* max_fanout = 4 *) reg mem_req_q;
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) mem_req_q <= 1'b0;
     else        mem_req_q <= !en && pc_valid_o && is_impl_o && opr_rdy && is_mem_op_w;

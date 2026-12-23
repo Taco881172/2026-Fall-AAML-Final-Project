@@ -233,6 +233,18 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 - **125 MHz 面積去擁塞與時序收斂**：補上 `LN1P` 二分搜尋 `ls_ent`、`oc_last` 與 `rs_q_*` 管線暫存；關閉未使用的 `SQD_EN = 0`、`SUB_EN = 0`、`ROWSUM_EN = 0`（皆保留 CPU bit-exact fallback），直接消除全晶片最緊的 `tb_q -> e5_sub` 路徑並釋放 2 顆 `DSP48E1`，再將 `wsx2`（`19x9`）與 `cs_e5_prod`（`21x10`）搬入該 2 顆 `DSP48E1`，合成 LUT 減少 `622` 顆，徹底避開 `[Route 35-447]` 繞線擁塞。
 - **驗證與結果**：**125.0 MHz** 時序一次全過（**WNS +0.012 ns、WHS +0.010 ns、WPWS +0.206 ns**，54.0 k LUT / 50.7 k FF / 134.5 BRAM / 240 DSP）；門級網表回放 9 組全數 `mismatching_cycles=0`；板上 5 / 5 PASS，5 筆合計 **203 ms**（`25,430,728` cycles；`public_test_0..4` 依序為 **39、37、40、42、43 ms**）。
 
+## 第 50 步：NPU rev 25 衝破 200 ms 大關 — 4-Token `Q·K^T` 排空、單拍 `OAR` 掃描與全晶片內 `OP_MEAN`（板上 5 筆 199 ms）
+
+- **`NPU_REV 25` 核心減 Cycle 優化（板上再砍 `-510,260` cycles）**：
+  - **`Q·K^T` 每拍 4-Token 排空（`f_fc4`）**：第 0 個輸出通道以 2-tok/cycle 排空並將 `t[3]==1` 之 `{wsx2_b, wsx2}` 快取於 `wsx_b_mem`（32×56 LUTRAM）；通道 `1..124` 借用閒置 `u_rq4` / `u_rq4b` 與 `postlut` 同拍排空 4 個 token（`t, t+1, t+8, t+9`），搭配 4-bank `rowmax`/`rowcnt` 與 `oc[1] ^ row[3]` 零衝突 4-BRAM `ymem0..3` 交錯讀寫。
+  - **64 項原生 `RAM64M` 命令表與單拍同頁跳轉**：`NPU.v` 命令表緩衝由 32 項擴為 64 項（`512 B` = 128 beats，吃滿 `RAM64M` 原生深度、零額外 `MUXF7`），`npu_seq.cc` 改為在每個 join 點將條件側分支內聯展開，使跳轉成為極短前向跳轉並在落在同一 `512 B` 頁時 1 拍完成（命令表縮減至 `2,645` 項）。
+  - **`S_OUTER` 與匯流排去氣泡**：移除 `O_XLAT1`（`O_GRP_WAIT -> O_MAC` 零等待切換）；將 `OAR` 通道合併掃描由每通道 3 拍改為每通道 1 拍管線（`OAR_FILL1 -> OAR_FILL2 -> OAR_SCAN`）；`R_CALC` 提前一拍發起 `m_arvalid`；`S_WFIN` 以精確的 `wfin_busy` 取代固定 24 拍等待。
+  - **全 17 個 LayerNorm 晶片內 `OP_MEAN -> rowvec2` 與 Head/Tail 壓縮**：`rowvec2` 拆為 4 個 byte-lane 分散式 RAM `rowvec2_0..3`，`OP_MEAN`（`keep_y`）直接寫入晶片內 `rowvec2`（省去 17 次 DDR 寫回／讀回／快取掃描，`Emb-LN` 預載 `kept_mean` 後只補算有效列）；`TryNpuGathered` 改為不重疊載入 `[PAD]` 尾段與有效列；`npu_copy_begin` 與 `npu_ystore_flush` 升級為 4-lane `OP_ADD`。
+- **125.0 MHz 面積精簡與結構性時序收斂**：
+  - `colsum` 合併為單一讀取埠（`RAM64M` 減半 `96 -> 48`，省 ~290 LUTs），關閉未使用的 `MUL_EN = 0`（省 ~202 LUTs，保留 CPU fallback）。
+  - `u_rq4` / `u_rq4b` 的靜態量化參數預先暫存為一組共用 `rq4_*`（消除組合多工，讓 `npu_requant` 恢復吸收 DSP 內部暫存器，單此項即回收 `309` LUTs 與 `90` FFs）；為跨晶片的 `CFG_L1..L4` 與 `tab1/2/3/colw` 加上區域第二級寫入管線暫存器（`cfg_ln_*`、`vw_a/b/cd_*`），分離 `p6_cap_ctrl`，並於 `Exec.v` 的 `mem_req_q` 加上 `max_fanout = 4`。
+- **驗證與結果**：**125.0 MHz** 一次無擁塞完全收斂（**WNS +0.045 ns、WHS +0.005 ns、WPWS +0.206 ns**，53.6 k LUT = 84.5% / 51.4 k FF / 134.5 BRAM / 240 DSP）；門級網表回放 9 組全數 `mismatching_cycles=0`；5 公開 + 5 隨機隱藏測資共 10 筆與 `host_golden` 100% bit-exact；板上 5 / 5 PASS，5 筆合計 **199 ms**（`24,920,468` cycles；`public_test_0..4` 依序為 **38、36、39、41、42 ms**）。
+
 ## 驗證
 
 每個改動都跑：

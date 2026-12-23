@@ -164,7 +164,7 @@ module NPU (
     wire [11:0] act_cnt;
     wire        act_ovf, all_tied;
     wire        lw_we;
-    wire [5:0]  lw_idx;
+    wire [7:0]  lw_idx;
     wire [31:0] lw_data;
 
     // 矩陣引擎的連線
@@ -356,11 +356,12 @@ module NPU (
     // ------------------------------------------------------------------
     localparam Q_IDLE = 3'd0, Q_LOAD = 3'd1, Q_LWAIT = 3'd2, Q_RD = 3'd3,
                Q_EX = 3'd4, Q_WAIT = 3'd5;
-    (* ram_style = "distributed" *) reg [31:0] lb_hdr [0:31];
-    (* ram_style = "distributed" *) reg [31:0] lb_dat [0:31];
+    (* ram_style = "distributed" *) reg [31:0] lb_hdr [0:63];
+    (* ram_style = "distributed" *) reg [31:0] lb_dat [0:63];
     reg  [2:0]  q_st;
-    reg  [31:0] q_pc;          // 緩衝裡第一條命令的位址
-    reg  [5:0]  q_idx;         // 下一條；32 = 緩衝用完
+    reg  [31:0] q_pc;          // 緩衝裡 512 B 對齊的第一條命令位址
+    reg  [6:0]  q_idx;         // 下一條；64 = 緩衝用完
+    reg  [5:0]  q_load_idx;    // Q_LOAD 完成後起始的條目索引
     reg  [31:0] q_hdr, q_dat;
     reg         q_step_done;   // fc_done / cache_done，打一拍
     wire [3:0]  q_op   = q_hdr[31:28];
@@ -369,11 +370,11 @@ module NPU (
                          (q_hdr[13:12] == 2'd2 && act_ovf) ||
                          (q_hdr[13:12] == 2'd3 && !all_tied);
     always @(posedge clk) begin
-        if (lw_we && !lw_idx[0]) lb_hdr[lw_idx[5:1]] <= lw_data;
-        if (lw_we &&  lw_idx[0]) lb_dat[lw_idx[5:1]] <= lw_data;
+        if (lw_we && !lw_idx[0]) lb_hdr[lw_idx[6:1]] <= lw_data;
+        if (lw_we &&  lw_idx[0]) lb_dat[lw_idx[6:1]] <= lw_data;
         if (q_st == Q_RD) begin
-            q_hdr <= lb_hdr[q_idx[4:0]];
-            q_dat <= lb_dat[q_idx[4:0]];
+            q_hdr <= lb_hdr[q_idx[5:0]];
+            q_dat <= lb_dat[q_idx[5:0]];
         end
     end
     always @(posedge clk or negedge n_rst_n) begin
@@ -383,31 +384,34 @@ module NPU (
             q_start     <= 1'b0;
             list_done   <= 1'b0;
             q_step_done <= 1'b0;
+            q_load_idx  <= 6'd0;
         end else begin
             q_start     <= 1'b0;
             list_done   <= 1'b0;
             q_step_done <= q_active && (fc_done || cache_done);
             case (q_st)
                 Q_IDLE: if (c_start && is_list) begin
-                    q_active <= 1'b1;
-                    q_pc     <= c_rs1;
-                    q_st     <= Q_LOAD;
+                    q_active   <= 1'b1;
+                    q_pc       <= {c_rs1[31:9], 9'd0};
+                    q_load_idx <= c_rs1[8:3];
+                    q_st       <= Q_LOAD;
                 end
                 Q_LOAD: begin
                     q_start <= 1'b1;
                     q_f3    <= F_FC_START;
                     q_f7    <= 1'b1;
-                    q_rs1   <= {16'd0, 4'd11, 1'b0, 11'd64};
+                    q_rs1   <= {16'd0, 4'd11, 1'b0, 11'd128};
                     q_rs2   <= q_pc;
-                    q_idx   <= 6'd0;
+                    q_idx   <= {1'b0, q_load_idx};
                     q_st    <= Q_LWAIT;
                 end
                 Q_LWAIT: if (q_step_done) q_st <= Q_RD;
-                Q_RD: if (q_idx[5]) begin
-                    q_pc <= q_pc + 32'd256;
-                    q_st <= Q_LOAD;
+                Q_RD: if (q_idx[6]) begin
+                    q_pc       <= q_pc + 32'd512;
+                    q_load_idx <= 6'd0;
+                    q_st       <= Q_LOAD;
                 end else begin
-                    q_idx <= q_idx + 6'd1;
+                    q_idx <= q_idx + 7'd1;
                     q_st  <= Q_EX;
                 end
                 Q_EX: begin
@@ -425,8 +429,14 @@ module NPU (
                             q_st    <= Q_WAIT;
                         end
                         4'd2: if (q_cond) begin
-                            q_pc <= q_dat;
-                            q_st <= Q_LOAD;
+                            if (q_dat[31:9] == q_pc[31:9]) begin
+                                q_idx <= {1'b0, q_dat[8:3]};
+                                q_st  <= Q_RD;
+                            end else begin
+                                q_pc       <= {q_dat[31:9], 9'd0};
+                                q_load_idx <= q_dat[8:3];
+                                q_st       <= Q_LOAD;
+                            end
                         end else begin
                             q_st <= Q_RD;
                         end

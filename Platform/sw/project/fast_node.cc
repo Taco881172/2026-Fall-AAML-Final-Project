@@ -215,7 +215,7 @@ struct LnGroup {
   // The first MEAN's result for rows whose sums are not in the NPU
   // (graph_plan.h, SetRowSumsKept), computed at Prepare from the kept sums.
   bool kept_ok;
-  int8_t kept_mean[NPU_EW_MAX_ROWS + 3];
+  alignas(4) int8_t kept_mean[NPU_EW_MAX_ROWS + 3];
 };
 struct MeanCand {
   const TfLiteNode* node;
@@ -854,6 +854,8 @@ void PlanFinished(TfLiteContext* context) {
         }
         g.kept_mean[r] = static_cast<int8_t>(pos - 128);
       }
+      for (int r = rows1; r < NPU_EW_MAX_ROWS + 3; ++r) g.kept_mean[r] = 0;
+      npu_clean_range_force(g.kept_mean, static_cast<size_t>((rows1 + 3) & ~3));
       g.kept_ok = true;
     }
   }
@@ -1072,6 +1074,23 @@ bool GroupRun(const TfLiteNode* node) {
         // (rev 22: when Y is wanted in memory, the job leaves it in the Y
         // store all the same and a copy job writes it out)
         lnchain::WouldKeepOut(g.tail, keep_y_onchip || NPU_REV >= 22)) {
+#if NPU_REV >= 25
+      {
+        NpuPromiseScope promises;
+        npu_promise_in_ddr(g.thr1);
+        if (mean_patched) {
+          npu_seq_cpu_data();
+          npu_promise_in_ddr(g.kept_mean);
+          npu_vec_load_bytes(NPU_VEC_ROW2, g.kept_mean, g.rows1);
+          if (kept_from > 0) {
+            npu_mean_run(g.thr1, kept_from, g.out1, /*keep_onchip=*/true);
+          }
+        } else {
+          npu_mean_run(g.thr1, g.rows1, g.out1, /*keep_onchip=*/true);
+        }
+        gplan::FreshOutput(g.mean, true);
+      }
+#else
       {
         NpuPromiseScope promises;
         npu_promise_in_ddr(g.thr1);
@@ -1087,6 +1106,7 @@ bool GroupRun(const TfLiteNode* node) {
           gplan::SetInDdrPrefix(g.mean, static_cast<uint32_t>(g.rows1));
         }
       }
+#endif
       gplan::FreshOutput(g.sq, true);
       gplan::FreshOutput(g.var, true);
       gplan::FreshOutput(g.ve, true);
@@ -1108,7 +1128,7 @@ bool GroupRun(const TfLiteNode* node) {
       gplan::ConsumeYStore(g.x);
       lnchain::FinishJob(g.chain, g.tail, g.full, g.mean_use, g.y,
                          /*x_in_ystore=*/true, /*keep_y_out=*/true,
-                         &g.one_pass);
+                         &g.one_pass, /*mean_in_npu=*/(NPU_REV >= 25));
       if (!keep_y_onchip) {
         npu_ystore_flush(g.tail.out, g.tail.rows, g.cols);
         gplan::FreshOutput(g.y, false);

@@ -515,7 +515,8 @@ inline bool WouldKeepOut(const NpuLnTailJob& job, bool keep_y_out) {
 inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
                       bool full, bool mean_use, int out_index,
                       bool x_in_ystore = false, bool keep_y_out = false,
-                      const NpuLnOnePass* one_pass = nullptr) {
+                      const NpuLnOnePass* one_pass = nullptr,
+                      bool mean_in_npu = false) {
   gplan::ClearRowSums(out_index);
   gplan::SetPeriod(out_index, 0);
   NpuPromiseScope promises;
@@ -524,7 +525,7 @@ inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
   if (!x_in_ystore && gplan::InDdrPrefix(c.x, x_bytes)) {
     npu_promise_in_ddr(job.x);
   }
-  if (gplan::InDdrPrefix(c.mean, static_cast<size_t>(job.rows))) {
+  if (!mean_in_npu && gplan::InDdrPrefix(c.mean, static_cast<size_t>(job.rows))) {
     npu_promise_in_ddr(job.mean);
   }
   npu_promise_in_ddr(job.gamma);         // constant model data
@@ -540,7 +541,8 @@ inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
       npu_promise_in_ddr(one_pass->packed_consts);
     }
   }
-  npu_lntail_run(job, to_x, (NPU_REV >= 14) && x_in_ystore, keep_out, one_pass);
+  npu_lntail_run(job, to_x, (NPU_REV >= 14) && x_in_ystore, keep_out, one_pass,
+                 mean_in_npu);
   Finished(c, job.rows, full, mean_use, to_x, out_index, keep_out);
 }
 

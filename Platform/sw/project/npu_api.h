@@ -116,8 +116,11 @@
 #ifndef NPU_ROWSUM_ENABLE
 #define NPU_ROWSUM_ENABLE 0
 #endif
+#ifndef NPU_MUL_ENABLE
+#define NPU_MUL_ENABLE 0
+#endif
 #ifndef NPU_REV
-#define NPU_REV 24
+#define NPU_REV 25
 #endif
 
 // ---- recording the instructions (npu_seq.h) ------------------------------------
@@ -1458,6 +1461,7 @@ static inline bool npu_ew_supported(const NpuEwJob& j) {
   if (!NPU_SQD_ENABLE && j.op == NPU_OP_SQDIFF) return false;
   if (!NPU_SUB_ENABLE && j.op == NPU_OP_SUB) return false;
   if (!NPU_ROWSUM_ENABLE && j.op == NPU_OP_ROWSUM) return false;
+  if (!NPU_MUL_ENABLE && j.op == NPU_OP_MUL) return false;
   const bool full1 = j.kind1 == 1, full2 = j.kind2 == 1;
   if (j.kind1 < 1 || j.kind1 > 3 || j.kind2 < 1 || j.kind2 > 3) return false;
   if (!full1 && !full2 && j.kind1 == j.kind2) return false;  // row x row etc.
@@ -1628,9 +1632,30 @@ static inline void npu_ew_rerun(const NpuEwJob& j) {
 // data out of the D-cache: a row the CPU copies costs a read miss and a
 // write miss per cache line.
 #define NPU_COPY_MAX_COLS NPU_EW_MAX_COLS
-static inline int8_t* npu_copy_factor(void) {
-  static int8_t factor[NPU_COPY_MAX_COLS] __attribute__((aligned(32)));
-  return factor;
+static inline const int32_t* npu_copy_tab12(void) {
+  static int32_t tab12[512] __attribute__((aligned(32)));
+  static bool inited = false;
+  if (!inited) {
+    for (int u = 0; u < 256; ++u) {
+      tab12[u] = (int32_t)(int8_t)u * 64;
+      tab12[256 + u] = 0;
+    }
+    npu_clean_range_force(tab12, sizeof(tab12));
+    inited = true;
+  }
+  return tab12;
+}
+static inline void npu_copy_load_tabs(void) {
+  const int32_t* tab12 = npu_copy_tab12();
+  NpuPromiseScope promises;
+  npu_promise_in_ddr(tab12);
+  if (NPU_REV >= 24 && NPU_VEC_FROM_DDR &&
+      npu_can_read(tab12, 512 * sizeof(int32_t))) {
+    npu_vec_load_words(NPU_VEC_TAB12, tab12, 512);
+  } else {
+    npu_vec_load_words(NPU_VEC_TAB1, tab12, 256);
+    npu_vec_load_words(NPU_VEC_TAB2, tab12 + 256, 256);
+  }
 }
 static inline bool npu_copy_supported(int cols, const int8_t* dst) {
   return cols >= 4 && cols <= NPU_COPY_MAX_COLS && (cols & 3) == 0 &&
@@ -1642,12 +1667,9 @@ static inline bool npu_copy_source_ok(const int8_t* src) {
 // Sets the NPU up for rows of `cols` bytes; all of them go to
 // [dst, dst + total_bytes), which the NPU writes directly in DDR.
 static inline void npu_copy_begin(int cols, int8_t* dst, size_t total_bytes) {
-  int8_t* factor = npu_copy_factor();
-  if (factor[0] != 64) {
-    for (int i = 0; i < NPU_COPY_MAX_COLS; ++i) factor[i] = 64;
-  }
-  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_MUL);
-  cfu_op5(0, NPU_FC_FLAGS, 0);
+  const uint32_t flags = (NPU_REV >= 24 && (cols & 3) == 0) ? NPU_FLAG_TWO : 0u;
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_ADD);
+  cfu_op5(0, NPU_FC_FLAGS, flags);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_ROWS, 1);
   cfu_op5(0, NPU_FC_OUTC, cols);
@@ -1657,22 +1679,19 @@ static inline void npu_copy_begin(int cols, int8_t* dst, size_t total_bytes) {
   cfu_op5(0, NPU_FC_OUT_OFF, 0);
   cfu_op5(0, NPU_FC_ACT_MIN, -128);
   cfu_op5(0, NPU_FC_ACT_MAX, 127);
-  cfu_op5(0, NPU_FC_MUL_OFF1, 0);
-  cfu_op5(0, NPU_FC_MUL_OFF2, 0);
   cfu_op5(0, NPU_FC_W_BEATS, (uint32_t)cols / 4u);
-  npu_vec_load_bytes(NPU_VEC_COL, factor, cols);
+  npu_copy_load_tabs();
   cfu_op5(0, NPU_FC_SEL_A, NPU_SRC_STREAM);
-  cfu_op5(0, NPU_FC_SEL_B, NPU_SRC_COL);
+  cfu_op5(0, NPU_FC_SEL_B, NPU_SRC_STREAM);
   npu_prepare_output(dst, total_bytes);
 }
 // The rows x cols result npu_fc_run(keep_y) left in the Y store, written to
 // dst (word aligned): the copy above with the store as its source.
 static inline void npu_ystore_flush(int8_t* dst, int rows, int cols) {
-  int8_t* factor = npu_copy_factor();
-  if (factor[0] != 64) {
-    for (int i = 0; i < NPU_COPY_MAX_COLS; ++i) factor[i] = 64;
-  }
-  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_MUL);
+  const bool add4 = NPU_REV >= 24 && (cols & 3) == 0;
+  const uint32_t flags =
+      add4 ? NPU_FLAG_TWO : (NPU_WB_OVERLAP ? NPU_FLAG_WB_OVERLAP : 0u);
+  cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_ADD);
   cfu_op5(0, NPU_FC_FLAGS, 0);
   cfu_op5(0, NPU_FC_X_SKIP, 0);
   cfu_op5(0, NPU_FC_ROWS, rows);
@@ -1684,15 +1703,13 @@ static inline void npu_ystore_flush(int8_t* dst, int rows, int cols) {
   cfu_op5(0, NPU_FC_OUT_OFF, 0);
   cfu_op5(0, NPU_FC_ACT_MIN, -128);
   cfu_op5(0, NPU_FC_ACT_MAX, 127);
-  cfu_op5(0, NPU_FC_MUL_OFF1, 0);
-  cfu_op5(0, NPU_FC_MUL_OFF2, 0);
-  npu_vec_load_bytes(NPU_VEC_COL, factor, cols);
+  npu_copy_load_tabs();
   cfu_op5(0, NPU_FC_SEL_A, NPU_SRC_STORE);
-  cfu_op5(0, NPU_FC_SEL_B, NPU_SRC_COL);
+  cfu_op5(0, NPU_FC_SEL_B, NPU_SRC_STORE);
   npu_prepare_output(dst, (size_t)rows * cols);
-  if (NPU_WB_OVERLAP) cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_WB_OVERLAP);
+  if (flags != 0u) cfu_op5(0, NPU_FC_FLAGS, flags);
   npu_go(0);
-  if (NPU_WB_OVERLAP) cfu_op5(0, NPU_FC_FLAGS, 0);
+  if (flags != 0u) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
 // One row; src is word aligned and already in DDR (the CPU has not written
@@ -1797,7 +1814,8 @@ static inline bool npu_lntail_one_pass_supported(const NpuLnTailJob& j) {
 static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false,
                                   bool x_in_ystore = false,
                                   bool keep_y_out = false,
-                                  const NpuLnOnePass* one_pass = nullptr) {
+                                  const NpuLnOnePass* one_pass = nullptr,
+                                  bool mean_in_npu = false) {
   if (NPU_REV < 14) {
     x_in_ystore = false;
     keep_y_out = false;
@@ -1842,7 +1860,7 @@ static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false,
       NPU_VEC_FROM_DDR &&
       npu_can_read(one_pass->packed_consts, 1536 * sizeof(uint32_t))) {
     cfu_op5(0, NPU_FC_CS_PTERM, (uint32_t)(uint8_t)one_pass->r0);
-    npu_vec_load_bytes(NPU_VEC_ROW2, j.mean, j.rows);
+    if (!mean_in_npu) npu_vec_load_bytes(NPU_VEC_ROW2, j.mean, j.rows);
     npu_vec_load_words(NPU_VEC_LN1P, one_pass->packed_consts, 1536);
   } else {
     if (one_pass != nullptr) {
@@ -1852,7 +1870,7 @@ static inline void npu_lntail_run(const NpuLnTailJob& j, bool to_x = false,
     } else {
       npu_vec_load_bytes(NPU_VEC_ROW, j.r, j.rows);
     }
-    npu_vec_load_bytes(NPU_VEC_ROW2, j.mean, j.rows);
+    if (!mean_in_npu) npu_vec_load_bytes(NPU_VEC_ROW2, j.mean, j.rows);
     npu_vec_load_bytes(NPU_VEC_COL, j.gamma, j.cols);
     npu_vec_load_words(NPU_VEC_COLW, j.beta_scaled, j.cols);
     npu_vec_load_words(NPU_VEC_TAB3, j.sub_table2, 256);
@@ -2009,14 +2027,17 @@ static inline bool npu_mean_supported(int rows, const void* thresholds,
          (((uintptr_t)thresholds | (uintptr_t)out) & 3u) == 0;
 }
 static inline void npu_mean_run(const int32_t* thresholds, int rows,
-                                int8_t* out) {
+                                int8_t* out, bool keep_onchip = false) {
   npu_vec_load_words(NPU_VEC_TAB3, thresholds, 255);
-  npu_prepare_output(out, (size_t)((rows + 3) & ~3));
+  if (!keep_onchip) {
+    npu_prepare_output(out, (size_t)((rows + 3) & ~3));
+  }
   cfu_op5(0, NPU_FC_OP_MODE, NPU_OP_MEAN);
-  cfu_op5(0, NPU_FC_FLAGS, 0);
+  cfu_op5(0, NPU_FC_FLAGS, keep_onchip ? NPU_FLAG_KEEP_Y : 0);
   cfu_op5(0, NPU_FC_ROWS, rows);
-  cfu_op5(0, NPU_FC_Y_PTR, out);
+  if (!keep_onchip) cfu_op5(0, NPU_FC_Y_PTR, out);
   cfu_op6(0, 0, 0);   // not npu_go(): the row sums stay valid
+  if (keep_onchip) cfu_op5(0, NPU_FC_FLAGS, 0);
 }
 
 #endif  // PLATFORM_SW_PROJECT_NPU_API_H_
