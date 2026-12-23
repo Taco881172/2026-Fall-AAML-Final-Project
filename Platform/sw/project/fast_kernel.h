@@ -315,8 +315,8 @@ inline bool TryNpuFcResAdd(const fastops::AddLike& f, const NpuFcJob& fc,
   // the residual is often the LayerNorm output the NPU still has (rev 11)
   const bool res_in_store = gplan::ResCopy(res_index, rows, cols);
   npu_fc_run_resadd(fc, x_in_store, res, fc_first ? f.t.t1 : f.t.t2,
-                    fc_first ? f.t.t2 : f.t.t1, add, out, sums_only || keep_y,
-                    res_in_store, x_base);
+                    fc_first ? f.t.t2 : f.t.t1_after, add, out,
+                    sums_only || keep_y, res_in_store, x_base);
   if (!res_in_store) gplan::SetResCopy(res_index, rows, cols);  // just loaded
   if (sums) gplan::SetRowSumsInNpu(out_index, rows, cols);
   if (sums_only) gplan::SetVirtual(out_index);
@@ -549,6 +549,36 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
     }
     job.store_operand = s1 != nullptr ? 2 : 1;
 
+#if NPU_REV >= 24
+    if (live > 0 && job.op == NPU_OP_ADD && (g.cols & 3) == 0 &&
+        live <= 256 && NPU_VEC_FROM_DDR) {
+      alignas(32) static uint32_t gather_ptrs[NPU_EW_MAX_ROWS];
+      for (int r = 0; r < live; ++r) {
+        gather_ptrs[r] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+            src->table + static_cast<size_t>(src->index[r]) * cols));
+      }
+      if (npu_can_read(gather_ptrs, static_cast<size_t>(live) * sizeof(uint32_t))) {
+        npu_clear_promises();
+        npu_vec_load_words(NPU_VEC_TAB3, gather_ptrs, live);
+        job.rows = live;
+        job.in1 = nullptr;
+        job.in2 = nullptr;
+        job.kind1 = 1;
+        job.kind2 = 1;
+        job.out = out;
+        job.gather_tab3 = true;
+        cfu_op5(0, NPU_FC_EW_RBASE, 0);
+        npu_ew_run(job);
+        cfu_op5(0, NPU_FC_FLAGS, 0);
+        cfu_op5(0, NPU_FC_EW_RBASE, 0);
+        live = -live;  // mark completed via hardware gather stream
+      }
+    }
+    if (live < 0) {
+      live = -live;
+    } else
+#endif
+    {
     int cur_rows = 0;
     bool cur_col = false;
     for (int r = 0; r < live;) {
@@ -569,7 +599,12 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
         cur_rows = run;
         cur_col = want_col;
         if (run < live) {
-          cfu_op5(0, NPU_FC_FLAGS, NPU_FLAG_KEEP_Y);
+          cfu_op5(0, NPU_FC_FLAGS,
+                  NPU_FLAG_KEEP_Y |
+                      ((NPU_REV >= 24 && job.op == NPU_OP_ADD &&
+                        (g.cols & 3) == 0)
+                           ? NPU_FLAG_TWO
+                           : 0u));
           cfu_op5(0, NPU_FC_W_BEATS, static_cast<uint32_t>(cols / 4u));
         }
       } else {
@@ -595,6 +630,7 @@ inline bool TryNpuGathered(const fastops::Geometry& g, int rows, int t1, int t2,
     }
     cfu_op5(0, NPU_FC_FLAGS, 0);
     cfu_op5(0, NPU_FC_EW_RBASE, 0);
+    }
   } else {
     for (int r = 0; r < rows; ++r) {
       const int8_t* row =

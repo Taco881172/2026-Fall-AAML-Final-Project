@@ -115,6 +115,14 @@ module MEM
 // documented hook point.
 assign mem_hit_o = dcache_hit_i;
 
+// (120 MHz) The D-cache gives the data of a load one cycle after its valid
+// strobe; every access completes on that cycle here.
+reg dcache_resp_valid_q;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) dcache_resp_valid_q <= 1'b0;
+    else        dcache_resp_valid_q <= dcache_resp_valid_i;
+end
+
 // ---- one-shot "the held fields are fresh this cycle" pulse ----
 // req_i is EX's own one-shot mem_req, high for exactly the one cycle the
 // access departs EX. Delaying it by one cycle lines it up with the first
@@ -207,7 +215,7 @@ mmu u_mmu (
     .lsu_in_invalidate_i (lsu_mmu_dinvalidate), .lsu_in_writeback_i  (lsu_mmu_dwriteback),
     .lsu_in_zero_i       (lsu_mmu_dzero), .lsu_in_i_invalidate_i(lsu_mmu_iinvalidate),
     .lsu_out_value_o     (mmu_lsu_data), .lsu_out_valid_o     (mmu_lsu_valid),
-    .dcache_in_value_i   (dcache_resp_data_i), .dcache_in_valid_i   (dcache_resp_valid_i),
+    .dcache_in_value_i   (dcache_resp_data_i), .dcache_in_valid_i   (dcache_resp_valid_q),
     .dcache_addr_o       (mmu_dcache_addr), .dcache_value_o      (mmu_dcache_data),
     .dcache_rd_o         (mmu_dcache_rd), .dcache_wr_o         (mmu_dcache_wr),
     .dcache_mask_o       (mmu_dcache_mask), .dcache_flush_o      (dcache_flush_o),
@@ -229,7 +237,7 @@ always @(posedge clk_i or negedge rst_i) begin
         mem_fast_active <= 1'b0;
     else if (dispatch_is_fast)
         mem_fast_active <= 1'b1;
-    else if (mem_fast_active & dcache_resp_valid_i)
+    else if (mem_fast_active & dcache_resp_valid_q)
         mem_fast_active <= 1'b0;
 end
 
@@ -313,10 +321,10 @@ reg        fast_done_p;              // fast access answered last cycle
 reg [31:0] fast_data_p;
 always @(posedge clk_i or negedge rst_i) begin
     if (~rst_i) fast_done_p <= 1'b0;
-    else        fast_done_p <= mem_fast_active & dcache_resp_valid_i;
+    else        fast_done_p <= mem_fast_active & dcache_resp_valid_q;
 end
 always @(posedge clk_i) begin
-    if (mem_fast_active & dcache_resp_valid_i) fast_data_p <= dcache_resp_data_i;
+    if (mem_fast_active & dcache_resp_valid_q) fast_data_p <= dcache_resp_data_i;
 end
 
 // fast path's own value extraction -- mirrors lsu.v's, off fast_data_p and
@@ -348,10 +356,30 @@ end
 // ---- merged completion: single source of truth for Backend_top.v ----
 // While mem_fast_active the fast access is still waiting for the D-cache, so
 // nothing completes; on fast_done_p nothing else can be in flight.
-assign mem_writeback_valid_o = fast_done_p     ? 1'b1                :
-                               mem_fast_active ? 1'b0                :
-                               fencei_active   ? dcache_clean_done_i : lsu_writeback_valid;
-assign mem_writeback_value_o = fast_done_p     ? mem_fast_value_r    :
-                               fencei_active   ? 32'b0               : lsu_writeback_value;
+// Both outputs are registers (120 MHz): the valid strobe releases every hold in
+// the back end. An access takes one cycle more; mem_busy_o covers it, and no
+// other access can be dispatched before it drops.
+wire        wb_valid_c = fast_done_p     ? 1'b1                :
+                         mem_fast_active ? 1'b0                :
+                         fencei_active   ? dcache_clean_done_i : lsu_writeback_valid;
+wire [31:0] wb_value_c = fast_done_p     ? mem_fast_value_r    :
+                         fencei_active   ? 32'b0               : lsu_writeback_value;
+reg         wb_valid_q;
+reg  [31:0] wb_value_q;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) wb_valid_q <= 1'b0;
+    else        wb_valid_q <= wb_valid_c;
+end
+always @(posedge clk_i) wb_value_q <= wb_value_c;
+assign mem_writeback_valid_o = wb_valid_q;
+assign mem_writeback_value_o = wb_value_q;
+`ifndef SYNTHESIS
+always @(posedge clk_i) begin
+    if (rst_i && wb_valid_q && (wb_valid_c || req_p || !mem_busy_p)) begin
+        $display("MEM: completion overlaps another access at %0t", $time);
+        $fatal;
+    end
+end
+`endif
 
 endmodule

@@ -18,7 +18,7 @@ mkdir -p "$OBJ"
 verilator --cc --exe --build -j 8 -O2 --x-assign fast --x-initial fast -Wno-fatal \
   -Wno-lint -Wno-style -Wno-WIDTH -Wno-TIMESCALEMOD -y "$I" --top-module tb_top \
   --Mdir "$OBJ" "$HERE/tb_top.v" "$ROOT/hw/srcs/NPU.v" "$ROOT/hw/srcs/npu_fc.v" \
-  "$I/dcache_pro.v" "$HERE/main.cpp" > "$OBJ/build.log" 2>&1 \
+  "$I/DistributedRAM.v" "$I/dcache_pro.v" "$HERE/main.cpp" > "$OBJ/build.log" 2>&1 \
   || { tail -20 "$OBJ/build.log"; exit 2; }
 status=0
 for s in $SEEDS; do

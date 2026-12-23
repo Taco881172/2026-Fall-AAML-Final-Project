@@ -231,9 +231,11 @@ inline void NpuAttnRun(const NpuAttnJob& j, bool tables_loaded) {
   int8_t* y = direct ? j.out : npu_mat_scratch();
   const int y_stride = direct ? stride : padded_out;
   const uint32_t skip = (uint32_t)((uintptr_t)j.q & 3u);
-  const int32_t* zeros = npu_zero_bias();
+  const int32_t* zeros = NPU_REV >= 24 ? nullptr : npu_zero_bias();
 
-  npu_clean_range(zeros, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+  if (zeros != nullptr) {
+    npu_clean_range(zeros, sizeof(int32_t) * NPU_FC_MAX_OUTC);
+  }
   if (!to_x && (!direct || !j.output_prepared)) {
     npu_prepare_output(y, (size_t)(j.rows - 1) * y_stride + padded_out);
   }

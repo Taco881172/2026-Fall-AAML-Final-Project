@@ -534,7 +534,12 @@ inline void FinishJob(const gplan::LnChain& c, const NpuLnTailJob& job,
                     gplan::YStoreDeferred(&x_unused, &x_unused) == nullptr &&
                     npu_lntail_to_x_supported(job);
   const bool keep_out = (NPU_REV >= 14) && keep_y_out && to_x;
-  if (one_pass != nullptr) npu_promise_in_ddr(one_pass->seg);  // written back at Prepare
+  if (one_pass != nullptr) {
+    npu_promise_in_ddr(one_pass->seg);  // written back at Prepare
+    if (one_pass->packed_consts != nullptr) {
+      npu_promise_in_ddr(one_pass->packed_consts);
+    }
+  }
   npu_lntail_run(job, to_x, (NPU_REV >= 14) && x_in_ystore, keep_out, one_pass);
   Finished(c, job.rows, full, mean_use, to_x, out_index, keep_out);
 }

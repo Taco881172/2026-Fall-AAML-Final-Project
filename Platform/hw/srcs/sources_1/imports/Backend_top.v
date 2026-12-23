@@ -873,6 +873,7 @@ dcache_pro m_dcache (
     .rst_n             (rst_n), 
     .cpu_daddr_i       (d_cache_daddr_r),
     .idx_live_n_i      (d_cache_daddr_n[13:5]),
+    .ofs_live_n_i      (d_cache_daddr_n[4:2]),
     .cpu_data_i        (mem_dcache_data), 
     .mask_i            (mem_dcache_mask), 
     .cpu_req_wr        (mem_dcache_req_wr),

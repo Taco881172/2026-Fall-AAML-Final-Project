@@ -85,8 +85,9 @@ inline int8_t Clamp(int32_t v, const tflite::ArithmeticParams& p) {
 enum Combine { kAdd, kSub, kSquaredDifference };
 
 struct ScaleTables {
-  int32_t t1[256];  // indexed by (uint8_t)x
+  int32_t t1[256];       // indexed by (uint8_t)x
   int32_t t2[256];
+  int32_t t1_after[256]; // copy of t1 immediately following t2 for swapped-order 512-word VLOAD
 };
 
 inline void BuildScaleTables(const tflite::ArithmeticParams& p,
@@ -94,9 +95,11 @@ inline void BuildScaleTables(const tflite::ArithmeticParams& p,
   for (int v = -128; v < 128; ++v) {
     const int32_t s1 = (p.input1_offset + v) * (1 << p.left_shift);
     const int32_t s2 = (p.input2_offset + v) * (1 << p.left_shift);
-    t->t1[static_cast<uint8_t>(v)] =
+    const int32_t v1 =
         tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
             s1, p.input1_multiplier, p.input1_shift);
+    t->t1[static_cast<uint8_t>(v)] = v1;
+    t->t1_after[static_cast<uint8_t>(v)] = v1;
     t->t2[static_cast<uint8_t>(v)] =
         tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
             s2, p.input2_multiplier, p.input2_shift);

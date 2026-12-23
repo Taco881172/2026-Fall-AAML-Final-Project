@@ -461,17 +461,21 @@ module NPU (
     // 命令表執行期間（q_active）只有 list_done 會回應 CPU。
     wire vec_read = is_vec && x_f7;
     wire quick    = c_start && !q_active && !is_fc_start && !is_cache && !is_list && !vec_read;
-    reg  vec_rd_pending;
+    reg  vec_rd_pending, vec_rd_p2;
+    reg  [31:0] vec_rd_q;             // 小記憶體讀出後再存一拍（120 MHz）
+    always @(posedge clk) vec_rd_q <= c_rs1[10] ? cs_data : rs_data;
 
     always @(posedge clk or negedge n_rst_n) begin
         if (!n_rst_n) begin
             NPU_done <= 1'b0;
             NPU_out  <= 32'd0;
             vec_rd_pending <= 1'b0;
+            vec_rd_p2      <= 1'b0;
         end else begin
             vec_rd_pending <= c_start && !q_active && vec_read;
-            NPU_done <= (!q_active && (fc_done || cache_done)) || list_done || quick || vec_rd_pending;
-            if (vec_rd_pending) NPU_out <= c_rs1[10] ? cs_data : rs_data;
+            vec_rd_p2      <= vec_rd_pending;
+            NPU_done <= (!q_active && (fc_done || cache_done)) || list_done || quick || vec_rd_p2;
+            if (vec_rd_p2) NPU_out <= vec_rd_q;
             else if (fc_done || quick || list_done) NPU_out <= 32'd0;
         end
     end

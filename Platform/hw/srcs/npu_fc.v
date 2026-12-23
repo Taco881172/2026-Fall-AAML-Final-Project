@@ -730,21 +730,26 @@ module npu_fc #(
     wire       f_bcast_c = flags[9] && (op_mode == OP_FC);
     reg f_bcast;
     always @(posedge clk) f_bcast <= f_bcast_c;
-    // 兩條 lane（rev 9 SQDIFF 只要列總和時；rev 10 加上 LNTAIL）：每個 cycle
-    // 取同一列的兩個 column，奇數 column 走 lane 2（見 lane 2 那一段）。
-    // 需要 outc 為偶數。
-    wire       f_2x_c = flags[10] && (op_mode == OP_SQDIFF || op_mode == OP_LNTAIL);
+    // 兩條 lane（rev 9 SQDIFF 只要列總和時；rev 10 加上 LNTAIL；rev 24 加上 4-lane ADD）：
+    localparam SQD_EN    = 1'b0;
+    localparam SUB_EN    = 1'b0;
+    localparam ROWSUM_EN = 1'b0;
+    wire       no_bias_c = (b_ptr == 32'd0);
+    reg        no_bias;
+    always @(posedge clk) no_bias <= no_bias_c;
+    wire       add4_c = (op_mode == OP_ADD) && flags[10] && (outc[1:0] == 2'd0);
+    wire       f_2x_c = (flags[10] && ((SQD_EN && op_mode == OP_SQDIFF) || op_mode == OP_LNTAIL)) || add4_c;
     (* max_fanout = 32 *) reg f_2x;
     always @(posedge clk) f_2x <= f_2x_c;
-    // rev 18：4-lane LayerNorm 尾段（當 outc 為 4 的倍數時每拍並行處理 4 個元素，借用 28 顆閒置 MAC DSP）
-    wire       f_4x_c = (op_mode == OP_LNTAIL) && flags[10] && (outc[1:0] == 2'd0);
+    // rev 18/24：4-lane LayerNorm 尾段與 4-lane ADD（當 outc 為 4 的倍數時每拍並行處理 4 個元素，借用閒置 MAC DSP）
+    wire       f_4x_c = ((op_mode == OP_LNTAIL) && flags[10] && (outc[1:0] == 2'd0)) || add4_c;
     (* max_fanout = 32 *) reg f_4x;
     always @(posedge clk) f_4x <= f_4x_c;
     // rev 12：只要列總和的 SQDIFF，STORE 運算元留在 Y store 不被結果覆寫，
     // 並在同一趟把它寫回記憶體（搭配 wb_overlap；每一列一開始就能寫回）
     // rev 14：搭配 keep_y 時不寫回 DDR，改在晶片內直接掃描 Y store 查表加總；
     // OP_LNTAIL 搭配 flags[11] (f_ln_ysrc) 則直接從 Y store 讀取 x，省去 DDR 往返。
-    wire       f_ysrc_c = flags[11] && (op_mode == OP_SQDIFF);
+    wire       f_ysrc_c = SQD_EN && flags[11] && (op_mode == OP_SQDIFF);
     reg f_ysrc;
     always @(posedge clk) f_ysrc <= f_ysrc_c;
     wire       f_ln_ysrc_c = flags[11] && (op_mode == OP_LNTAIL);
@@ -767,12 +772,16 @@ module npu_fc #(
     // 結果算成一張表（128 個 cycle），STORE 運算元寫回（或 rev 14 內部掃描）時
     // 每個 word 經過查表、加總成列總和：一列 cols 個元素只做 256 次 requantize，
     // Y store 的讀取埠整個留給寫回／掃描。兩張表輪流用（列號的奇偶）。
-    wire       f_tbl_c = flags[12] && f_ysrc_c && f_2x_c;
+    wire       f_tbl_c = SQD_EN && flags[12] && f_ysrc_c && f_2x_c;
     reg f_tbl;
     always @(posedge clk) f_tbl <= f_tbl_c;
-    wire       f_tbl_keep_c = f_tbl_c && f_keep_y;
+    wire       f_tbl_keep_c = SQD_EN && f_tbl_c && f_keep_y;
     reg f_tbl_keep;
     always @(posedge clk) f_tbl_keep <= f_tbl_keep_c;
+    // rev 24：Gathered Embedding ADD，每列位址預載於 tab3[0..rows-1]，單一 S_EW 連續讀取
+    wire       f_ew_gather_c = flags[12] && (op_mode == OP_ADD);
+    reg f_ew_gather;
+    always @(posedge clk) f_ew_gather <= f_ew_gather_c;
     // rev 20：一趟完成的 LayerNorm（OP_LNTAIL + flags[13]；須同時 ysrc、4 lane、keep_y）。
     // 變異數的每列查表（256 項，只由該列的 mean 代碼決定）已由 CPU 在 Prepare 算好放在
     // 記憶體（W_PTR + mean_u8 * 256），每列用 64 個 beat 載入 gt0..3；Y store 的 x 一邊
@@ -979,9 +988,13 @@ module npu_fc #(
     reg         lt_rd_go;                             // rev 20：LN1P 的查表載入
     reg  [31:0] lt_base;
     reg         lt_ok;
-    wire        rd_go_any    = rd_go || oar_rd_go || lt_rd_go;
-    wire [31:0] rd_base_any  = oar_rd_go ? oar_base  : lt_rd_go ? lt_base : rd_base;
-    wire [19:0] rd_total_any = oar_rd_go ? oar_total : lt_rd_go ? 20'd64  : rd_total;
+    reg         eg_rd_go;                             // rev 24：f_ew_gather 逐列位址請求
+    reg  [31:0] eg_base;
+    reg  [7:0]  eg_row;
+    reg         eg_ph;
+    wire        rd_go_any    = rd_go || oar_rd_go || lt_rd_go || eg_rd_go;
+    wire [31:0] rd_base_any  = oar_rd_go ? oar_base  : lt_rd_go ? lt_base : eg_rd_go ? eg_base : rd_base;
+    wire [19:0] rd_total_any = oar_rd_go ? oar_total : lt_rd_go ? 20'd64  : eg_rd_go ? {12'd0, outc[9:2]} : rd_total;
     wire        rd_idle      = (r_state == R_IDLE) && !rd_go_any && (r_out == 2'd0) && !rf_valid;
 
     always @(posedge clk) begin
@@ -1214,8 +1227,14 @@ module npu_fc #(
                O_XLAT1 = 3'd3, O_XLAT2 = 3'd4, O_MAC = 3'd5,
                O_MAC_FLUSH = 3'd6, O_DRAIN = 3'd7;
     reg  [2:0]  o_st;
-    reg  [8:0]  acc_base;
-    reg  [9:0]  tile_max;
+    // rev 23：一批 128 個輸出通道的累加值放在 X store word 256..383 或 384..511
+    // （acc_hi）。啟用通道 <= 1024 時兩塊輪流用 (o_dbl)：一塊在輸出 (dr_*)，
+    // MAC 已經在算下一批；超過 1024 時 x 佔到 word 383，只剩一塊。
+    reg         acc_hi, o_dbl;
+    reg         dr_active, dr_hi;
+    reg  [9:0]  dr_tile, dr_off;
+    reg         od_req;               // 輸出引擎要一個 pipeline 空格（MAC 停一拍）
+    reg  signed [20:0] od_sw;         // 該通道的權重總和
     reg  [9:0]  oc_off;
     reg  [9:0]  tile_oc;
     reg  [7:0]  tile_beats;
@@ -1269,7 +1288,7 @@ module npu_fc #(
                    : {LANES{1'b0}};
         yl_we     <= x_store && ew_mode_x && !sm_out;
         xw_t      <= xr[6:0] + ew_rbase;
-        xw_addr   <= (state == S_OUTER) ? (acc_base + om6_k[8:0])
+        xw_addr   <= (state == S_OUTER) ? {1'b1, acc_hi, om6_k[6:0]}
                    : sm_out ? {2'b00, q8_oc[8:2]}
                    : q8x_en ? (f_compact_x ? act_cnt[10:2] : (q8x_base + {2'b00, q8_oc[8:2]}))
                    : cp2_v  ? {f_xblk, cp2_w}
@@ -1624,7 +1643,7 @@ module npu_fc #(
     // 一趟完成的 LayerNorm 則沒有，暫存器裡可能還留著別的工作的 STREAM）
     wire       ew_stream_c = !sm_mode && (op_mode != OP_CSREQ) &&
                             ((op_mode == OP_LNTAIL) ? !f_ln_ysrc_c
-                                    : ((op_mode == OP_ROWSUM) || (sel_a == SEL_STREAM) ||
+                                    : ((ROWSUM_EN && op_mode == OP_ROWSUM) || (sel_a == SEL_STREAM) ||
                                        (sel_b == SEL_STREAM)));
     reg ew_stream;
     always @(posedge clk) ew_stream <= ew_stream_c;
@@ -1700,43 +1719,67 @@ module npu_fc #(
     reg  signed [20:0] w_acc_q;
     reg  signed [10:0] om4_ws, om5_ws;
 
-    localparam OAR_IDLE = 2'd0, OAR_MEM = 2'd1, OAR_MUL = 2'd2, OAR_WAIT = 2'd3;
-    reg  [1:0]  oar_st;
-    (* use_dsp = "no" *) reg [20:0] oar_prod;
+    // 權重在 DDR 依 128 個輸出一塊存放：第 t 塊的通道 d 位於
+    // w_ptr + t * accum * 128 + d * 128，所以相鄰的啟用通道在記憶體裡也相鄰，
+    // 最多四個合併成一次讀取（rn_*）。板子的讀取延遲約 70 個 cycle，同時只能
+    // 有兩個 burst 在途，一次 32 beat 蓋不住延遲（rev 23）。
+    localparam OAR_IDLE = 3'd0, OAR_MEM = 3'd1, OAR_REG = 3'd2, OAR_EVAL = 3'd3,
+               OAR_ADR = 3'd4, OAR_WAIT = 3'd5;
+    reg         rn_v, rn_fin;          // 有一段；是最後一段
+    reg  [1:0]  rn_grps;               // 這一段跨過的 4-channel group 起點數 (0..2)
+    reg  [10:0] rn_c, rn_end;          // 第一個通道；下一個可以併入的通道
+    reg  [3:0]  rn_n;                  // 通道數 1..8
+    reg         oar_last;              // 正在看的是最後一個啟用通道
+    reg  [31:0] oar_tbase;             // 這一塊的起點
+    reg  [8:0]  oar_tot_q;
+    wire        tile_full = (tile_beats == 8'd32);
+    reg  [2:0]  oar_st;
+    reg  [10:0] act_idx_q2;       // block RAM 輸出再存一拍才進乘法（115 MHz）
     reg  [31:0] oar_addr_q;
-    reg  [2:0]  ar_grp_cnt;
-    reg  [2:0]  grp_rdy_cnt;
+    reg  [3:0]  ar_grp_cnt;
+    reg  [3:0]  grp_rdy_cnt;
     reg  [11:0] rx_chan;
     reg  [7:0]  rx_word;
-    reg  [3:0]  grp_vmask [0:3];
+    reg  [3:0]  grp_vmask [0:7];
 
-    wire        om_v         = (state == S_OUTER) && (o_st == O_MAC);
+    wire        om_v         = (state == S_OUTER) && (o_st == O_MAC) && !od_req;
     wire        om_pipe_busy = om1_v || om2_v || om3_v || om4_v || om5_v || om6_v || outer_wb_v;
-    wire        od_pipe_busy = od0_v || od1_v || od2_v || od3_v || od4_v || p5_v || p6_cap;
+    // 還會用到 X store 讀取位址 (p0_d) 的 stage；之後的 stage 不擋下一組 x
+    wire        om_addr_busy = om1_v || om2_v || om3_v || om4_v || od0_v || od1_v || od2_v || od3_v;
+    reg         od5_v;                // = p5_v && p5_last（p5_v 本身在 MAC 運算時一直是 1）
+    always @(posedge clk) od5_v <= od4_v && (state == S_OUTER);
+    wire        od_pipe_busy = od0_v || od1_v || od2_v || od3_v || od4_v || od5_v || p6_cap;
     wire        om_xlat_go   = (state == S_OUTER) && (o_st == O_GRP_WAIT) &&
-                               (grp_rdy_cnt != 3'd0) && !om_pipe_busy;
+                               (grp_rdy_cnt != 4'd0) && !om_addr_busy && !od_req;
     wire        om_grp_done  = om_v && (om_k + 10'd1 == tile_oc);
     wire        od_can_iss   = !od_pipe_busy && w_fin_ok;
-    wire        od_issue     = (state == S_OUTER) && (o_st == O_DRAIN) &&
-                               (dk < tile_oc) && od_can_iss;
-    wire        o_all_done   = (state == S_OUTER) && (o_st == O_DRAIN) &&
-                               (dk == tile_oc) && !od_pipe_busy && !ser_active &&
-                               (oc_off + tile_oc >= outc);
+    wire        od_issue     = od_req && (o_st != O_XLAT1);
+    wire        dr_done      = dr_active && (dk == dr_tile) && !od_req && !od_pipe_busy && !ser_active;
+    reg         o_last_pass;              // 存一拍；PASS_SETUP 之後第二拍起有效
+    reg         o_ps_q;
+    always @(posedge clk) begin
+        o_last_pass <= (oc_off + tile_oc >= outc);
+        o_ps_q      <= (o_st == O_PASS_SETUP);
+    end
+    wire        o_next_pass  = !o_last_pass &&
+                               ((o_st == O_MAC_FLUSH && !om_pipe_busy && !dr_active && !o_ps_q && o_dbl) ||
+                                (o_st == O_DRAIN && !dr_active));
+    wire        o_all_done   = (state == S_OUTER) && (o_st == O_DRAIN) && !dr_active && o_last_pass;
 
     wire        oar_can_go  = (state == S_OUTER) && (oar_st == OAR_WAIT) &&
                               (r_state == R_IDLE) && !rd_go &&
-                              (oar_idx[1:0] != 2'd0 || ar_grp_cnt < 3'd4);
+                              (ar_grp_cnt + {2'd0, rn_grps} <= 4'd8);
     assign oar_rd_go = oar_can_go;
-    assign oar_base  = oar_addr_q + {11'd0, oar_prod};
-    assign oar_total = {12'd0, tile_beats};
+    assign oar_base  = oar_addr_q;
+    assign oar_total = {11'd0, oar_tot_q};
 
-    wire        ar_grp_inc   = oar_rd_go && (oar_idx[1:0] == 2'd0);
+    wire [1:0]  ar_grp_inc   = oar_rd_go ? rn_grps : 2'd0;
     wire        rx_beat      = (state == S_OUTER) && rf_valid;
     wire        rx_last_word = rx_beat && (rx_word + 8'd1 == tile_beats);
     wire        rx_grp_done  = rx_last_word &&
                                ((rx_chan[1:0] == 2'd3) || (rx_chan + 12'd1 == act_cnt));
-    wire [7:0]  wbuf_wa      = {rx_chan[3:2], rx_word[5:0]};
-    wire [7:0]  wbuf_ra      = {rd_grp_idx[1:0], om_k[7:2]};
+    wire [7:0]  wbuf_wa      = {rx_chan[4:2], rx_word[4:0]};
+    wire [7:0]  wbuf_ra      = {rd_grp_idx[2:0], om_k[6:2]};
 
     always @(posedge clk) begin
         if (rx_beat && rx_chan[1:0] == 2'd0) wbuf0[wbuf_wa] <= rf_data;
@@ -1748,10 +1791,11 @@ module npu_fc #(
         wb2_q <= wbuf2[wbuf_ra];
         wb3_q <= wbuf3[wbuf_ra];
 
-        w_acc_raddr <= (o_st == O_DRAIN) ? od_k_r[7:0] : om3_k[7:0];
+        w_acc_raddr <= od2_v ? {dr_hi, od_k_r[6:0]} : {acc_hi, om3_k[6:0]};
+        if (od4_v) od_sw <= w_acc_q;
         w_acc_q     <= w_acc_mem[w_acc_raddr];
         if ((state == S_OUTER) && om5_v) begin
-            w_acc_mem[om5_k[7:0]] <= (om5_first ? 21'sd0 : w_acc_q) + {{10{om5_ws[10]}}, om5_ws};
+            w_acc_mem[{acc_hi, om5_k[6:0]}] <= (om5_first ? 21'sd0 : w_acc_q) + {{10{om5_ws[10]}}, om5_ws};
         end
     end
 
@@ -1760,24 +1804,31 @@ module npu_fc #(
             o_st         <= O_INIT;
             o_pass_start <= 1'b0;
             oar_st       <= OAR_IDLE;
-            ar_grp_cnt   <= 3'd0;
-            grp_rdy_cnt  <= 3'd0;
+            ar_grp_cnt   <= 4'd0;
+            grp_rdy_cnt  <= 4'd0;
             om1_v <= 1'b0; om2_v <= 1'b0; om3_v <= 1'b0;
             om4_v <= 1'b0; om5_v <= 1'b0; om6_v <= 1'b0;
             od0_v <= 1'b0; od1_v <= 1'b0; od2_v <= 1'b0;
             od3_v <= 1'b0; od4_v <= 1'b0;
+            od_req <= 1'b0; dr_active <= 1'b0;
         end else if (state != S_OUTER) begin
             o_st         <= O_INIT;
             o_pass_start <= 1'b0;
             oar_st       <= OAR_IDLE;
-            ar_grp_cnt   <= 3'd0;
-            grp_rdy_cnt  <= 3'd0;
+            ar_grp_cnt   <= 4'd0;
+            grp_rdy_cnt  <= 4'd0;
             om1_v <= 1'b0; om2_v <= 1'b0; om3_v <= 1'b0;
             om4_v <= 1'b0; om5_v <= 1'b0; om6_v <= 1'b0;
             od0_v <= 1'b0; od1_v <= 1'b0; od2_v <= 1'b0;
             od3_v <= 1'b0; od4_v <= 1'b0;
+            od_req <= 1'b0; dr_active <= 1'b0;
         end else begin
             o_pass_start <= 1'b0;
+            // 輸出引擎：前一列快選完時要一個空格，讀出一個通道的 125 個累加值
+            od_req <= od_req ? !od_issue
+                             : (dr_active && (dk < dr_tile) && od_can_iss);
+            if (od_issue) dk <= dk + 10'd1;
+            if (dr_done)  dr_active <= 1'b0;
             om1_v <= om_v;
             om2_v <= om1_v;
             om3_v <= om2_v;
@@ -1791,44 +1842,55 @@ module npu_fc #(
             od4_v <= od3_v;
 
             if (o_pass_start) begin
-                ar_grp_cnt  <= 3'd0;
-                grp_rdy_cnt <= 3'd0;
+                ar_grp_cnt  <= 4'd0;
+                grp_rdy_cnt <= 4'd0;
             end else begin
-                ar_grp_cnt  <= ar_grp_cnt  + {2'd0, ar_grp_inc}  - {2'd0, om_grp_done};
-                grp_rdy_cnt <= grp_rdy_cnt + {2'd0, rx_grp_done} - {2'd0, om_grp_done};
+                ar_grp_cnt  <= ar_grp_cnt  + {2'd0, ar_grp_inc}  - {3'd0, om_grp_done};
+                grp_rdy_cnt <= grp_rdy_cnt + {3'd0, rx_grp_done} - {3'd0, om_grp_done};
             end
 
             case (oar_st)
                 OAR_IDLE: if (o_pass_start && act_cnt != 12'd0) begin
                     oar_idx <= 12'd0;
+                    rn_v    <= 1'b0;
                     oar_st  <= OAR_MEM;
                 end
-                OAR_MEM:  oar_st <= OAR_MUL;
-                OAR_MUL:  oar_st <= OAR_WAIT;
-                OAR_WAIT: if (oar_can_go) begin
-                    if (oar_idx + 12'd1 == act_cnt) begin
-                        oar_st <= OAR_IDLE;
-                    end else begin
-                        oar_idx <= oar_idx + 12'd1;
-                        oar_st  <= OAR_MEM;
-                    end
+                OAR_MEM:  oar_st <= OAR_REG;
+                OAR_REG:  oar_st <= OAR_EVAL;
+                // act_idx_q2 = 第 oar_idx 個啟用通道
+                OAR_EVAL: if (!rn_v || (act_idx_q2 == rn_end && !rn_n[3] && tile_full)) begin
+                    rn_v    <= 1'b1;
+                    rn_c    <= rn_v ? rn_c : act_idx_q2;
+                    rn_n    <= rn_v ? rn_n + 4'd1 : 4'd1;
+                    rn_end  <= act_idx_q2 + 11'd1;
+                    rn_grps <= (rn_v ? rn_grps : 2'd0) + {1'b0, (oar_idx[1:0] == 2'd0)};
+                    rn_fin  <= oar_last;
+                    if (!oar_last) oar_idx <= oar_idx + 12'd1;
+                    oar_st  <= oar_last ? OAR_ADR : OAR_MEM;
+                end else begin
+                    oar_st  <= OAR_ADR;      // 不相鄰：先送出目前這一段，再回來看它
                 end
+                OAR_ADR:  oar_st <= OAR_WAIT;
+                OAR_WAIT: if (oar_can_go) begin
+                    rn_v   <= 1'b0;
+                    oar_st <= rn_fin ? OAR_IDLE : OAR_EVAL;
+                end
+                default: oar_st <= OAR_IDLE;
             endcase
 
             case (o_st)
                 O_INIT: begin
-                    acc_base <= (act_cnt <= 12'd1024) ? 9'd256 : 9'd384;
-                    tile_max <= (act_cnt <= 12'd1024) ? 10'd256 : 10'd128;
+                    o_dbl    <= (act_cnt <= 12'd1024);
+                    acc_hi   <= (act_cnt >  12'd1024);
                     oc_off   <= 10'd0;
                     o_st     <= O_PASS_SETUP;
                 end
                 O_PASS_SETUP: begin
-                    tile_oc    <= (outc - oc_off < tile_max) ? (outc - oc_off) : tile_max;
-                    tile_beats <= ((outc - oc_off < tile_max) ? (outc - oc_off) : tile_max) >> 2;
+                    tile_oc    <= (outc - oc_off < 10'd128) ? (outc - oc_off) : 10'd128;
+                    tile_beats <= ((outc - oc_off < 10'd128) ? (outc - oc_off) : 10'd128) >> 2;
                     rd_grp_idx <= 10'd0;
-                    dk         <= 10'd0;
                     if (act_cnt == 12'd0) begin
-                        o_st <= O_DRAIN;
+                        o_st <= O_MAC_FLUSH;
                     end else begin
                         o_pass_start <= 1'b1;
                         o_st         <= O_GRP_WAIT;
@@ -1837,14 +1899,13 @@ module npu_fc #(
                 O_GRP_WAIT: if (om_xlat_go) begin
                     o_st <= O_XLAT1;
                 end
-                O_XLAT1: o_st <= O_XLAT2;
-                O_XLAT2: begin
+                O_XLAT1: begin
                     om_k         <= 10'd0;
-                    om_cur_vmask <= grp_vmask[rd_grp_idx[1:0]];
+                    om_cur_vmask <= grp_vmask[rd_grp_idx[2:0]];
                     om_first_grp <= (rd_grp_idx == 10'd0);
                     o_st         <= O_MAC;
                 end
-                O_MAC: begin
+                O_MAC: if (om_v) begin
                     om_k <= om_k + 10'd1;
                     if (om_k + 10'd1 == tile_oc) begin
                         if ({rd_grp_idx, 2'b00} + 12'd4 >= act_cnt) begin
@@ -1855,26 +1916,36 @@ module npu_fc #(
                         end
                     end
                 end
-                O_MAC_FLUSH: if (!om_pipe_busy) begin
-                    o_st <= O_DRAIN;
-                end
-                O_DRAIN: begin
-                    if (od_issue) begin
-                        dk <= dk + 10'd1;
-                    end else if (dk == tile_oc && !od_pipe_busy && !ser_active) begin
-                        if (oc_off + tile_oc < outc) begin
-                            oc_off <= oc_off + tile_oc;
-                            o_st   <= O_PASS_SETUP;
-                        end
+                // 這一批的累加值都寫回、輸出引擎也空了：交給它
+                O_MAC_FLUSH: if (!om_pipe_busy && !dr_active && !o_ps_q) begin
+                    dr_active <= 1'b1;
+                    dr_hi     <= acc_hi;
+                    dr_tile   <= tile_oc;
+                    dr_off    <= oc_off;
+                    dk        <= 10'd0;
+                    if (o_dbl && !o_last_pass) begin
+                        oc_off <= oc_off + tile_oc;
+                        acc_hi <= !acc_hi;
+                        o_st   <= O_PASS_SETUP;
+                    end else begin
+                        o_st   <= O_DRAIN;
                     end
+                end
+                O_DRAIN: if (!dr_active && !o_last_pass) begin
+                    oc_off <= oc_off + tile_oc;
+                    o_st   <= O_PASS_SETUP;
                 end
             endcase
         end
     end
 
     always @(posedge clk) begin
-        oar_prod   <= act_idx_q * outc;
-        oar_addr_q <= w_ptr + {22'd0, oc_off};
+        act_idx_q2 <= act_idx_q;
+        oar_last   <= (oar_idx + 12'd1 == act_cnt);
+        oar_addr_q <= oar_tbase + {14'd0, rn_c, 7'd0};
+        oar_tot_q  <= tile_full ? {rn_n, 5'd0} : {1'b0, tile_beats};
+        if (o_st == O_INIT)            oar_tbase <= w_ptr;
+        else if (o_next_pass)          oar_tbase <= oar_tbase + {13'd0, accum, 7'd0};
         if (o_pass_start) begin
             rx_chan <= 12'd0;
             rx_word <= 8'd0;
@@ -1883,7 +1954,7 @@ module npu_fc #(
                 rx_word <= 8'd0;
                 rx_chan <= rx_chan + 12'd1;
                 if (rx_grp_done) begin
-                    grp_vmask[rx_chan[3:2]] <= (rx_chan[1:0] == 2'd0) ? 4'b0001
+                    grp_vmask[rx_chan[4:2]] <= (rx_chan[1:0] == 2'd0) ? 4'b0001
                                              : (rx_chan[1:0] == 2'd1) ? 4'b0011
                                              : (rx_chan[1:0] == 2'd2) ? 4'b0111
                                              :                          4'b1111;
@@ -1900,7 +1971,7 @@ module npu_fc #(
         om6_k <= om5_k;
         if (od_issue) begin
             od_k_r  <= dk[8:0];
-            od_oc_r <= oc_off + dk;
+            od_oc_r <= dr_off + dk;
         end
     end
 
@@ -1921,7 +1992,7 @@ module npu_fc #(
             p4_cap  <= p3_v && p3_last;
             p5_cap  <= p4_cap;
             p6_cap  <= p5_cap;
-            x_en_m  <= (state != S_OUTER) || (o_st == O_XLAT1);
+            x_en_m  <= (state != S_OUTER) || om_xlat_go;
             p1_x_en <= x_en_m;
         end
     end
@@ -1947,8 +2018,8 @@ module npu_fc #(
         p0_ge4 <= (w_n >= 3'd4);
         if (state == S_OUTER) begin
             if (om_xlat_go)    p0_d <= rd_grp_idx[8:0];
-            else if (om4_v)    p0_d <= acc_base + om4_k[8:0];
-            else if (od3_v)    p0_d <= acc_base + od_k_r;
+            else if (om4_v)    p0_d <= {1'b1, acc_hi, om4_k[6:0]};
+            else if (od3_v)    p0_d <= {1'b1, dr_hi, od_k_r[6:0]};
         end else begin
             p0_d <= wd[10:2] + x_base;
         end
@@ -1996,7 +2067,7 @@ module npu_fc #(
     reg         lntail_dsp_r;
     reg         f_outer_r;
     always @(posedge clk) begin
-        lntail_dsp_r <= lntail;
+        lntail_dsp_r <= lntail_c || add4_c;
         f_outer_r    <= f_outer;
     end
     wire signed [24:0] sh_a0 [0:9], sh_a1 [0:9], sh_a2 [0:9], sh_a3 [0:9];
@@ -2090,7 +2161,8 @@ module npu_fc #(
     // X store 的列總和，以及 W_OFF 乘以選中的那個
     (* ram_style = "distributed" *) reg [18:0] sx_mem [0:127];
     reg  signed [18:0] sx1, sx1_b;
-    (* use_dsp = "no" *) reg signed [27:0] wsx2, wsx2_b;
+    (* use_dsp = "yes" *) reg signed [27:0] wsx2;
+    (* use_dsp = "no" *)  reg signed [27:0] wsx2_b;
     integer gk;
     always @(posedge clk) begin
         for (gk = 0; gk < 16; gk = gk + 1) begin
@@ -2150,12 +2222,21 @@ module npu_fc #(
     // 全部共用一個寫入埠：來源是 CPU（VEC 指令），或在從記憶體載入
     // 期間來自讀取 FIFO。打一拍再寫入各表（100 MHz：切斷 beat_fire -> 全晶片 WEBWE）。
     reg  [3:0]  vl_sel_r;
-    reg  [9:0]  vl_idx;
+    reg  [10:0] vl_idx;
     wire        vl_fire   = (state == S_VLOAD) && rf_valid;
+    wire [3:0]  vl_sel_15 = (vl_idx[10:9] == 2'b00)  ? 4'd8
+                          : (vl_idx[10:8] == 3'b010) ? 4'd9
+                          : (vl_idx[10:8] == 3'b011) ? 4'd2
+                          : (vl_idx[10:8] == 3'b100) ? 4'd3
+                          : (!vl_idx[7])             ? 4'd4 : 4'd1;
+    wire [3:0]  vl_sel_m  = (vl_sel_r == 4'd13) ? (vl_idx[7] ? 4'd6 : 4'd4)
+                          : (vl_sel_r == 4'd14) ? (vl_idx[8] ? 4'd3 : 4'd2)
+                          : (vl_sel_r == 4'd15) ? vl_sel_15
+                          : vl_sel_r;
     wire        vw_we_d   = vec_we || vl_fire;
-    wire [3:0]  vw_sel_d  = vl_fire ? vl_sel_r : vec_sel;
-    wire [9:0]  vw_idx_d  = vl_fire ? vl_idx   : vec_idx;
-    wire [31:0] vw_data_d = vl_fire ? rf_data  : vec_data;
+    wire [3:0]  vw_sel_d  = vl_fire ? vl_sel_m    : vec_sel;
+    wire [9:0]  vw_idx_d  = vl_fire ? vl_idx[9:0] : vec_idx;
+    wire [31:0] vw_data_d = vl_fire ? rf_data     : vec_data;
     reg         vw_we;
     reg  [3:0]  vw_sel;
     (* max_fanout = 64 *) reg [9:0] vw_idx;
@@ -2169,10 +2250,10 @@ module npu_fc #(
         vw_idx  <= vw_idx_d;
         vw_data <= vw_data_d;
         if (state == S_IDLE) begin
-            vl_idx   <= 10'd0;
+            vl_idx   <= 11'd0;
             vl_sel_r <= vl_sel;
         end else if (vl_fire) begin
-            vl_idx <= vl_idx + 10'd1;
+            vl_idx <= vl_idx + 11'd1;
         end
     end
 
@@ -2183,7 +2264,7 @@ module npu_fc #(
         if (vw_we && vw_sel == 4'd5) rshiftm[vw_idx[6:0]] <= vw_data[4:0];
         if (vw_we && vw_sel == 4'd6) postlut[vw_idx[5:0]] <= vw_data;
         if (vw_we && vw_sel == 4'd7) rowvec2[vw_idx[4:0]] <= vw_data;
-        if (vw_we && vw_sel == 4'd10) begin
+        if (WCOMP_EN && vw_we && vw_sel == 4'd10) begin
             if (vw_idx[9:6] == 4'd0) begin
                 wc_sym0[vw_idx[5:0]] <= vw_data;
                 wc_sym1[vw_idx[5:0]] <= vw_data;
@@ -2251,9 +2332,19 @@ module npu_fc #(
         end
     end
 `endif
-    wire [8:0] oc_last    = f_tbl ? 9'd254
+    wire [8:0] oc_last_w  = f_tbl ? 9'd254
                           : f_4x  ? outc_m1[8:0] - 9'd3
                           : f_2x  ? outc_m1[8:0] - 9'd1 : outc_m1[8:0];  // lane 1 的最後一個 column
+    reg  [8:0] oc_last;                                  // 工作期間不變（120 MHz：先存起來）
+    always @(posedge clk) oc_last <= oc_last_w;
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && (e_take || q7_v) && (oc_last !== oc_last_w)) begin
+            $display("npu_fc: oc_last changed during a job at %0t", $time);
+            $fatal;
+        end
+    end
+`endif
     wire       e_row_last = (ec == oc_last);
     wire       e_last     = e_row_last && ({1'b0, er} + 8'd1 == rows);
     reg signed [31:0] rs_acc;
@@ -2280,7 +2371,7 @@ module npu_fc #(
             end else begin
                 ec <= ec + (f_4x ? 9'd4 : f_2x ? 9'd2 : 9'd1);
             end
-            if (op_mode == OP_ROWSUM) begin
+            if (ROWSUM_EN && op_mode == OP_ROWSUM) begin
                 rs_acc <= e_row_last ? 32'sd0 : rs_next;
             end
         end
@@ -2294,6 +2385,8 @@ module npu_fc #(
     reg [8:0]  e0_c, e1_c, e2_c, e3_c, e4_c, e5_c, e6_c;
     reg [7:0]  e0_s, e1_s, e2_s;                 // 串流 byte
     reg [7:0]  e1_rowb, e2_rowb, e1_colb, e2_colb;
+    reg [7:0]  e1_colb2, e2_colb2, e1_colb3, e2_colb3, e1_colb4, e2_colb4;
+    reg [7:0]  e1_s3, e2_s3, e1_s4, e2_s4;
     reg [7:0]  e3_a, e3_b;
     // softmax 兩趟：Y store byte、列最大值、「該列最後一個元素」
     reg [7:0]  e2_yb, e2_yb2, e2_yb3, e2_yb4, e2_max; // e2_yb2..4：第 2..4 條 lane 的 Y store byte
@@ -2307,7 +2400,7 @@ module npu_fc #(
     reg  [8:0]        cs_ra;                       // colsum 的讀取位址（與 e2_c 同拍）
     reg signed [17:0] cs_e3;
     reg signed [20:0] cs_e4_sum;
-    (* use_dsp = "no" *) reg signed [30:0] cs_e5_prod;
+    (* use_dsp = "yes" *) reg signed [30:0] cs_e5_prod;
     reg signed [31:0] e6_x;
 
     // rev 20 (LN1P)：尾段的 x 來自延遲緩衝，不讀 Y store
@@ -2327,14 +2420,14 @@ module npu_fc #(
                            : (sel_b == SEL_STORE)  ? e2_yb
                            : (sel_b == SEL_ROW)    ? e2_rowb : e2_colb;
     wire signed [17:0] sq_in  = e5_sub[17:0];    // |tab1 - tab2| < 2^17
-    wire signed [35:0] sq_out = sq_in * sq_in;
+    wire signed [35:0] sq_out = SQD_EN ? (sq_in * sq_in) : 36'sd0;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             e0_v <= 1'b0; e1_v <= 1'b0; e2_v <= 1'b0; e3_v <= 1'b0;
             e4_v <= 1'b0; e5_v <= 1'b0; e6_v <= 1'b0;
         end else begin
-            e0_v <= e_take && (op_mode != OP_ROWSUM);
+            e0_v <= e_take && !(ROWSUM_EN && op_mode == OP_ROWSUM);
             e1_v <= e0_v; e2_v <= e1_v;
             e3_v <= lntail ? t_v[31] : e2_v;     // 尾段從 stage 3 加入
             e4_v <= e3_v; e5_v <= e4_v; e6_v <= e5_v;
@@ -2345,11 +2438,15 @@ module npu_fc #(
         e0_rl <= e_row_last;
 
         e1_r <= e0_r;  e1_c <= e0_c;  e1_s <= e0_s;  e1_rl <= e0_rl;
-        e1_rowb <= rowvec_w[8 * e0_r[1:0] +: 8];
-        e1_colb <= colvec_w[8 * e0_c[1:0] +: 8];
+        e1_rowb  <= rowvec_w[8 * e0_r[1:0] +: 8];
+        e1_colb  <= colvec_w[8 * e0_c[1:0] +: 8];
+        e1_colb2 <= colvec_w[8 * {e0_c[1], 1'b1} +: 8];
+        e1_colb3 <= colvec_w[23:16];
+        e1_colb4 <= colvec_w[31:24];
 
         e2_r <= e1_r;  e2_c <= e1_c;  e2_s <= e1_s;
-        e2_rowb <= e1_rowb;  e2_colb <= e1_colb;
+        e2_rowb  <= e1_rowb;   e2_colb  <= e1_colb;
+        e2_colb2 <= e1_colb2;  e2_colb3 <= e1_colb3;  e2_colb4 <= e1_colb4;
         e2_rl <= e1_rl;
         // Y store 只在一個 word 的第一個 column 時讀取（於 e0）；
         // 其餘三個 column 使用這裡保存的 word，讓中間的空檔把讀取埠
@@ -2387,7 +2484,7 @@ module npu_fc #(
         e4_r  <= e3_r;  e4_c <= e3_c;  e4_rl <= e3_rl;
 
         e5_add <= ta_q + tb_q;
-        e5_sub <= ta_q - tb_q;
+        e5_sub <= (SUB_EN || SQD_EN) ? (ta_q - tb_q) : 32'sd0;
         e5_mul <= e4_ma * e4_mb;
         cs_e5_prod <= cs_e4_sum * cs_pterm;
         e5_r   <= e4_r;  e5_c <= e4_c;
@@ -2396,8 +2493,8 @@ module npu_fc #(
         e6_x <= (op_mode == OP_CSREQ)  ? {cs_e5_prod[30], cs_e5_prod}
               : (op_mode == OP_SMOUT)  ? e5_tb
               : (op_mode == OP_ADD || lntail) ? e5_add
-              : (op_mode == OP_SUB)    ? e5_sub
-              : (op_mode == OP_SQDIFF) ? sq_out[31:0]
+              : (SUB_EN && op_mode == OP_SUB) ? e5_sub
+              : (SQD_EN && op_mode == OP_SQDIFF) ? sq_out[31:0]
               : {{12{e5_mul[19]}}, e5_mul};
         e6_r <= e5_r;  e6_c <= e5_c;
     end
@@ -2433,7 +2530,7 @@ module npu_fc #(
         cw3_t21 <= colw3[t20_c[8:2]];
         t22_b   <= (t21_c_lo == 2'd0) ? cw0_t21 : (t21_c_lo == 2'd1) ? cw1_t21
                  : (t21_c_lo == 2'd2) ? cw2_t21 : cw3_t21;
-        tab3_q  <= tab3[lntail ? t21_m : mn_idx];
+        tab3_q  <= tab3[lntail ? t21_m : f_ew_gather ? eg_row : mn_idx];
 
         t1_r    <= f_ln1p ? (e0_r[0] ? ln_r1 : ln_r0) : rowvec_t[8 * e0_r[1:0] +: 8];
         t1_mean <= rowvec2_t[8 * e0_r[1:0] +: 8];
@@ -2494,7 +2591,13 @@ module npu_fc #(
     reg  signed [31:0] ta2_q, tb2_q, e5_add2, e5_sub2, e6_x2;
     wire signed [7:0]  y2_q7;
     wire signed [17:0] sq2_in  = e5_sub2[17:0];
-    wire signed [35:0] sq2_out = sq2_in * sq2_in;
+    wire signed [35:0] sq2_out = SQD_EN ? (sq2_in * sq2_in) : 36'sd0;
+    wire [7:0]  sel_a_byte2 = (sel_a == SEL_STREAM) ? e2_s2
+                            : (sel_a == SEL_STORE)  ? e2_yb2
+                            : (SQD_EN && sel_a == SEL_ROW) ? e2_rowb : e2_colb2;
+    wire [7:0]  sel_b_byte2 = (sel_b == SEL_STREAM) ? e2_s2
+                            : (sel_b == SEL_STORE)  ? e2_yb2
+                            : (SQD_EN && sel_b == SEL_ROW) ? e2_rowb : e2_colb2;
     wire [31:0] post_word2 = postlut[y2_q7[7:2]];
     wire [7:0]  post_byte2 = post_word2[8 * y2_q7[1:0] +: 8];
     (* use_dsp = "no", dont_touch = "true" *) wire signed [31:0] s2_part_b =
@@ -2521,17 +2624,13 @@ module npu_fc #(
         e0_s2 <= hold[15:8];                         // 與 e0_s 同時取的第二個 byte
         e1_s2 <= e0_s2;
         e2_s2 <= e1_s2;
-        e3_a2 <= lntail ? t31_a2 : f_resadd ? q8_y2
-               : (sel_a == SEL_STREAM) ? e2_s2
-               : (sel_a == SEL_STORE) ? e2_yb2 : sel_a_byte;   // ROW 運算元兩條 lane 相同
-        e3_b2 <= lntail ? t31_d2 : f_resadd ? ra_res2
-               : (sel_b == SEL_STREAM) ? e2_s2
-               : (sel_b == SEL_STORE) ? e2_yb2 : sel_b_byte;
+        e3_a2 <= lntail ? t31_a2 : f_resadd ? q8_y2 : sel_a_byte2;
+        e3_b2 <= lntail ? t31_d2 : f_resadd ? ra_res2 : sel_b_byte2;
         ta2_q <= tab1b[e3_a2];
         tb2_q <= tab2b[e3_b2];
         e5_add2 <= ta2_q + tb2_q;
-        e5_sub2 <= ta2_q - tb2_q;
-        e6_x2 <= lntail ? e5_add2 : sq2_out[31:0];
+        e5_sub2 <= SQD_EN ? (ta2_q - tb2_q) : 32'sd0;
+        e6_x2 <= (!SQD_EN || lntail || op_mode == OP_ADD) ? e5_add2 : sq2_out[31:0];
         q8_y2 <= (f_postlut && !ew_mode) ? post_byte2 : y2_q7;   // u_rq5 輸出在 q7，再存一拍對齊 q8
     end
     // Pair 8 (後半): u_rq1b；Pair 9: u_rq2b + u_rq3b（借用閒置 MAC DSP）
@@ -2600,6 +2699,15 @@ module npu_fc #(
     wire signed [7:0]  t2_x3_in = f_ln_ysrc ? $signed(e2_yb3) : t2_x3_s;
     wire signed [7:0]  t2_x4_in = f_ln_ysrc ? $signed(e2_yb4) : t2_x4_s;
 
+    wire [7:0]  sel_a_byte3 = (sel_a == SEL_STREAM) ? e2_s3
+                            : (sel_a == SEL_STORE)  ? e2_yb3 : e2_colb3;
+    wire [7:0]  sel_b_byte3 = (sel_b == SEL_STREAM) ? e2_s3
+                            : (sel_b == SEL_STORE)  ? e2_yb3 : e2_colb3;
+    wire [7:0]  sel_a_byte4 = (sel_a == SEL_STREAM) ? e2_s4
+                            : (sel_a == SEL_STORE)  ? e2_yb4 : e2_colb4;
+    wire [7:0]  sel_b_byte4 = (sel_b == SEL_STREAM) ? e2_s4
+                            : (sel_b == SEL_STORE)  ? e2_yb4 : e2_colb4;
+
     always @(posedge clk) begin
         if (vw_we && vw_sel == 4'd9) begin
             tab3c[vw_idx[7:0]] <= vw_data;
@@ -2615,6 +2723,10 @@ module npu_fc #(
         end
         e0_s3    <= hold[23:16];
         e0_s4    <= hold[31:24];
+        e1_s3    <= e0_s3;
+        e2_s3    <= e1_s3;
+        e1_s4    <= e0_s4;
+        e2_s4    <= e1_s4;
         t22_b3   <= cw2_t21;
         t22_b4   <= cw3_t21;
         t1_g3    <= colvec_t[23:16];
@@ -2645,10 +2757,10 @@ module npu_fc #(
         t23_diff3 <= $signed(t22_b3) - $signed(tab3_q3);
         t23_diff4 <= $signed(t22_b4) - $signed(tab3_q4);
 
-        e3_a3   <= t31_a3;
-        e3_b3   <= t31_d3;
-        e3_a4   <= t31_a4;
-        e3_b4   <= t31_d4;
+        e3_a3   <= lntail ? t31_a3 : sel_a_byte3;
+        e3_b3   <= lntail ? t31_d3 : sel_b_byte3;
+        e3_a4   <= lntail ? t31_a4 : sel_a_byte4;
+        e3_b4   <= lntail ? t31_d4 : sel_b_byte4;
         ta3_q   <= tab1c[e3_a3];
         tb3_q   <= tab2c[e3_b3];
         ta4_q   <= tab1d[e3_a4];
@@ -2775,15 +2887,32 @@ module npu_fc #(
     wire signed [17:0] y2_sx   = f_2x_q ? {{10{q8_y2[7]}}, q8_y2} : 18'sd0;   // lane 2
     wire signed [17:0] y34_sx  = f_4x_q ? ({{10{q8_y3[7]}}, q8_y3} + {{10{q8_y4[7]}}, q8_y4}) : 18'sd0;
     wire signed [17:0] rw_step = (q8_sx + y2_sx) + y34_sx;
-    wire signed [17:0] rw_next = q8_oc_z ? rw_step : (rw_acc + rw_step);
+    // 一拍的四個元素先加好存起來，下一拍才累加（125 MHz）
+    reg  signed [17:0] rw_step_q;
+    reg         rw_z_q, rw_en, rw_last;
+    reg  [6:0]  rw_t_q;
+    wire signed [17:0] rw_next = rw_z_q ? rw_step_q : (rw_acc + rw_step_q);
     // SMOUT：同樣的總和，針對它寫進 X store 的那一列。
-    wire        rw_en = q8_v && ew_mode && (!sm_mode || sm_out);
-    wire        rw_last = rw_en && q8_oc_l;
+    wire        rw_en_c = q8_v && ew_mode && (!sm_mode || sm_out);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rw_en   <= 1'b0;
+            rw_last <= 1'b0;
+        end else begin
+            rw_en   <= rw_en_c;
+            rw_last <= rw_en_c && q8_oc_l;
+        end
+    end
+    always @(posedge clk) begin
+        rw_step_q <= rw_step;
+        rw_z_q    <= q8_oc_z;
+        rw_t_q    <= q8_t;
+    end
     wire        rw_wr = rw_last && !sm_out && !f_tbl;
     always @(posedge clk) begin
         if (rw_en) rw_acc <= rw_next;
         if (xs_v && xs_last)          sx_mem[xs_t] <= xs_next;
-        else if (rw_last && sm_out)   sx_mem[q8_t] <= {rw_next[17], rw_next};
+        else if (rw_last && sm_out)   sx_mem[rw_t_q] <= {rw_next[17], rw_next};
         else if (cp1_v && smdeg)      sx_mem[cp1_t] <= dg_ent[26:8];
     end
 `ifndef SYNTHESIS
@@ -2824,52 +2953,76 @@ module npu_fc #(
     // ------------------------------------------------------------------
     // OP_MEAN：out[r] = （<= rsum[r] 的門檻個數）- 128，r < rows，
     // 255 個非遞減的門檻存在 tab3（索引 255 永遠不會被讀）。
-    // 每列做八步二分搜尋。tab3 是同步讀取，所以一步要兩個 cycle
-    // （給位址、比較）；兩個搜尋（context 0 與 1，各負責一列）輪流進行：
-    // 每個 cycle 由 context mn_a 對 tab3 給位址，context !mn_a 則比較它
-    // 前一個 cycle 要的那個 word。每列約 8 個 cycle。空閒的 context，
+    // 每列做八步二分搜尋。tab3 是同步讀取，輸出再存一拍，所以一步要三個
+    // cycle（給位址、讀出、比較）；三個搜尋（各負責一列）輪流進行：
+    // 每個 cycle 由 context mn_a 對 tab3 給位址，context mn_c 則比較它
+    // 前兩個 cycle 要的那個 word。每列約 8 個 cycle。空閒的 context，
     // 或剛做完一列的 context，會在它的比較時段取下一列（列總和只有
     // 一個讀取埠：每個 cycle 只能載入一個）。結果 byte 放到 Y store 的
     // 第 127 列，之後在 Y_PTR 以 ceil(rows / 4) 個 word 寫回。
     // ------------------------------------------------------------------
-    reg         mn_a;                 // 這個 cycle 對 tab3 給位址的 context
-    reg  [1:0]  mn_busy;
+    // 120 MHz：tab3 的輸出再存一拍 (mn_tab)，一步變三個 cycle，所以改成三個 context
+    reg  [1:0]  mn_a;                 // 這個 cycle 對 tab3 給位址的 context
+    reg  [2:0]  mn_busy;
+    reg  signed [31:0] mn_tab;
+    always @(posedge clk) mn_tab <= tab3_q;
     reg  [6:0]  mn_r;                 // 下一個要開始的列
-    reg  [6:0]  mn_row [0:1];
-    reg  [7:0]  mn_pos [0:1];
-    reg  [2:0]  mn_bit [0:1];
-    reg signed [31:0] mn_sum [0:1];
+    reg  [6:0]  mn_row [0:2];
+    reg  [7:0]  mn_pos [0:2];
+    reg  [2:0]  mn_bit [0:2];
+    reg signed [31:0] mn_sum [0:2];
     reg         mn_we;
     reg  [6:0]  mn_wr;
     reg  [7:0]  mn_byte;
     reg         mn_done;
-    wire        mn_c    = !mn_a;      // 這個 cycle 做比較的 context
-    wire [7:0]  mn_idx  = mn_pos[mn_a] + (8'd1 << mn_bit[mn_a]) - 8'd1;
+    wire [1:0]  mn_c    = (mn_a == 2'd2) ? 2'd0 : mn_a + 2'd1;  // 這個 cycle 做比較的 context
+    // 二分搜尋由高位往低位決定：mn_pos 只有比 mn_bit 高的 bit 可能是 1，
+    // 所以 pos + step = pos | step、pos + step - 1 = pos | (step - 1)，不需要進位鏈
+    wire [7:0]  mn_idx  = mn_pos[mn_a] | ((8'd1 << mn_bit[mn_a]) - 8'd1);
     wire [7:0]  mn_cstep = 8'd1 << mn_bit[mn_c];
-    wire        mn_le   = ($signed(tab3_q) <= mn_sum[mn_c]);
-    wire [7:0]  mn_next = mn_pos[mn_c] + (mn_le ? mn_cstep : 8'd0);
+    wire        mn_le   = (mn_tab <= mn_sum[mn_c]);
+    wire [7:0]  mn_next = mn_pos[mn_c] | (mn_le ? mn_cstep : 8'd0);
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (state == S_MEAN && mn_busy[mn_c] && (mn_pos[mn_c] & (mn_cstep | (mn_cstep - 8'd1))) != 8'd0) begin
+            $display("npu_fc: MEAN search position %02x overlaps bit %0d", mn_pos[mn_c], mn_bit[mn_c]);
+            $fatal;
+        end
+    end
+`endif
     wire        mn_more = ({1'b0, mn_r} < rows);
     wire        mn_last = mn_busy[mn_c] && (mn_bit[mn_c] == 3'd0);
     wire        mn_load = mn_more && (!mn_busy[mn_c] || mn_last);
     // rsum is written one cycle late, from registers (100 MHz); a read of the
     // row being written gets the value on its way in (the residual ADD of a
     // one-row job adds to the same row every cycle).
-    wire [5:0]  rsum_ra_idx = (state == S_MEAN) ? mn_r[6:1] : ra_t[6:1];
+    // 讀取位址看工作種類（start 前就固定），不看 state（115 MHz）
+    (* keep = "true" *) reg rs_mean;
+    always @(posedge clk) rs_mean <= (op_mode == OP_MEAN);
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && ((state == S_MEAN && !rs_mean) || (ra_we && rs_mean))) begin
+            $display("npu_fc: rs_mean %b does not fit state %0d at %0t", rs_mean, state, $time);
+            $fatal;
+        end
+    end
+`endif
+    wire [5:0]  rsum_ra_idx = rs_mean ? mn_r[6:1] : ra_t[6:1];
     wire [31:0] rsum_ev_rd  = (rsum_ev_we_q && rsum_ev_wa_q == rsum_ra_idx) ? rsum_ev_wd_q : rsum_ev[rsum_ra_idx];
     wire [31:0] rsum_od_rd  = (rsum_od_we_q && rsum_od_wa_q == rsum_ra_idx) ? rsum_od_wd_q : rsum_od[rsum_ra_idx];
-    wire [31:0] rsum_rd     = ((state == S_MEAN) ? mn_r[0] : ra_t[0]) ? rsum_od_rd : rsum_ev_rd;
+    wire [31:0] rsum_rd     = (rs_mean ? mn_r[0] : ra_t[0]) ? rsum_od_rd : rsum_ev_rd;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            mn_a    <= 1'b0;
-            mn_busy <= 2'b00;
+            mn_a    <= 2'd0;
+            mn_busy <= 3'b000;
             mn_we   <= 1'b0;
             mn_done <= 1'b0;
         end else begin
             mn_we   <= 1'b0;
             mn_done <= 1'b0;
             if (state != S_MEAN) begin
-                mn_a    <= 1'b1;      // 第一個 cycle：context 0 做比較（載入）
-                mn_busy <= 2'b00;
+                mn_a    <= 2'd2;      // 第一個 cycle：context 0 做比較（載入）
+                mn_busy <= 3'b000;
                 mn_r    <= 7'd0;
             end else begin
                 mn_a <= mn_c;
@@ -2892,7 +3045,7 @@ module npu_fc #(
                     mn_r <= mn_r + 7'd1;
                 end
                 // 每一列都已開始並完成，結果 byte 也已存好
-                if (!mn_more && mn_busy == 2'b00 && !mn_we)
+                if (!mn_more && mn_busy == 3'b000 && !mn_we)
                     mn_done <= !mn_done;
             end
         end
@@ -2921,7 +3074,10 @@ module npu_fc #(
     reg  [6:0]  lt_wa_q;
     reg  [31:0] lt_wd_q;
     reg  [6:0]  tp_idx;
-    reg         ls_busy, ls_ph, ls_par;
+    reg         ls_busy, ls_par;
+    reg  [1:0]  ls_ph;                   // 0：給位址，1：讀出，2：比較（125 MHz：輸出多存一拍）
+    reg  [25:0] ls_ent;                  // dg_ent 存一拍
+    always @(posedge clk) ls_ent <= dg_ent[25:0];
     reg  [2:0]  ls_bit;
     reg  [6:0]  ls_pos;
     reg  [7:0]  ls_val;
@@ -3067,7 +3223,7 @@ module npu_fc #(
     // beat_ready chain, a false path that was 11 levels deep at 105 MHz.)
     wire        lt_fire   = rf_valid && lt_ok && f_ln1p && (state == S_EW);
     wire [7:0]  lt_w_row_n = (lt_fire && lt_k == 6'd63) ? lt_w_row + 8'd1 : lt_w_row;
-    wire        ls_le     = ($signed(dg_ent[17:0]) <= ls_sum);
+    wire        ls_le     = ($signed(ls_ent[17:0]) <= ls_sum);
     wire [7:0]  er_p1     = {1'b0, er_q} + 8'd1;
     wire        ln_room_n = !f_ln1p ||
                             ((e_take && e_row_last) ? (er_p1 < ln_r_rows)
@@ -3091,7 +3247,7 @@ module npu_fc #(
             lt_we_q  <= lt_fire;
             ln_room  <= ln_room_n;
             if (rs_1_tp && f_ln1p)                       ls_busy <= 1'b1;
-            else if (ls_busy && ls_ph && ls_bit == 3'd0) ls_busy <= 1'b0;
+            else if (ls_busy && ls_ph[1] && ls_bit == 3'd0) ls_busy <= 1'b0;
         end
     end
     always @(posedge clk) begin
@@ -3115,17 +3271,17 @@ module npu_fc #(
                 ls_bit <= 3'd6;
                 ls_val <= cs_pterm[7:0];
                 ls_par <= tp_s_row[0];
-                ls_ph  <= 1'b0;
+                ls_ph  <= 2'd0;
             end else if (ls_busy) begin
-                ls_ph <= !ls_ph;
-                if (ls_ph) begin              // dg_ent = rmult[ls_idx]
+                ls_ph <= ls_ph[1] ? 2'd0 : ls_ph + 2'd1;
+                if (ls_ph[1]) begin           // ls_ent = rmult[ls_idx]
                     if (ls_le) begin
                         ls_pos <= ls_idx + 7'd1;
-                        ls_val <= dg_ent[25:18];
+                        ls_val <= ls_ent[25:18];
                     end
                     if (ls_bit == 3'd0) begin
-                        if (ls_par) ln_r1 <= ls_le ? dg_ent[25:18] : ls_val;
-                        else        ln_r0 <= ls_le ? dg_ent[25:18] : ls_val;
+                        if (ls_par) ln_r1 <= ls_le ? ls_ent[25:18] : ls_val;
+                        else        ln_r0 <= ls_le ? ls_ent[25:18] : ls_val;
                         ln_r_rows <= ln_r_rows + 8'd1;
                     end else begin
                         ls_bit <= ls_bit - 3'd1;
@@ -3135,6 +3291,29 @@ module npu_fc #(
         end
         lt_wa_q <= {lt_w_row[0], lt_k};
         lt_wd_q <= rf_data;
+        if (state == S_EW && f_ew_gather && eg_ph && (r_state == R_IDLE) && !eg_rd_go && !rd_go) begin
+            eg_base <= tab3_q;
+        end
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            eg_rd_go <= 1'b0;
+            eg_ph    <= 1'b0;
+            eg_row   <= 8'd0;
+        end else if (state != S_EW || !f_ew_gather) begin
+            eg_rd_go <= 1'b0;
+            eg_ph    <= 1'b0;
+            eg_row   <= 8'd0;
+        end else begin
+            eg_rd_go <= 1'b0;
+            if (!eg_ph) begin
+                if (eg_row < rows) eg_ph <= 1'b1;
+            end else if ((r_state == R_IDLE) && !eg_rd_go && !rd_go) begin
+                eg_rd_go <= 1'b1;
+                eg_row   <= eg_row + 8'd1;
+                eg_ph    <= 1'b0;
+            end
+        end
     end
 `ifndef SYNTHESIS
     // LN1P 的不變量：xdly 的每一格寫入前，前一筆一定已被尾段讀走；尾段只讀
@@ -3199,32 +3378,69 @@ module npu_fc #(
         end
     end
 `endif
-    wire        rs_1_rw = e_take && (op_mode == OP_ROWSUM) && e_row_last;
+    wire        rs_1_rw = ROWSUM_EN && e_take && (op_mode == OP_ROWSUM) && e_row_last;
     wire        rs_1_sm = e4_v && (op_mode == OP_SMSUM) && e4_rl;
     // (LN1P：掃描的列總和只給 r 的搜尋用；rsum 留給尾段寫 y 的列總和)
     wire        rs_1_tw = rs_1_tp && !f_ln1p;
     wire        rs_1_v  = rs_1_tw || rs_1_rw || rs_1_sm || rw_wr;
     wire [6:0]  rs_1_r  = rs_1_tw ? tp_s_row
                         : rs_1_rw ? (er + ew_rbase)
-                        : rs_1_sm ? e4_r : q8_t;
+                        : rs_1_sm ? e4_r : rw_t_q;
     wire [31:0] rs_1_d  = rs_1_tw ? tp_next
                         : rs_1_rw ? rs_next
                         : rs_1_sm ? sm_next : {{14{rw_next[17]}}, rw_next};
-    wire [31:0] ra_ev_d = ((ra_oc == 9'd0) ? 32'd0 : rsum_ev_rd) + {{24{t31_d[7]}}, t31_d};
-    wire [31:0] ra_od_d = ((ra_oc == 9'd0) ? 32'd0 : (f_fc2 ? rsum_od_rd : rsum_rd)) +
-                          (f_fc2 ? {{24{t31_d2[7]}}, t31_d2} : {{24{t31_d[7]}}, t31_d});
+    // f_resadd 的列總和（115 MHz）：讀出、存一拍、再相加。同一列的下一次更新
+    // 至少隔七個 cycle（一個通道的輸出間隔），所以不需要 bypass。
+    reg               rs_q_v;
+    reg        [6:0]  rs_q_r;
+    reg        [31:0] rs_q_d;
+    reg               rp_ev_we, rp_od_we;
+    reg        [5:0]  rp_wa;
+    reg        [31:0] rp_ev_b, rp_od_b;
+    reg signed [7:0]  rp_ev_a, rp_od_a;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rp_ev_we <= 1'b0;
+            rp_od_we <= 1'b0;
+        end else begin
+            rp_ev_we <= ra_we && (f_fc2 || !ra_t[0]);
+            rp_od_we <= ra_we && (f_fc2 ? ra_has_odd : ra_t[0]);
+        end
+    end
+    always @(posedge clk) begin
+        rp_wa   <= ra_t[6:1];
+        rp_ev_b <= (ra_oc == 9'd0) ? 32'd0 : rsum_ev_rd;
+        rp_od_b <= (ra_oc == 9'd0) ? 32'd0 : rsum_od_rd;
+        rp_ev_a <= t31_d;
+        rp_od_a <= f_fc2 ? t31_d2 : t31_d;
+    end
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && ((ra_we && (rp_ev_we || rp_od_we) && rp_wa == ra_t[6:1] && (f_fc2 || rp_ev_we == !ra_t[0])) ||
+                      (rs_q_v && (rp_ev_we || rp_od_we)))) begin
+            $display("npu_fc: row sum %0d updated again too early at %0t", ra_t, $time);
+            $fatal;
+        end
+    end
+`endif
+    wire [31:0] ra_ev_d = rp_ev_b + {{24{rp_ev_a[7]}}, rp_ev_a};
+    wire [31:0] ra_od_d = rp_od_b + {{24{rp_od_a[7]}}, rp_od_a};
     always @(posedge clk) begin
         if (e_start) begin
             sm_acc <= 32'sd0;
         end else if (e4_v && op_mode == OP_SMSUM) begin
             sm_acc <= e4_rl ? 32'sd0 : sm_next;
         end
-        rsum_ev_we_q <= rs_1_v ? !rs_1_r[0] : (ra_we && (f_fc2 || !ra_t[0]));
-        rsum_od_we_q <= rs_1_v ?  rs_1_r[0] : (ra_we && (f_fc2 ? ra_has_odd : ra_t[0]));
-        rsum_ev_wa_q <= rs_1_v ? rs_1_r[6:1] : ra_t[6:1];
-        rsum_od_wa_q <= rs_1_v ? rs_1_r[6:1] : ra_t[6:1];
-        rsum_ev_wd_q <= rs_1_v ? rs_1_d : ra_ev_d;
-        rsum_od_wd_q <= rs_1_v ? rs_1_d : ra_od_d;
+        // rs_1_* 再存一拍（125 MHz）；讀 rsum 的都在這個工作排空之後
+        rs_q_v <= rs_1_v;
+        rs_q_r <= rs_1_r;
+        rs_q_d <= rs_1_d;
+        rsum_ev_we_q <= rs_q_v ? !rs_q_r[0] : rp_ev_we;
+        rsum_od_we_q <= rs_q_v ?  rs_q_r[0] : rp_od_we;
+        rsum_ev_wa_q <= rs_q_v ? rs_q_r[6:1] : rp_wa;
+        rsum_od_wa_q <= rs_q_v ? rs_q_r[6:1] : rp_wa;
+        rsum_ev_wd_q <= rs_q_v ? rs_q_d : ra_ev_d;
+        rsum_od_wd_q <= rs_q_v ? rs_q_d : ra_od_d;
         if (rsum_ev_we_q) rsum_ev[rsum_ev_wa_q] <= rsum_ev_wd_q;
         if (rsum_od_we_q) rsum_od[rsum_od_wa_q] <= rsum_od_wd_q;
     end
@@ -3336,9 +3552,9 @@ module npu_fc #(
 
             if (p6_cap) begin
                 cap_oc   <= (state == S_OUTER) ? od_oc_r : oc_cnt;
-                cap_sw   <= (state == S_OUTER) ? ((act_cnt == 12'd0) ? 21'sd0 : w_acc_q) : sum_w;
-                cap_swo  <= (state == S_OUTER) ? ((act_cnt == 12'd0) ? 21'sd0 : w_acc_q) : sum_wo;
-                cap_bias <= bias_q;                // 剛結束那一列的 bias
+                cap_sw   <= (state == S_OUTER) ? ((act_cnt == 12'd0) ? 21'sd0 : od_sw) : sum_w;
+                cap_swo  <= (state == S_OUTER) ? ((act_cnt == 12'd0) ? 21'sd0 : od_sw) : sum_wo;
+                cap_bias <= no_bias ? 32'sd0 : bias_q; // 剛結束那一列的 bias（b_ptr==0 則略過載入直接為 0）
                 if (state != S_OUTER) oc_cnt <= oc_cnt + 10'd1;
                 ser_active <= 1'b1;                // 下個 cycle 選取 token 0
                 ser_t      <= 8'd0;
@@ -3665,18 +3881,31 @@ module npu_fc #(
     reg  [6:0]  y_hcol;
     reg  [14:0] y_need;
     reg         y_av;
-    reg  [1:0]  y_wait;
-    wire        y_hlast = ({1'b0, y_hcol} + y_stride[9:2] == outc[9:2]);
+    reg  [2:0]  y_wait;
+    reg  [8:0]  y_beats_q;            // y_beats_n，存一拍（見 y_calc2）
+    // y_hcol / y_row 只在 Y_IDLE、Y_RESP 改變，到下一次 Y_RESP 至少隔四個
+    // cycle（Y_ROW、Y_CALC、Y_AW、Y_SEND），所以比較結果可以先存一拍（115 MHz）
+    reg         y_hlast, y_rlast;
     always @(posedge clk) begin
-        y_need <= {1'b0, y_k} + {6'd0, y_beats_n};
-        y_av   <= (flat_n[16:2] >= y_need);
-        y_wait <= (y_state != Y_CALC) ? 2'd0 : (y_wait == 2'd3) ? 2'd3 : y_wait + 2'd1;
+        y_hlast <= ({1'b0, y_hcol} + y_stride[9:2] == outc[9:2]);
+        y_rlast <= (y_row + 8'd1 == rows);
     end
-    wire        y_go_ok = !(f_fcov && !f_fcsp) || (y_av && y_wait == 2'd3);
+    always @(posedge clk) begin
+        y_need <= {1'b0, y_k} + {6'd0, y_beats_q};
+        y_av   <= (flat_n[16:2] >= y_need);
+        y_wait <= (y_state != Y_CALC) ? 3'd0 : (y_wait == 3'd4) ? 3'd4 : y_wait + 3'd1;
+    end
+    wire        y_go_ok = !(f_fcov && !f_fcsp) || (y_av && y_wait == 3'd4);
 
     wire [10:0] y_to_4k   = 11'd1024 - {1'b0, y_addr[11:2]};
     wire [10:0] y_cap     = (y_to_4k > 11'd256) ? 11'd256 : y_to_4k;
     wire [8:0]  y_beats_n = (y_left < {4'd0, y_cap}) ? y_left[8:0] : y_cap[8:0];
+    // 125 MHz：burst 長度先存一拍，Y_CALC 因此停兩個 cycle
+    reg         y_calc2;
+    always @(posedge clk) begin
+        y_beats_q <= y_beats_n;
+        y_calc2   <= (y_state == Y_CALC) && !y_calc2;
+    end
     wire [2:0]  y_inflight = yf_cnt + {2'd0, ya_v} + {2'd0, yd_v};
     wire        y_issue   = (y_state == Y_SEND) && (y_iss != 9'd0) &&
                             (y_inflight < 3'd4) && !e_rd_next;
@@ -3760,12 +3989,12 @@ module npu_fc #(
                     y_iss_r <= 7'd0;
                     y_state <= Y_CALC;
                 end
-                Y_CALC: if (y_go_ok) begin
-                    y_beats   <= y_beats_n;
-                    y_iss     <= y_beats_n;
-                    y_sent    <= y_beats_n;
+                Y_CALC: if (y_go_ok && y_calc2) begin
+                    y_beats   <= y_beats_q;
+                    y_iss     <= y_beats_q;
+                    y_sent    <= y_beats_q;
                     m_awaddr  <= y_addr;
-                    m_awlen   <= y_beats_n[7:0] - 8'd1;
+                    m_awlen   <= y_beats_q[7:0] - 8'd1;
                     m_awvalid <= 1'b1;
                     y_state   <= Y_AW;
                 end
@@ -3786,7 +4015,7 @@ module npu_fc #(
                         y_row_addr <= y_addr;
                         y_hcol     <= y_hcol + y_stride[8:2];
                         y_state    <= Y_ROW;
-                    end else if (f_fcsp || f_flat || y_contig || mean_wr || y_row + 8'd1 == rows) begin
+                    end else if (f_fcsp || f_flat || y_contig || mean_wr || y_rlast) begin
                         yw_done <= 1'b1;
                         y_state <= Y_IDLE;
                     end else begin
@@ -3806,7 +4035,8 @@ module npu_fc #(
     reg [4:0] drain;      // 讓 requantize pipeline 排空
     // 與逐元素運算重疊進行的寫回 (FLAGS.wb_overlap)
     wire ov_en = f_wbov && !f_keep_y &&
-                 (op_mode == OP_ADD || op_mode == OP_SUB || op_mode == OP_SQDIFF ||
+                 (op_mode == OP_ADD || (SUB_EN && op_mode == OP_SUB) ||
+                  (SQD_EN && op_mode == OP_SQDIFF) ||
                   op_mode == OP_MUL || lntail);
     // 最後一個元素已存入的列數（逐元素運算）
     always @(posedge clk or negedge rst_n) begin
@@ -3851,10 +4081,28 @@ module npu_fc #(
                     end else if (op_mode == OP_MEAN) begin
                         state    <= S_MEAN;
                     end else if (!ew_mode) begin
-                        rd_base  <= b_ptr;
-                        rd_total <= {10'd0, outc};      // 每個通道一個 32-bit bias
-                        rd_go    <= 1'b1;
-                        state    <= S_BIAS;
+                        if (no_bias) begin
+                            if (start_load_x) begin
+                                rd_base  <= x_ptr;
+                                rd_total <= x_beats;
+                                rd_go    <= 1'b1;
+                                state    <= S_XLOAD;
+                            end else if (f_outer) begin
+                                state    <= S_OUTER;
+                            end else begin
+                                rd_base  <= w_ptr;
+                                rd_total <= w_beats;
+                                rd_go    <= 1'b1;
+                                yw_go    <= f_fcov;
+                                ov_run   <= f_fcov;
+                                state    <= S_WSTREAM;
+                            end
+                        end else begin
+                            rd_base  <= b_ptr;
+                            rd_total <= {10'd0, outc};      // 每個通道一個 32-bit bias
+                            rd_go    <= 1'b1;
+                            state    <= S_BIAS;
+                        end
                     end else if (start_load_x) begin    // 先載入 STORE 運算元
                         rd_base  <= x_ptr;
                         rd_total <= x_beats;
@@ -3863,29 +4111,31 @@ module npu_fc #(
                     end else begin
                         rd_base  <= w_ptr;              // STREAM 運算元（若有的話）
                         rd_total <= w_beats;
-                        rd_go    <= ew_stream;
+                        rd_go    <= ew_stream && !f_ew_gather;
                         e_start  <= 1'b1;
                         yw_go    <= ov_en;
                         ov_run   <= ov_en;
                         state    <= S_EW;
                     end
                 end
-                S_BIAS: if (rd_idle) begin
+                // rd_base / rd_total 每個 cycle 都載入（reader 只在 rd_go 那個
+                // cycle 取值），所以它們的 enable 不必等 rd_idle（115 MHz）
+                S_BIAS: begin
+                  rd_base  <= load_x_r ? x_ptr   : w_ptr;
+                  rd_total <= load_x_r ? x_beats : w_beats;
+                  if (rd_idle) begin
                     if (load_x_r) begin
-                        rd_base  <= x_ptr;
-                        rd_total <= x_beats;
                         rd_go    <= 1'b1;
                         state    <= S_XLOAD;
                     end else if (f_outer) begin
                         state    <= S_OUTER;
                     end else begin
-                        rd_base  <= w_ptr;
-                        rd_total <= w_beats;
                         rd_go    <= 1'b1;
                         yw_go    <= f_fcov;
                         ov_run   <= f_fcov;
                         state    <= S_WSTREAM;
                     end
+                  end
                 end
                 S_OUTER: if (o_all_done && rd_idle) begin
                     drain <= 5'd24;
@@ -3893,13 +4143,14 @@ module npu_fc #(
                 end
                 // reader 停下時最後一個 beat 還在拆解中，
                 // 所以要等序列化器（以及寫入 pipeline）清空。
-                S_XLOAD: if (rd_idle && !bs_valid && !xw_en) begin
-                    rd_base  <= w_ptr;
-                    rd_total <= w_beats;
+                S_XLOAD: begin
+                  rd_base  <= w_ptr;
+                  rd_total <= w_beats;
+                  if (rd_idle && !bs_valid && !xw_en) begin
                     if (op_mode == OP_YLOAD) begin      // 只做 Y store 載入
                         state   <= S_DONE;
                     end else if (ew_mode) begin
-                        rd_go   <= ew_stream;
+                        rd_go   <= ew_stream && !f_ew_gather;
                         e_start <= 1'b1;
                         yw_go   <= ov_en;
                         ov_run  <= ov_en;
@@ -3910,9 +4161,12 @@ module npu_fc #(
                         ov_run <= f_fcov;
                         state  <= S_WSTREAM;
                     end
+                  end
                 end
                 // 逐元素模式：所有元素都已發出，且串流資料已全部用完
-                S_EW: if (!e_active && !e_start && rd_idle && !bs_valid) begin
+                S_EW: if (!e_active && !e_start &&
+                          (!f_ew_gather || (eg_row == rows && !eg_rd_go)) &&
+                          rd_idle && !bs_valid) begin
                     drain <= 5'd24;
                     state <= S_WFIN;
                 end
@@ -3933,7 +4187,7 @@ module npu_fc #(
                         drain <= drain - 5'd1;
                     end else if (ov_run) begin
                         state <= S_YWRITE;              // 已經在寫回中
-                    end else if (op_mode == OP_ROWSUM || sm_mode || f_keep_y || f_tox) begin
+                    end else if ((ROWSUM_EN && op_mode == OP_ROWSUM) || sm_mode || f_keep_y || f_tox) begin
                         state <= S_DONE;                // 沒有需要寫回的資料
                     end else begin
                         yw_go <= 1'b1;
@@ -3988,6 +4242,8 @@ module npu_fc #(
              (ew_mode !== ew_mode_c) ||
              (ew_mode_x !== ew_mode_x_c) ||
              (ew_stream !== ew_stream_c) ||
+             (no_bias !== no_bias_c) ||
+             (f_ew_gather !== f_ew_gather_c) ||
              (smdeg !== smdeg_c) ||
              (mean_wr !== mean_wr_c))) begin
             $display("npu_fc: a registered mode flag differs from its decode at %0t", $time);

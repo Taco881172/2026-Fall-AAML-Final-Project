@@ -51,3 +51,19 @@ module DistributedRAM #(
     assign spo = ram[a];
 
 endmodule
+
+// one bit wide, separate write and read address
+module DistributedRAM_2P #(parameter ADDR_WIDTH = 9)(
+    input  wire                  clk,
+    input  wire                  we,
+    input  wire [ADDR_WIDTH-1:0] wa,
+    input  wire                  d,
+    input  wire [ADDR_WIDTH-1:0] ra,
+    output wire                  q
+);
+    (* ram_style = "distributed" *) reg ram [0:(1 << ADDR_WIDTH)-1];
+    integer i;
+    initial for (i = 0; i < (1 << ADDR_WIDTH); i = i + 1) ram[i] = 1'b0;
+    always @(posedge clk) if (we) ram[wa] <= d;
+    assign q = ram[ra];
+endmodule

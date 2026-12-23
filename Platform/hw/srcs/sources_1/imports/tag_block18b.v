@@ -6,7 +6,10 @@ module tag_block18b(
     input  [8:0]  index,
     input  [8:0]  r_index_n,
     input  [17:0] tag_i,
-    output [17:0] tag_o
+    output [17:0] tag_o,
+    output [17:0] tag_ram_o,
+    output        tag_byp_o,
+    output [17:0] tag_wr_o
 );
 
     wire [17:0] ram_dout;
@@ -35,6 +38,11 @@ module tag_block18b(
     end
 
     assign tag_o = bypass_we ? bypass_din : ram_dout;
+    // For the tag compare (115 MHz): the RAM's word and the word written on the
+    // cycle before are compared separately and selected afterwards.
+    assign tag_ram_o = ram_dout;
+    assign tag_byp_o = bypass_we;
+    assign tag_wr_o  = bypass_din;
 
 // synthesis translate_off
 `ifndef SYNTHESIS

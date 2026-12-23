@@ -70,7 +70,7 @@ static uint32_t Cpu(bool wr, uint32_t a, uint32_t d) {
   int g = 0;
   while (!t->dc_rdy) { Tick(); if (++g > 10000) Fail("cache never ready", a, 0, 0); }
   // the D-cache keeps its set index in registers: it is told one cycle ahead
-  t->cpu_idx_n = (a >> 5) & 511; Tick();
+  t->cpu_idx_n = (a >> 5) & 511; t->cpu_ofs_n = (a >> 2) & 7; Tick();
   t->cpu_addr = a; t->cpu_data = d; t->cpu_rd = !wr; t->cpu_wr = wr;
   Tick();
   t->cpu_rd = 0; t->cpu_wr = 0;
@@ -80,8 +80,8 @@ static uint32_t Cpu(bool wr, uint32_t a, uint32_t d) {
     if (t->dc_vld) break;
     Tick(); if (++g > 10000) Fail("cpu access never done", a, 0, 0);
   }
+  Tick(); t->eval();   // the data comes one cycle after the strobe
   const uint32_t q = t->cpu_q;
-  Tick();
   return q;
 }
 // A store, then on the very cycle it completes (a hit: the cache is ready
@@ -91,9 +91,9 @@ static uint64_t b2b_hits = 0;
 static void CpuBackToBack(uint32_t a, uint32_t d, uint32_t a2, bool wr2, uint32_t d2) {
   int g = 0;
   while (!t->dc_rdy) { Tick(); if (++g > 10000) Fail("cache never ready", a, 0, 0); }
-  t->cpu_idx_n = (a >> 5) & 511; Tick();
+  t->cpu_idx_n = (a >> 5) & 511; t->cpu_ofs_n = (a >> 2) & 7; Tick();
   t->cpu_addr = a; t->cpu_data = d; t->cpu_rd = 0; t->cpu_wr = 1;
-  t->cpu_idx_n = (a2 >> 5) & 511;   // the second access follows at once
+  t->cpu_idx_n = (a2 >> 5) & 511; t->cpu_ofs_n = (a2 >> 2) & 7;   // the second access follows at once
   Tick();
   t->cpu_rd = 0; t->cpu_wr = 0;
   g = 0;
@@ -107,6 +107,7 @@ static void CpuBackToBack(uint32_t a, uint32_t d, uint32_t a2, bool wr2, uint32_
   t->cpu_rd = 0; t->cpu_wr = 0;
   g = 0;
   while (true) { t->eval(); if (t->dc_vld) break; Tick(); if (++g > 10000) Fail("second access never done", a2, 0, 0); }
+  Tick(); t->eval();
   const uint32_t q = t->cpu_q;
   Tick();
   if (wr2) view[a2] = d2;

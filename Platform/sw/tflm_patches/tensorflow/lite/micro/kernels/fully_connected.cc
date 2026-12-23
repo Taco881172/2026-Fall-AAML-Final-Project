@@ -291,6 +291,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               job.activation_min = op_params.quantized_activation_min;
               job.activation_max = op_params.quantized_activation_max;
               job.x_compacted = gplan::XStoreCompacted();
+              if (gplan::XStorePermuted()) gplan::UseFfnOrder(&job);
               if (x_rows == rows && x_cols == accum_depth &&
                   npu_fc_supported(job)) {
                 // also read only by the ADD after it? (Y store, below)
@@ -469,11 +470,17 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                 int8_t zval = -128;
                 const bool want_compact =
                     gplan::XStoreCompactInfo(context, out_index, &zval);
+                // the same layer with its output channels in another order
+                // (graph_plan.h, UseFfnOrder); `job` stays the plain one
+                NpuFcJob run_job = job;
+                const bool permuted =
+                    want_compact && gplan::UseFfnOrder(&run_job);
                 const bool did_compact = npu_fc_run_to_x(
-                    job, x_base >= 0 && x_base == npu_fc_to_x_base(job),
+                    run_job, x_base >= 0 && x_base == npu_fc_to_x_base(job),
                     want_compact, zval);
                 gplan::SetVirtual(out_index);
                 gplan::SetXStore(out_index, job, did_compact);
+                gplan::SetXStorePermuted(permuted);
                 break;
               }
             }
@@ -700,16 +707,17 @@ TfLiteStatus PrepareWithPlan(TfLiteContext* context, TfLiteNode* node) {
         static_cast<uint32_t>(accum_depth));
     if (filter->allocation_type == kTfLiteMmapRo && data != nullptr &&
         data->filter_zero_point == 0 && filter->data.int8 != nullptr) {
-      gplan::RegisterFcWeights(out_index, filter->data.int8, out_depth,
-                               accum_depth);
-#if NPU_ENABLE && NPU_REV >= 22
       TfLiteTensor* bias = micro_context->AllocateTempInputTensor(
           node, kFullyConnectedBiasTensor);
+      gplan::RegisterFcWeights(out_index, filter->data.int8, out_depth,
+                               accum_depth,
+                               bias != nullptr ? bias->data.i32 : nullptr);
+#if NPU_ENABLE && NPU_REV >= 22
       PlanPadded(context, filter->data.int8,
                  bias != nullptr ? bias->data.i32 : nullptr, out_depth,
                  accum_depth);
-      if (bias != nullptr) micro_context->DeallocateTempTfLiteTensor(bias);
 #endif
+      if (bias != nullptr) micro_context->DeallocateTempTfLiteTensor(bias);
     }
   }
   if (input != nullptr) micro_context->DeallocateTempTfLiteTensor(input);

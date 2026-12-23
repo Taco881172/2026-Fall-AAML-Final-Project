@@ -147,7 +147,19 @@ module icache_plus(
     end
     assign cpu_inst_o = way1_q ? inst_1_q : inst_0_q;
 
-    wire refill_we = !sweeping && (cs == UPDATE) && rm_complete && rm_success;
+    // (115 MHz) The way to replace is read a cycle early: the set index stays the
+    // same from RM on. A sweep only runs in IDLE, so UPDATE excludes it.
+    reg fifo_q;
+    always @(posedge clk) fifo_q <= fifo;
+    wire refill_we = (cs == UPDATE) && rm_complete && rm_success;
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && refill_we && (sweeping || (fifo_q !== fifo))) begin
+            $display("icache_plus: refill way %b differs from %b (sweeping %b) at %0t", fifo_q, fifo, sweeping, $time);
+            $fatal;
+        end
+    end
+`endif
     wire tv_vld    = !sweeping && (!invld_s) && (!invalidate_i);
     always @(*) begin
         {wr1, wr0} = 2'b00;
@@ -156,7 +168,7 @@ module icache_plus(
         if (sweeping) begin
             {wr_tv1, wr_tv0} = 2'b11;
         end else if (refill_we) begin
-            {wr1, wr0} = fifo ? 2'b10 : 2'b01;
+            {wr1, wr0} = fifo_q ? 2'b10 : 2'b01;
             {wr_tv1, wr_tv0} = {wr1, wr0};
             mem_data = rm_data;
         end

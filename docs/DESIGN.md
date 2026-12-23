@@ -207,6 +207,32 @@ profiling 的完整數字與圖見 [PROFILING.md](PROFILING.md)；每步的板�
 - **驗證**：NPU 自測 14 組、含隨機均勻 head 的 attention 自測、4 個突變全部被抓到；有無命令表時 NPU 寫回 DDR 的位址與資料雜湊相同；8 筆輸入逐節點與 host 參考相同；整顆 SoC 模擬；板上 5 / 5 PASS。
 - **結果**：110 MHz，WNS +0.019 ns、WHS +0.008 ns、WPWS +0.206 ns，54.3 k LUT。板上 5 筆合計 **240 ms**（`26,486,763` cycles，每筆 43–51 ms）。
 
+## 第 47 步：NPU rev 23，FFN2 合併讀取與通道重排（115 MHz，板上 5 筆 222 ms）
+
+- **量測**：用板上數字反推，DDR 讀取延遲約 70 個 NPU cycle，不是模擬用的 40。改成 70 後（`--axi-latency 70`、`tools/soc_sim/run.sh <max> 70`），整顆 SoC 模擬和板上只差 0.04%。同時只能有兩個 burst 在途，所以一次讀取的成本約是 `max(長度, (延遲 + 4 + 長度) / 2)`：64 beat 以下的讀取都在等延遲。FFN2 外積模式每個啟用通道讀一次，啟用通道超過 1024 個時一次只有 32 beat，比不跳過還慢。
+- **合併讀取**（`npu_fc.v` 的 `OAR_*`、`rn_*`）：權重改成每 128 個輸出通道一塊，塊內每個中間通道 128 byte，相鄰的啟用通道在記憶體裡也相鄰，最多四個合成一次讀取。位址只剩移位，少了一個 LUT 乘法器。
+- **邊算邊輸出**：累加值分兩塊（X store word 256–383、384–511），一塊輸出時 MAC 算下一批；輸出引擎每個通道只向 pipeline 要一個空格 (`od_req`)。啟用通道超過 1024 個時 x 佔去一塊，退回算完再輸出。
+- **通道重排**（`graph_plan.cc` 的 `UseFfnOrder`、`ffn_order.h`）：FFN 中間 2048 個通道怎麼編號都不影響結果，`Prepare` 依固定的表把兩層的權重一起換順序，讓常啟用的通道相鄰。少啟用的排在最前面：前 512 個通道裡超過 150 個啟用，就表示整層放不下（> 1536），直接走完整計算（profile 中放不下的層至少 204 個，其他最多 106 個）。猜錯只影響時間。
+- **時序**：CPU 在 EX 先把運算元存一拍再計算；D-cache 的 tag 比對放在 bypass 選擇之前，valid / dirty / LRU 晚一拍寫入並附 bypass；`MEAN` 門檻搜尋的加法改成 OR；residual 的列總和多一級暫存器。
+- **驗證**：NPU 自測 14 組；5 筆樣本寫回 DDR 的每一筆資料與改動前相同，用完全隨機的通道順序也相同；13 筆輸入（5 筆公開、8 筆隨機）逐節點與未修改的 TFLM 相同；D-cache 走訪測試；整顆 SoC 模擬；網表回放；板上 5 / 5 PASS。
+- **結果**：115 MHz，WNS +0.037 ns、WHS +0.016 ns，53.5 k LUT。板上 5 筆合計 **222 ms**（`25,632,492` cycles，每筆 40–48 ms）。
+
+## 第 48 步：120 MHz 時序收斂（板上 5 筆 214 ms）
+
+- **CPU 與 NPU 管線切分**：CPU `Exec.v` 將 ALU 多工器輸出提前鎖存（`alu_a_q`、`alu_b_q`），記憶體位址加法與分支比較多切一拍進暫存器（`mem_addr_q`、`br_*_q`）；`dcache_pro.v` 與 `MEM.v` 將兩路讀出資料先存一拍再做 way mux，並把寫回完成訊號暫存輸出（`wb_valid_q`）；`NPU.v` 將小記憶體讀回（`cs_data` / `rs_data`）打一拍（`vec_rd_q`），`npu_fc.v` 將 4-lane 列總和單拍步進先存進 `rw_step_q` 再累加。
+- **結果**：120 MHz 時序全過（WNS +0.072 ns），板上 5 / 5 PASS，5 筆合計 **214 ms**（`25,697,614` cycles）。
+
+## 第 49 步：NPU rev 24 無損減 Cycle 優化與 125 MHz 無擁塞時序收斂（板上 5 筆 203 ms）
+
+- **零公開測資依賴之 FFN 通道分群重排（`ffn_order.h`）**：完全移除對公開測資統計的依賴，僅用模型常數權重／bias 與 160 組純隨機合成 token 輸入，以 Co-Activation + Jaccard + 權重餘弦相似度貪婪分群搭配 400k 步模擬退火直接最小化 32-channel 4 KB 頁面跨頁懲罰，在未見測資上比舊表再多省約 `28 k` cycles。
+- **`NPU_REV 24` 減 Cycle 優化**：
+  - `S_OUTER` 權重緩衝 `wbuf0..3` 擴充為 8 個 4-channel group（`{rx_chan[4:2], rx_word[4:0]}`，0 新增 BRAM），搭配 `.noinit` 轉置權重區塊 4 KB 對齊，一次 AXI burst 最多合併 **8 個相鄰啟用通道（256 beats）**，並拿掉每組交接的 `O_XLAT2` 閒置拍（每組省 1 cycle）。
+  - 新增 **4-Lane `OP_ADD`**（複用 `tab1b..d`、`tab2b..d`、`u_rq5/5c/5d` 與共享 MAC DSP）及 **Gathered Embedding `ADD` 單工作連續串流**（`FLAGS.ew_gather`，各列位址預載於 `tab3[0..rows-1]`，開啟 `rd_two` 雙在途 burst 連續讀取）。
+  - `B_PTR == 0` 硬體自動跳過 `S_BIAS` DDR 讀取（省去 16 個 Attention head 與無 bias 矩陣乘法的空讀，每筆少讀約 `11.9 k` beats）。
+  - 多表打包單次 `S_VLOAD`（`vl_sel = 13, 14, 15`）：`Prepare` 將 `LN1P` 六張常數表（`1,536` words）與 `ADD` 兩張縮放表（`512` words）連續打包，執行期單一 `VLOAD` 管線載入，命令表由 `2,797` 條縮減至 `2,685` 條。Cosim（`lat=70`）5 筆總 NPU cycles 降至 `25,022,401`（再省 `-266 k` cycles），`488,175 / 488,175` 筆 DDR 寫入 100% bit-identical。
+- **125 MHz 面積去擁塞與時序收斂**：補上 `LN1P` 二分搜尋 `ls_ent`、`oc_last` 與 `rs_q_*` 管線暫存；關閉未使用的 `SQD_EN = 0`、`SUB_EN = 0`、`ROWSUM_EN = 0`（皆保留 CPU bit-exact fallback），直接消除全晶片最緊的 `tb_q -> e5_sub` 路徑並釋放 2 顆 `DSP48E1`，再將 `wsx2`（`19x9`）與 `cs_e5_prod`（`21x10`）搬入該 2 顆 `DSP48E1`，合成 LUT 減少 `622` 顆，徹底避開 `[Route 35-447]` 繞線擁塞。
+- **驗證與結果**：**125.0 MHz** 時序一次全過（**WNS +0.012 ns、WHS +0.010 ns、WPWS +0.206 ns**，54.0 k LUT / 50.7 k FF / 134.5 BRAM / 240 DSP）；門級網表回放 9 組全數 `mismatching_cycles=0`；板上 5 / 5 PASS，5 筆合計 **203 ms**（`25,430,728` cycles；`public_test_0..4` 依序為 **39、37、40、42、43 ms**）。
+
 ## 驗證
 
 每個改動都跑：

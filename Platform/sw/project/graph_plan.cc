@@ -17,6 +17,7 @@
 #include "tensorflow/lite/micro/memory_helpers.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tensorflow/lite/schema/schema_utils.h"
+#include "ffn_order.h"
 
 namespace {
 
@@ -163,16 +164,34 @@ struct FcWeightCand {
   const int8_t* filter;
   int out_depth;
   int accum_depth;
+  const int32_t* bias;
 };
 const int kMaxFcCands = 96;
 FcWeightCand fc_cands[kMaxFcCands];
 int n_fc_cands = 0;
 
+// Weights copied in the channel order of ffn_order.h (graph_plan.h, UseFfnOrder)
+struct FfnOrderSlot {
+  const int8_t* filter;   // of the model
+  const int8_t* copy;
+  const int32_t* bias;    // of the first layer, reordered; nullptr: the second
+};
+const int kMaxFfnOrderSlots = 32;
+FfnOrderSlot ffn_order_slots[kMaxFfnOrderSlots];
+int n_ffn_order_slots = 0;
+bool xstore_permuted = false;
+const FfnOrderSlot* FindFfnOrder(const int8_t* filter) {
+  for (int i = 0; i < n_ffn_order_slots; ++i) {
+    if (ffn_order_slots[i].filter == filter) return &ffn_order_slots[i];
+  }
+  return nullptr;
+}
+
 #if NPU_ENABLE && NPU_REV >= 17
-const uint32_t kWcompPoolWords = 5373952u;  // 20.5 MB (.noinit NOLOAD on RISC-V)
+const uint32_t kWcompPoolWords = 6815744u;  // 26 MB (.noinit NOLOAD on RISC-V)
 #if defined(__riscv)
-// 4 KB aligned: the transposed FFN down-projection weights are read one
-// 512-byte row per active channel, and the NPU splits a read burst at every
+// 4 KB aligned: the transposed FFN down-projection weights are read in runs of
+// 128 bytes per active channel, and the NPU splits a read burst at every
 // 4 KB boundary. With the pool at an arbitrary address one row in eight
 // crossed such a boundary (a second burst and its latency); where the pool
 // landed depended on the size of everything linked before it.
@@ -1149,6 +1168,58 @@ void Finalize(TfLiteContext* context) {
     npu_wcomp_reset();
     npu_outer_reset();
     uint32_t pool_used = 0;
+    n_ffn_order_slots = 0;
+#if NPU_REV >= 23
+    // The feed-forward pairs, first layer first: both layers' weights in the
+    // channel order of ffn_order.h.
+    auto cand_of = [&](int out_tensor) -> const FcWeightCand* {
+      for (int i = 0; i < n_fc_cands; ++i) {
+        if (fc_cands[i].out_tensor == out_tensor) return &fc_cands[i];
+      }
+      return nullptr;
+    };
+    int pair = 0;
+    for (int t = 0; t < kMaxTensors && pair < kFfnOrderLayers; ++t) {
+      if (xstore_compact_ok[t] == 0) continue;
+      const FcWeightCand* c1 = cand_of(t);
+      const FcWeightCand* c2 = cand_of(xstore_next_fc_plus1[t] - 1);
+      if (c1 == nullptr || c2 == nullptr || dead[t] != 0 ||
+          c1->out_depth != kFfnOrderChannels ||
+          c2->accum_depth != kFfnOrderChannels || c1->bias == nullptr ||
+          FindFfnOrder(c1->filter) != nullptr ||
+          FindFfnOrder(c2->filter) != nullptr ||
+          n_ffn_order_slots + 2 > kMaxFfnOrderSlots) {
+        continue;
+      }
+      const uint16_t* order = kFfnOrder[pair++];
+      const uint32_t words1 =
+          static_cast<uint32_t>(c1->out_depth * c1->accum_depth) >> 2;
+      const uint32_t words2 =
+          static_cast<uint32_t>(c2->out_depth * c2->accum_depth) >> 2;
+      uint32_t at = (pool_used + 1023u) & ~1023u;   // 4 KB
+      if (at + words1 + kFfnOrderChannels + words2 > kWcompPoolWords) break;
+      int8_t* w1 = reinterpret_cast<int8_t*>(wcomp_pool + at);
+      int8_t* w2 = reinterpret_cast<int8_t*>(wcomp_pool + at + words1);
+      int32_t* b1 =
+          reinterpret_cast<int32_t*>(wcomp_pool + at + words1 + words2);
+      const int ad1 = c1->accum_depth;
+      for (int c = 0; c < kFfnOrderChannels; ++c) {
+        memcpy(w1 + static_cast<size_t>(c) * ad1,
+               c1->filter + static_cast<size_t>(order[c]) * ad1,
+               static_cast<size_t>(ad1));
+        b1[c] = c1->bias[order[c]];
+      }
+      for (int oc = 0; oc < c2->out_depth; ++oc) {
+        const int8_t* src =
+            c2->filter + static_cast<size_t>(oc) * kFfnOrderChannels;
+        int8_t* dst = w2 + static_cast<size_t>(oc) * kFfnOrderChannels;
+        for (int c = 0; c < kFfnOrderChannels; ++c) dst[c] = src[order[c]];
+      }
+      ffn_order_slots[n_ffn_order_slots++] = {c1->filter, w1, b1};
+      ffn_order_slots[n_ffn_order_slots++] = {c2->filter, w2, nullptr};
+      pool_used = at + words1 + words2 + kFfnOrderChannels;
+    }
+#endif
     struct Slice {
       const int8_t* ptr;
       uint32_t bytes;
@@ -1178,14 +1249,15 @@ void Finalize(TfLiteContext* context) {
 #if NPU_REV >= 18
       if (xstore_consumer_fc[c.out_tensor] != 0 &&
           c.out_depth <= NPU_FC_MAX_OUTC) {
-        const uint32_t aligned_used = (pool_used + 127u) & ~127u;
+        const uint32_t aligned_used = (pool_used + 1023u) & ~1023u;
         const uint32_t wt_words =
-            static_cast<uint32_t>(c.out_depth * c.accum_depth) >> 2;
+            static_cast<uint32_t>(npu_outer_bytes(c.out_depth, c.accum_depth)) >> 2;
         if (aligned_used + wt_words <= kWcompPoolWords) {
           uint32_t* dst_w = wcomp_pool + aligned_used;
+          const FfnOrderSlot* ordered = FindFfnOrder(c.filter);
+          const int8_t* src_w = ordered != nullptr ? ordered->copy : c.filter;
           const int od = c.out_depth;
           const int ad = c.accum_depth;
-          const int od_w = od >> 2;
           // 32x32 byte 2D tiling (1 KB src + 1 KB dst per tile) eliminates
           // D-cache set thrashing on both 2048-B src rows and 512-B dst rows.
           for (int oc0 = 0; oc0 < od; oc0 += 32) {
@@ -1193,32 +1265,35 @@ void Finalize(TfLiteContext* context) {
             for (int d0 = 0; d0 < ad; d0 += 32) {
               const int d_lim = (d0 + 32 < ad) ? (d0 + 32) : ad;
               for (int oc = oc0; oc < oc_lim; oc += 4) {
+                // word of (oc, d = 0); the next d is one 128-byte slot further
+                const size_t at = npu_outer_offset(oc, 0, ad) >> 2;
+                const int od_w = NPU_OUTER_TILE >> 2;
                 for (int d = d0; d < d_lim; d += 4) {
                   const uint32_t r0 =
-                      *reinterpret_cast<const uint32_t*>(c.filter + (oc + 0) * ad + d);
+                      *reinterpret_cast<const uint32_t*>(src_w + (oc + 0) * ad + d);
                   const uint32_t r1 =
-                      *reinterpret_cast<const uint32_t*>(c.filter + (oc + 1) * ad + d);
+                      *reinterpret_cast<const uint32_t*>(src_w + (oc + 1) * ad + d);
                   const uint32_t r2 =
-                      *reinterpret_cast<const uint32_t*>(c.filter + (oc + 2) * ad + d);
+                      *reinterpret_cast<const uint32_t*>(src_w + (oc + 2) * ad + d);
                   const uint32_t r3 =
-                      *reinterpret_cast<const uint32_t*>(c.filter + (oc + 3) * ad + d);
-                  dst_w[(d + 0) * od_w + (oc >> 2)] =
+                      *reinterpret_cast<const uint32_t*>(src_w + (oc + 3) * ad + d);
+                  dst_w[at + (d + 0) * od_w] =
                       (r0 & 0xFFu) | ((r1 & 0xFFu) << 8) | ((r2 & 0xFFu) << 16) |
                       ((r3 & 0xFFu) << 24);
-                  dst_w[(d + 1) * od_w + (oc >> 2)] =
+                  dst_w[at + (d + 1) * od_w] =
                       ((r0 >> 8) & 0xFFu) | (((r1 >> 8) & 0xFFu) << 8) |
                       (((r2 >> 8) & 0xFFu) << 16) | (((r3 >> 8) & 0xFFu) << 24);
-                  dst_w[(d + 2) * od_w + (oc >> 2)] =
+                  dst_w[at + (d + 2) * od_w] =
                       ((r0 >> 16) & 0xFFu) | (((r1 >> 16) & 0xFFu) << 8) |
                       (((r2 >> 16) & 0xFFu) << 16) | (((r3 >> 16) & 0xFFu) << 24);
-                  dst_w[(d + 3) * od_w + (oc >> 2)] =
+                  dst_w[at + (d + 3) * od_w] =
                       (r0 >> 24) | ((r1 >> 24) << 8) | ((r2 >> 24) << 16) |
                       ((r3 >> 24) << 24);
                 }
               }
             }
           }
-          if (npu_outer_add(c.filter, od, ad,
+          if (npu_outer_add(src_w, od, ad,
                             reinterpret_cast<const int8_t*>(dst_w))) {
             pool_used = aligned_used + wt_words;
             continue;
@@ -1302,8 +1377,12 @@ void Finalize(TfLiteContext* context) {
       }
     }
     if (pool_used > 0) {
-      npu_clean_range_force(wcomp_pool,
-                            static_cast<size_t>(pool_used) * sizeof(uint32_t));
+      const uint32_t kStep = 1u << 20;   // words; 4 MB per instruction
+      for (uint32_t at = 0; at < pool_used; at += kStep) {
+        const uint32_t n = pool_used - at < kStep ? pool_used - at : kStep;
+        npu_clean_range_force(wcomp_pool + at,
+                              static_cast<size_t>(n) * sizeof(uint32_t));
+      }
     }
   }
 #endif
@@ -1318,7 +1397,7 @@ namespace gplan {
 void NotePrepare() { BeginDeclaration(); }
 
 void RegisterFcWeights(int output_tensor, const int8_t* filter, int out_depth,
-                       int accum_depth) {
+                       int accum_depth, const int32_t* bias) {
   BeginDeclaration();
   if (!InRange(output_tensor) || filter == nullptr) return;
   for (int i = 0; i < n_fc_cands; ++i) {
@@ -1326,6 +1405,7 @@ void RegisterFcWeights(int output_tensor, const int8_t* filter, int out_depth,
       fc_cands[i].filter = filter;
       fc_cands[i].out_depth = out_depth;
       fc_cands[i].accum_depth = accum_depth;
+      fc_cands[i].bias = bias;
       return;
     }
   }
@@ -1334,6 +1414,7 @@ void RegisterFcWeights(int output_tensor, const int8_t* filter, int out_depth,
     fc_cands[n_fc_cands].filter = filter;
     fc_cands[n_fc_cands].out_depth = out_depth;
     fc_cands[n_fc_cands].accum_depth = accum_depth;
+    fc_cands[n_fc_cands].bias = bias;
     ++n_fc_cands;
   }
 }
@@ -1650,7 +1731,10 @@ bool XStoreCompactInfo(TfLiteContext* context, int fc_output,
   bool has_wt = false;
   for (int i = 0; i < n_fc_cands; ++i) {
     if (fc_cands[i].out_tensor == next_y) {
-      has_wt = npu_outer_lookup(fc_cands[i].filter, fc_cands[i].out_depth,
+      const FfnOrderSlot* ordered = FindFfnOrder(fc_cands[i].filter);
+      has_wt = npu_outer_lookup(ordered != nullptr ? ordered->copy
+                                                   : fc_cands[i].filter,
+                                fc_cands[i].out_depth,
                                 fc_cands[i].accum_depth) != nullptr;
       break;
     }
@@ -1670,6 +1754,16 @@ void SetXStore(int tensor, const NpuFcJob& job, bool compacted) {
 }
 int XStoreTensor() { return xstore_tensor; }
 bool XStoreCompacted() { return xstore_tensor >= 0 && xstore_compacted; }
+bool UseFfnOrder(NpuFcJob* job) {
+  const FfnOrderSlot* s = FindFfnOrder(job->filter);
+  if (s == nullptr) return false;
+  job->filter = s->copy;
+  job->dense_at = kFfnOrderDenseAt;
+  if (s->bias != nullptr) job->bias = s->bias;
+  return true;
+}
+void SetXStorePermuted(bool permuted) { xstore_permuted = permuted; }
+bool XStorePermuted() { return xstore_tensor >= 0 && xstore_permuted; }
 void XStoreShape(int* rows, int* cols) {
   *rows = xstore_job.rows;
   *cols = xstore_job.out_depth;

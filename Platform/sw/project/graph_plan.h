@@ -70,7 +70,8 @@ void DeclareRowLocal(int output_tensor, uint32_t out_cols, int input_tensor,
 // Registers a constant int8 FULLY_CONNECTED weight tensor (filter_zero_point == 0)
 // for Prepare-time lossless 4-lane Canonical Huffman compression (rev 17).
 void RegisterFcWeights(int output_tensor, const int8_t* filter, int out_depth,
-                       int accum_depth);
+                       int accum_depth,
+                       const int32_t* bias = nullptr);
 
 // Call at the end of Prepare: works the plan out as soon as every node that
 // can declare something has done so (otherwise the first Invoke does it).
@@ -234,6 +235,17 @@ bool XStoreCompactInfo(TfLiteContext* context, int fc_output, int8_t* zero_val);
 void SetXStore(int tensor, const ::NpuFcJob& job, bool compacted = false);
 int XStoreTensor();                        // -1 = none
 bool XStoreCompacted();
+// The hidden channels of a feed-forward pair (FULLY_CONNECTED -> X store ->
+// FULLY_CONNECTED) may be numbered in any order as long as both layers use the
+// same one. Prepare makes copies of the weights in the order of ffn_order.h, in
+// which channels that are often active are neighbours: the NPU reads the
+// weights of neighbouring active channels in one burst. The result is the same
+// for every order. UseFfnOrder() puts the copy into the job of either layer
+// (false: there is none); XStorePermuted() tells the second layer that the X
+// store holds the first one's output in that order.
+bool UseFfnOrder(::NpuFcJob* job);
+void SetXStorePermuted(bool permuted);
+bool XStorePermuted();
 void XStoreShape(int* rows, int* cols);    // rows x cols bytes of x
 void ConsumeXStore(int tensor);            // the next layer has used it
 
@@ -404,7 +416,8 @@ inline void SetNodesChecked(bool) {}
 inline bool IsDeadTensor(int) { return false; }
 inline void DeclareReadsPrefix(int, int, uint32_t) {}
 inline void DeclareRowLocal(int, uint32_t, int, uint32_t) {}
-inline void RegisterFcWeights(int, const int8_t*, int, int) {}
+inline void RegisterFcWeights(int, const int8_t*, int, int,
+                              const int32_t* = nullptr) {}
 inline void PrepareDone(TfLiteContext*, const TfLiteNode*) {}
 inline uint32_t NeededPrefix(TfLiteContext*, const TfLiteNode*) { return 0; }
 inline uint32_t NeededPrefixOfTensor(int) { return 0; }

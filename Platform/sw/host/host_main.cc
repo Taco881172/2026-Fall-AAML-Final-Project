@@ -93,6 +93,14 @@ static bool SmallJobs() {
   static const bool small = getenv("NPU_SELFTEST_SMALL") != nullptr;
   return small;
 }
+// NPU_SELFTEST_FC_PART splits --selftest-fc into parts that can run at the same
+// time (netlist replay): "jobs" = the random jobs, "1" / "2" / "5" = that outer
+// product case. Unset: everything.
+static bool FcPart(int outer_case) {   // -1: the random jobs
+  const char* p = getenv("NPU_SELFTEST_FC_PART");
+  if (p == nullptr) return true;
+  return outer_case < 0 ? strcmp(p, "jobs") == 0 : atoi(p) == outer_case && p[0] != 'j';
+}
 // 1..9 rows, or all 125 (then `*wide` is cleared: keep the other sizes tiny)
 static int SmallRows(bool* wide) {
   if ((Rng() % 3u) == 0) {
@@ -271,7 +279,7 @@ int NpuFcSelfTest(int count) {
   static int8_t want[125 * 640];
   const int kGuard = 96;
   int fail = 0;
-  for (int t = 0; t < count && fail < 5; ++t) {
+  for (int t = 0; t < (FcPart(-1) ? count : 0) && fail < 5; ++t) {
     static const int kAccum[] = {4, 8, 12, 36, 64, 72, 124, 128, 256, 508, 512};
     NpuFcJob j;
     j.rows = (Rng() & 7u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
@@ -823,11 +831,15 @@ int NpuFcSelfTest(int count) {
       // and a narrow output. (K == 1536 exactly, case 6, runs in the full
       // co-simulation self-test.)
       if (SmallJobs() && oc != 1 && oc != 2 && oc != 5) continue;
+      if (!FcPart(oc)) continue;
       const int rows = SmallJobs() && kRowsTab[oc] > 3 ? 3 : kRowsTab[oc];
       const int d_in = SmallJobs() ? 4 * (1 + (int)(Rng() % 4u))
                                    : 4 * (1 + (int)(Rng() % 128u));
       const int d_mid = kOut1Tab[oc];
-      const int d_out = SmallJobs() && kOut2Tab[oc] > 36 ? 36 : kOut2Tab[oc];
+      // (small, case 2: three tiles of 128 outputs, the last one partial, and
+      // active channels in groups, for the merged reads and the two banks)
+      const int d_out = SmallJobs() && kOut2Tab[oc] > 36 ? (oc == 2 ? 260 : 36)
+                                                         : kOut2Tab[oc];
       const int8_t zval = (oc == 1) ? 0 : (oc == 2 ? 42 : -128);
 
       for (int i = 0; i < rows * d_in; ++i) outer_x[i] = (int8_t)Rng();
@@ -872,7 +884,9 @@ int NpuFcSelfTest(int count) {
       const int target_k = kTargetActive[oc];
       for (int c = 0; c < d_mid; ++c) {
         bool keep = (c * target_k) / d_mid != ((c + 1) * target_k) / d_mid;
-        if (oc == 5) {
+        if (SmallJobs() && oc == 2) {
+          keep = (c % 211) < 7;
+        } else if (oc == 5) {
           keep = (c < 512) ? (c < 200) : (c < 1900);  // 200 + 1388 = 1588 > 1536 (b=3 overflow)
         } else if (oc == 6) {
           keep = (c < 512) ? (c < 360) : (c < 512 + 1176);  // 360 + 1176 = 1536 in S_OUTER
@@ -916,10 +930,10 @@ int NpuFcSelfTest(int count) {
         for (int d = 0; d < d_mid; ++d) {
           const int8_t wv = (int8_t)Rng();
           outer_w2[c * d_mid + d] = wv;
-          outer_wt2[d * d_out + c] = wv;
+          outer_wt2[npu_outer_offset(c, d, d_mid)] = wv;
         }
       }
-      npu_clean_range_force(outer_wt2, (size_t)(d_mid * d_out));
+      npu_clean_range_force(outer_wt2, npu_outer_bytes(d_out, d_mid));
       npu_outer_add(outer_w2, d_out, d_mid, outer_wt2);
 
       int8_t* y_out = pool_y + kGuard;
@@ -1721,6 +1735,7 @@ int NpuLnTailSelfTest(int count) {
       ld.sums_only = true;
       npu_ew_run(ld);
 
+#if NPU_SQD_ENABLE
       // 2) SQDIFF with store_keep (must NOT touch pool_y, must leave x in Y store):
       tflite::ArithmeticParams sqp = {};
       sqp.left_shift = 7;
@@ -1775,6 +1790,7 @@ int NpuLnTailSelfTest(int count) {
         }
         if (ws != sq_sums[rr]) what = "rev14 store_keep SQDIFF row sums";
       }
+#endif
 
       // 3) OP_LNTAIL reading x straight from Y store, half with keep_y_out:
       if (what == nullptr) {
@@ -2182,7 +2198,12 @@ int NpuEwSelfTest(int count) {
   static const char* kNames[] = {"", "ADD", "SUB", "SQDIFF", "MUL", "ROWSUM"};
   int fail = 0;
   for (int t = 0; t < count && fail < 5; ++t) {
-    const int op = 1 + (int)(Rng() % 5u);
+    int op = 1 + (int)(Rng() % 5u);
+    if ((!NPU_SQD_ENABLE && op == NPU_OP_SQDIFF) ||
+        (!NPU_SUB_ENABLE && op == NPU_OP_SUB) ||
+        (!NPU_ROWSUM_ENABLE && op == NPU_OP_ROWSUM)) {
+      op = (Rng() & 1u) ? NPU_OP_ADD : NPU_OP_MUL;
+    }
     int rows = (Rng() & 7u) == 0 ? 125 : 1 + (int)(Rng() % 125u);
     int cols = (Rng() & 7u) == 0 ? 512 : 4 * (1 + (int)(Rng() % 128u));
     if (SmallJobs()) {

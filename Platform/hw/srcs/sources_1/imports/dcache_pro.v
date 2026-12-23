@@ -27,6 +27,7 @@ module dcache_pro(
 	// cpu interface //
 	input [31:0] cpu_daddr_i,
 	input [8:0]  idx_live_n_i,   // set index of cpu_daddr_i on the next cycle (Backend_top)
+	input [2:0]  ofs_live_n_i,   // word offset of cpu_daddr_i on the next cycle
     input [31:0]cpu_data_i,
     input [3:0]mask_i,
     input cpu_req_wr,
@@ -78,6 +79,7 @@ module dcache_pro(
     reg [17:0]cache_tag_i;
     reg [8:0]cache_idx_i;
     reg [2:0]cache_ofs_i; 
+    reg [2:0]ofs_q;             // cache_ofs_i, computed on the cycle before
 	reg [3:0]cache_mask;
     reg [31:0]cache_cpu_data_i;
     reg [255:0]cache_mem_data_i;
@@ -112,12 +114,40 @@ module dcache_pro(
     wire lru;
 	reg do_lru;
     wire is_dty = lru ? dty_1 : dty_0;
+    // From WM / RM on the set index has been stable for a cycle, and so has the
+    // way to replace: taken from a register there (115 MHz).
+    reg  lru_h;
+    always @(posedge clk) lru_h <= lru;
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && (cs == WM || cs == WMEND || cs == RM || cs == RMEND || cs == RECOMP) && (lru_h !== lru)) begin
+            $display("dcache_pro: way to replace %b differs from %b (cs %0d) at %0t", lru_h, lru, cs, $time);
+            $fatal;
+        end
+    end
+`endif
 
     // hit_miss & replacement policy //
     reg data_o_sel;
 	wire vld_0,vld_1;
-    wire match1 = vld_1 & (tag_i == tag_1);
-    wire match0 = vld_0 & (tag_i == tag_0);
+    // the way written on the cycle before (RECOMP) is compared with the word
+    // that was written, after the RAM's own compare instead of in front of it
+    wire [17:0] tag_ram0, tag_ram1, tag_wr0, tag_wr1;
+    wire        tag_byp0, tag_byp1;
+    wire eq_ram1 = (tag_i == tag_ram1);
+    wire eq_ram0 = (tag_i == tag_ram0);
+    wire eq_wr1  = (tag_i == tag_wr1);
+    wire eq_wr0  = (tag_i == tag_wr0);
+    wire match1 = vld_1 & (tag_byp1 ? eq_wr1 : eq_ram1);
+    wire match0 = vld_0 & (tag_byp0 ? eq_wr0 : eq_ram0);
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && (match1 !== (vld_1 & (tag_i == tag_1)) || match0 !== (vld_0 & (tag_i == tag_0)))) begin
+            $display("dcache_pro: tag compare differs from the reference at %0t", $time);
+            $fatal;
+        end
+    end
+`endif
 	wire match = match0 | match1;
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
@@ -283,6 +313,16 @@ module dcache_pro(
 		endcase
 	end
 
+    wire idle_fw  = flush_i | writeback_i;
+    wire idle_fl  = flush_i;
+    wire idle_inv = ~idle_fw & invalidate_i;
+    wire idle_st  = ~idle_fw & ~invalidate_i & cpu_req_wr;
+    // the same enables split for the ways: with the tag compare / without it
+    wire       in_idle  = (cs == IDLE);
+    wire [1:0] wr_vld_m = {2{in_idle}} & ({2{idle_inv}} | ({2{idle_fl}} & ~{dty_1, dty_0}));
+    wire       wr_dty_m = in_idle & (idle_inv | idle_st);
+    wire [1:0] wr_vld_o = in_idle ? 2'b00 : wr_vld;
+    wire [1:0] wr_dty_o = in_idle ? 2'b00 : wr_dty;
     always@(*)begin
 		data_vld = 0;
         do_lru = 0;
@@ -294,13 +334,20 @@ module dcache_pro(
         mem_wr = 2'b00;
         {exception_saf,exception_laf} = 0;
 		case(cs)
-			IDLE :  if(flush_i | writeback_i)begin
-						wr_vld = flush_i ? {match1& ~dty_1,match0& ~dty_0} : 2'b00;
+			// 115 MHz: the write enables are the tag compare of the own way and
+			// one term from registers; dty_i does not wait for the compare (it
+			// only matters when wr_dty is set). Checked against the plain form
+			// in simulation (below).
+			IDLE :  begin
+					wr_vld = {match1 & (idle_inv | (idle_fl & ~dty_1)),
+					          match0 & (idle_inv | (idle_fl & ~dty_0))};
+					wr_dty = {match1,match0} & {2{idle_inv | idle_st}};
+					cpu_wr = {match1,match0} & {2{idle_st}};
+					dty_i  = idle_st;
+					if(flush_i | writeback_i)begin
 						data_vld = ns == IDLE;
 					end
 					else if(invalidate_i) begin
-                        wr_vld = {match1,match0};
-						wr_dty = {match1,match0};
 						data_vld = 1;
 					end
 					// else if(writeback_i) begin
@@ -308,13 +355,11 @@ module dcache_pro(
 					// end
 					else if(hit)begin
 						do_lru = 1;
-						cpu_wr = {cpu_req_wr & match1,cpu_req_wr & match0};
-						dty_i = cpu_req_wr;
-						wr_dty = cpu_wr;
 						data_vld = 1;
 					end
+					end
 			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
-						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
+						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru_h, ~lru_h};//lru ? 2'b10 : 2'b01;
 						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
 						//dty_i = 0;
 						data_vld = ns == IDLE;
@@ -322,7 +367,7 @@ module dcache_pro(
 				    else if(wm_complete & ~wm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
 			RMEND : if(rm_complete & rm_success)begin
-					    mem_wr = {lru, ~lru};//lru ? 2'b10 : 2'b01;
+					    mem_wr = {lru_h, ~lru_h};//lru ? 2'b10 : 2'b01;
 						wr_dty = mem_wr;
 						wr_vld = mem_wr;
 						vld_i = 1;
@@ -333,7 +378,7 @@ module dcache_pro(
 						wr_dty = {walk_way, ~walk_way};
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
-                        cpu_wr = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};
+                        cpu_wr = {lru_h & hold_cpu_wr, ~lru_h & hold_cpu_wr};
                         do_lru = 1;
                         dty_i  = hold_cpu_wr;
                         wr_dty = cpu_wr;
@@ -354,7 +399,7 @@ module dcache_pro(
     
 	// Define cache input
 	always@(*)begin
-		cache_ofs_i = (cs == IDLE) ? word_ofs_i : hold_word_ofs;
+		cache_ofs_i = ofs_q;
 		if(cs == IDLE)begin
 			cache_tag_i = tag_i;
 			cache_idx_i = idx_i;
@@ -420,9 +465,9 @@ module dcache_pro(
 			   mem_addr = {hold_match1 ? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
 			end
 			else begin
-			   wm_data = lru ? mem_data_o1 : mem_data_o0;
+			   wm_data = lru_h ? mem_data_o1 : mem_data_o0;
 			   //mem_addr = {lru? tag_1 : tag_0, hold_idx_i,5'd0};
-			   mem_addr = {lru? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
+			   mem_addr = {lru_h? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
 			end
 	   end
 	   else if(cs == CL_WM)begin
@@ -437,6 +482,15 @@ module dcache_pro(
     end
 
 	// output logic
+    // (120 MHz) Both ways' words are kept and the way is chosen after the
+    // register: cpu_data_o is valid one cycle after dcache_data_vld_o (MEM.v).
+    reg [31:0] cpu_data_q0, cpu_data_q1;
+    reg        cpu_way_q;
+    always @(posedge clk) begin
+        cpu_data_q0 <= cpu_data_o0;
+        cpu_data_q1 <= cpu_data_o1;
+        cpu_way_q   <= match1;
+    end
     assign dcache_rdy_o = (cs == IDLE);
     
     // always@(posedge clk or negedge rst_n)begin
@@ -447,7 +501,7 @@ module dcache_pro(
     // end
     
     always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
+            cpu_data_o = cpu_way_q ? cpu_data_q1 : cpu_data_q0;
     end
 	
 	always@(posedge clk or negedge rst_n)begin
@@ -536,16 +590,42 @@ module dcache_pro(
             endcase
         end
     endfunction
+    // The word offset is kept in a register the same way (115 MHz). It is used
+    // in IDLE (live) and RECOMP (the held access).
+    wire ofs_sel_live = (cs == IDLE) || (cs == RECOMP) || (cs == CL_DONE) ||
+                        (cs == WMEND && wm_complete && (!wm_success || hold_wb || hold_flush)) ||
+                        (cs == RMEND && rm_complete && !rm_success);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) ofs_q <= 3'd0;
+        else        ofs_q <= ofs_sel_live ? ofs_live_n_i : hold_word_ofs;
+    end
     (* dont_touch = "true" *) reg  [8:0] idx_t0, idx_t1, idx_d0, idx_d1, idx_l;
-    (* dont_touch = "true" *) wire [8:0] idx_n_fab = calc_idx_n(
+    // 115 MHz: the live index is the last signal to arrive, so it meets only
+    // one 2:1 mux here; which side, and the other side, come from registers
+    // and the refill handshake.
+    wire clean_start = (cs == IDLE) && clean_all_i;
+    (* keep = "true" *) wire idx_sel_live = ofs_sel_live && !clean_start;
+    (* keep = "true" *) wire [8:0] idx_other =
+        (cs == CL_PREP || cs == CL_WM || cs == CL_WMEND) ? walk_idx
+      : (cs == CL_SCAN)                                  ? (cl_dty_any ? walk_idx : walk_idx_p1)
+      : (cs == MW1 || cs == MW2 || cs == WM || cs == RM ||
+         cs == WMEND || cs == RMEND)                     ? hold_idx_i
+      :                                                    9'd0;
+    wire [8:0] idx_n_fab = idx_sel_live ? idx_live_n_i : idx_other;
+    wire [8:0] idx_n_b0  = idx_sel_live ? idx_live_n_i : idx_other;
+    wire [8:0] idx_n_b1  = idx_sel_live ? idx_live_n_i : idx_other;
+`ifndef SYNTHESIS
+    // the form this replaces
+    wire [8:0] idx_n_ref = calc_idx_n(
         cs, clean_all_i, wm_complete, wm_success, hold_wb, hold_flush,
         rm_complete, rm_success, cl_dty_any, idx_live_n_i, hold_idx_i, walk_idx, walk_idx_p1);
-    (* dont_touch = "true" *) wire [8:0] idx_n_b0 = calc_idx_n(
-        cs, clean_all_i, wm_complete, wm_success, hold_wb, hold_flush,
-        rm_complete, rm_success, cl_dty_any, idx_live_n_i, hold_idx_i, walk_idx, walk_idx_p1);
-    (* dont_touch = "true" *) wire [8:0] idx_n_b1 = calc_idx_n(
-        cs, clean_all_i, wm_complete, wm_success, hold_wb, hold_flush,
-        rm_complete, rm_success, cl_dty_any, idx_live_n_i, hold_idx_i, walk_idx, walk_idx_p1);
+    always @(posedge clk) begin
+        if (rst_n && (idx_n_fab !== idx_n_ref || idx_n_b0 !== idx_n_ref || idx_n_b1 !== idx_n_ref)) begin
+            $display("dcache_pro: next index %0d differs from %0d (cs %0d) at %0t", idx_n_fab, idx_n_ref, cs, $time);
+            $fatal;
+        end
+    end
+`endif
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             idx_t0 <= 9'd0; idx_t1 <= 9'd0; idx_d0 <= 9'd0; idx_d1 <= 9'd0; idx_l <= 9'd0;
@@ -557,6 +637,36 @@ module dcache_pro(
 `ifndef SYNTHESIS
     wire [8:0] idx_ref = idx_of(cs, idx_i, hold_idx_i, walk_idx);
     always @(posedge clk) begin
+        if (rst_n && (({match1, match0} & wr_vld_m | wr_vld_o) !== wr_vld ||
+                      ({match1, match0} & {2{wr_dty_m}} | wr_dty_o) !== wr_dty)) begin
+            $display("dcache_pro: split write enables differ at %0t", $time);
+            $fatal;
+        end
+    end
+    // reference forms of the registered word offset and of the IDLE writes
+    wire [2:0] ofs_ref = (cs == IDLE) ? word_ofs_i : hold_word_ofs;
+    reg  [1:0] ref_vld, ref_dty, ref_cpu;
+    reg        ref_d;
+    always @(*) begin
+        ref_vld = 2'b00; ref_dty = 2'b00; ref_cpu = 2'b00; ref_d = 1'b0;
+        if (flush_i | writeback_i) ref_vld = flush_i ? {match1 & ~dty_1, match0 & ~dty_0} : 2'b00;
+        else if (invalidate_i) begin ref_vld = {match1, match0}; ref_dty = {match1, match0}; end
+        else if (hit) begin
+            ref_cpu = {cpu_req_wr & match1, cpu_req_wr & match0}; ref_d = cpu_req_wr; ref_dty = ref_cpu;
+        end
+    end
+    always @(posedge clk) begin
+        if (rst_n && (cs == IDLE || cs == RECOMP) && ofs_q !== ofs_ref) begin
+            $display("dcache_pro: registered offset %0d differs from %0d (cs %0d) at %0t", ofs_q, ofs_ref, cs, $time);
+            $fatal;
+        end
+        if (rst_n && cs == IDLE && (wr_vld !== ref_vld || wr_dty !== ref_dty || cpu_wr !== ref_cpu ||
+                                    (ref_dty != 2'b00 && dty_i !== ref_d) || (ref_vld != 2'b00 && vld_i !== 1'b0))) begin
+            $display("dcache_pro: IDLE write enables differ from the reference at %0t", $time);
+            $fatal;
+        end
+    end
+    always @(posedge clk) begin
         if (rst_n && cs != MW1 && (idx_t0 !== idx_ref || idx_t1 !== idx_ref || idx_d0 !== idx_ref ||
                       idx_d1 !== idx_ref || idx_l !== idx_ref)) begin
             $display("dcache_pro: registered index %0d differs from %0d (cs %0d) at %0t",
@@ -566,16 +676,55 @@ module dcache_pro(
     end
 `endif
 // synthesis translate_on
-    lru_1b lru_arr(clk, do_lru, idx_l, lru);
+    // The valid, dirty and LRU bits are written one cycle late as well (115 MHz):
+    // the tag compare ends in these registers, not at write-enable pins.
+    reg  [1:0] sb_vwe, sb_dwe;
+    reg        sb_vd, sb_dd;
+    reg  [8:0] sb_idx;
+    wire       sb_same = (sb_idx == idx_l);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sb_vwe <= 2'b00;
+            sb_dwe <= 2'b00;
+        end else begin
+            sb_vwe <= ({match1, match0} & wr_vld_m) | wr_vld_o;
+            sb_dwe <= ({match1, match0} & {2{wr_dty_m}}) | wr_dty_o;
+        end
+    end
+    always @(posedge clk) begin
+        sb_vd  <= vld_i;
+        sb_dd  <= dty_i;
+        sb_idx <= idx_l;
+    end
+// synthesis translate_off
+`ifndef SYNTHESIS
+    // the arrays as they were, written in the same cycle
+    reg [511:0] ref_v0, ref_v1, ref_d0, ref_d1, ref_l;
+    initial begin ref_v0 = 0; ref_v1 = 0; ref_d0 = 0; ref_d1 = 0; ref_l = 0; end
+    always @(posedge clk) begin
+        if (rst_n) begin
+            if (vld_0 !== ref_v0[idx_l] || vld_1 !== ref_v1[idx_l] || dty_0 !== ref_d0[idx_l] ||
+                dty_1 !== ref_d1[idx_l] || lru !== ref_l[idx_l]) begin
+                $display("dcache_pro: status bits of set %0d differ from the reference (cs %0d) at %0t", idx_l, cs, $time);
+                $fatal;
+            end
+            if (wr_vld[0]) ref_v0[idx_l] <= vld_i;
+            if (wr_vld[1]) ref_v1[idx_l] <= vld_i;
+            if (wr_dty[0]) ref_d0[idx_l] <= dty_i;
+            if (wr_dty[1]) ref_d1[idx_l] <= dty_i;
+            if (do_lru)    ref_l[idx_l]  <= ~ref_l[idx_l];
+        end
+    end
+`endif
+// synthesis translate_on
+    lru_1b lru_arr(clk, rst_n, do_lru, idx_l, sb_idx, sb_same, lru);
 	
     way_32Bx512 way0(
         .clk(clk),
         .cpu_wr(st_we[0]),
         .mem_wr(mem_wr[0]),
-		.wr_vld(wr_vld[0]),
-		.wr_dty(wr_dty[0]),
-		.vld_i(vld_i),
-		.dty_i(dty_i),
+		.st_vwe(sb_vwe[0]), .st_vd(sb_vd), .st_dwe(sb_dwe[0]), .st_dd(sb_dd),
+		.st_index(sb_idx), .st_same(sb_same),
         .mask(st_mask),
         .tag_i(cache_tag_i),
 .index(idx_d0),
@@ -590,17 +739,16 @@ module dcache_pro(
         .mem_data_o(mem_data_o0),
         .vld_o(vld_0),
         .dty_o(dty_0),
-        .tag_o(tag_0)
+        .tag_o(tag_0),
+        .tag_ram_o(tag_ram0), .tag_byp_o(tag_byp0), .tag_wr_o(tag_wr0)
     );
     
     way_32Bx512 way1(
         .clk(clk),
         .cpu_wr(st_we[1]),
         .mem_wr(mem_wr[1]),
-		.wr_vld(wr_vld[1]),
-		.wr_dty(wr_dty[1]),
-		.vld_i(vld_i),
-		.dty_i(dty_i),
+		.st_vwe(sb_vwe[1]), .st_vd(sb_vd), .st_dwe(sb_dwe[1]), .st_dd(sb_dd),
+		.st_index(sb_idx), .st_same(sb_same),
         .mask(st_mask),
         .tag_i(cache_tag_i),
 .index(idx_d1),
@@ -615,7 +763,8 @@ module dcache_pro(
         .mem_data_o(mem_data_o1),
         .vld_o(vld_1),
         .dty_o(dty_1),
-        .tag_o(tag_1)
+        .tag_o(tag_1),
+        .tag_ram_o(tag_ram1), .tag_byp_o(tag_byp1), .tag_wr_o(tag_wr1)
     );
 // synthesis translate_off
 `ifndef SYNTHESIS

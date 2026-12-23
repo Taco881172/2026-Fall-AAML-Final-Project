@@ -255,6 +255,7 @@ struct OnePassKey {
 };
 alignas(4096) uint8_t one_pass_tab[kOnePassTabs][65536];
 alignas(64) uint32_t one_pass_seg[kGroupPool][NPU_LN1P_SEGS];
+alignas(4096) uint32_t one_pass_consts[kGroupPool][1536];
 OnePassKey one_pass_key[kOnePassTabs];
 int one_pass_tabs = 0;
 
@@ -325,6 +326,21 @@ void BuildOnePass(LnGroup* g, int slot, const fastops::ScaleTables& t_sq,
   g->one_pass.tab = one_pass_tab[k];
   g->one_pass.seg = seg;
   g->one_pass.r0 = r_of[0];
+#if NPU_REV >= 24
+  if (g->cols == 512 && g->tail.beta_scaled != nullptr &&
+      g->tail.sub_table2 != nullptr && g->tail.add_table_a != nullptr &&
+      g->tail.add_table_d != nullptr && g->tail.gamma != nullptr) {
+    uint32_t* pc = one_pass_consts[slot];
+    memcpy(pc + 0, g->tail.beta_scaled, 512 * sizeof(uint32_t));
+    memcpy(pc + 512, g->tail.sub_table2, 256 * sizeof(uint32_t));
+    memcpy(pc + 768, g->tail.add_table_a, 256 * sizeof(uint32_t));
+    memcpy(pc + 1024, g->tail.add_table_d, 256 * sizeof(uint32_t));
+    memcpy(pc + 1280, seg, 128 * sizeof(uint32_t));
+    memcpy(pc + 1408, g->tail.gamma, 512);
+    npu_clean_range_force(pc, 1536 * sizeof(uint32_t));
+    g->one_pass.packed_consts = pc;
+  }
+#endif
 }
 #endif  // NPU_REV >= 20
 #endif
@@ -1002,7 +1018,8 @@ bool GroupRun(const TfLiteNode* node) {
     g.tail.out = g.e_y->data.int8;
     if (!npu_mean_supported(g.rows1, g.thr1, g.out1) ||
         !npu_mean_supported(g.rows2, g.thr2, g.out2) ||
-        !npu_ew_supported(g.sqjob) || !npu_lntail_supported(g.tail)) {
+        (g.one_pass.tab == nullptr && !npu_ew_supported(g.sqjob)) ||
+        !npu_lntail_supported(g.tail)) {
       g.stage = 0;
       return false;
     }
@@ -1109,6 +1126,9 @@ bool GroupRun(const TfLiteNode* node) {
     }
   }
 #endif
+  if (!NPU_SQD_ENABLE) {
+    return false;  // two-pass SQDIFF disabled in RTL; run individual nodes cleanly
+  }
   npu_seq_cpu_data();  // (steps 4 and 5 below are the CPU's)
   if (from_ystore) {
     // 1. MEAN(X): the NPU, from the row sums (reduce_common.cc, MeanFast)

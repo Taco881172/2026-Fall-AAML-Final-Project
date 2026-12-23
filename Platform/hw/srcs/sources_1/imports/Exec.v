@@ -223,21 +223,49 @@ wire [31:0] current_fwd_data2;
 // 0 = WB, 1 = register file, 2 = MEM (see ForwardUnit.v).
 // Dedicated registered select copies in ForwardUnit keep fanout <= 8 and give
 // independent LUT5 forward muxes without dont_touch blocking replication (105 MHz).
-wire [31:0] shf_fwd1_w, br_fwd1_w, br_fwd2_w;
-reg  [ 4:0] shf_fwd2_r;
-always @(*) begin
-    case (fwd_sel2_shf_i)
-        2'd0:    shf_fwd2_r = wb_data_i[4:0];
-        2'd2:    shf_fwd2_r = MEM_fwd_data_i[4:0];
-        default: shf_fwd2_r = reg_rd_data2_o[4:0];
-    endcase
-end
-wire [ 4:0] shamt_w = ALU_sel2_o ? imm_o[4:0] : shf_fwd2_r;
+//
+// Two cycles in EX (115 MHz). During an inference the NPU runs its own command
+// list and the CPU waits, so CPU cycles hardly count, but forward mux -> ALU ->
+// EX/MEM and forward mux -> address -> D-cache index were the critical paths of
+// the SoC. An instruction now takes its forwarded operands into op1_q / op2_q
+// on its first cycle in EX and starts its unit on the second one.
 FwdMux32 u_fwd1_main (.sel(EX_fwd1_sel),    .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data1_o), .y(current_fwd_data1));
 FwdMux32 u_fwd2_main (.sel(EX_fwd2_sel),    .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data2_o), .y(current_fwd_data2));
-FwdMux32 u_fwd1_shf  (.sel(fwd_sel1_shf_i), .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data1_o), .y(shf_fwd1_w));
-FwdMux32 u_fwd1_br   (.sel(fwd_sel1_br_i),  .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data1_o), .y(br_fwd1_w));
-FwdMux32 u_fwd2_br   (.sel(fwd_sel2_br_i),  .wb(wb_data_i), .mem(MEM_fwd_data_i), .rf(reg_rd_data2_o), .y(br_fwd2_w));
+
+reg         opr_rdy;                  // op1_q / op2_q belong to the instruction in EX
+reg  [31:0] op1_q, op2_q;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) opr_rdy <= 1'b0;
+    else        opr_rdy <= !en && pc_valid_o && is_impl_o;
+end
+always @(posedge clk) begin
+    if (!opr_rdy) begin
+        op1_q <= current_fwd_data1;
+        op2_q <= current_fwd_data2;
+    end
+end
+// The ALU's operands are chosen on the first cycle too (120 MHz), and a memory
+// access takes a third cycle: its address is added up into a register first. So
+// does a branch or jump: the compare ends in registers (br_*_q).
+reg  [31:0] alu_a_q, alu_b_q, mem_addr_q;
+always @(posedge clk) begin
+    if (!opr_rdy) begin
+        alu_a_q <= ALU_sel1_o ? current_fwd_data1 : pc_o;
+        alu_b_q <= ALU_sel2_o ? imm_o : current_fwd_data2;
+    end
+    mem_addr_q <= op1_q + imm_o;
+end
+wire [4:0] shamt_w = alu_b_q[4:0];
+wire is_mem_op_w = mem_wr_en_o || mem_rd_en_o
+                || (mem_ctrl_o[1:0] == 2'b11)      // Zicbom cbo.*
+                || (mem_ctrl_o[2:1] == 2'b11);     // fence.i
+// the operands (and the address) are ready: the instruction may start
+reg  start_rdy;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) start_rdy <= 1'b0;
+    else        start_rdy <= !en && pc_valid_o && is_impl_o &&
+                             (opr_rdy || !(is_mem_op_w || is_br_o || is_j_o));
+end
 
 // EX start control
 wire bypass_start;
@@ -258,33 +286,22 @@ always @(posedge clk or negedge rst_n) begin
     if(!rst_n) started <= 0;
     else begin
         if(en || !(pc_valid_o && is_impl_o)) started <= 0;
-        else if((pc_valid_o && is_impl_o) && !started)
+        else if(start_rdy && !started)
             started <= 1;
     end
 end
-assign EX_start_o = (!started) && (pc_valid_o && is_impl_o);
+assign EX_start_o = (!started) && start_rdy;   // start_rdy: a valid instruction is in EX
 
 // Every multi-cycle unit (DSP_Multiplier, Divider, NPU) latches its own
 // operands on its first cycle (started == 0), and every single-cycle unit
 // retires on started == 0, so reg_fwd_data1/2_o need no started mux.
-assign reg_fwd_data1_o = current_fwd_data1;
-assign reg_fwd_data2_o = current_fwd_data2;
+assign reg_fwd_data1_o = op1_q;
+assign reg_fwd_data2_o = op2_q;
 // ====================================================================
 
 // ALU src
-wire [31:0] ALU_src1, ALU_src2;
-Mux2to1 #(.size(32)) m_ALU_SRC1_MUX(
-    .sel(ALU_sel1_o),
-    .s0(pc_o),
-    .s1(reg_fwd_data1_o),
-    .out(ALU_src1)
-);
-Mux2to1 #(.size(32)) m_ALU_SRC2_MUX(
-    .sel(ALU_sel2_o),
-    .s0(reg_fwd_data2_o),
-    .s1(imm_o),
-    .out(ALU_src2)
-);
+wire [31:0] ALU_src1 = alu_a_q;
+wire [31:0] ALU_src2 = alu_b_q;
 
 assign bypass_start = EX_start_o && (|bypass_sel_o);
 assign ALU_start = EX_start_o && (|ALU_ctrl_o);
@@ -292,10 +309,22 @@ assign Br_start  = EX_start_o && (is_br_o || is_j_o);
 assign SYS_start = EX_start_o && is_csr_o;
 assign MUL_DIV_start_o = EX_start_o && is_MUL_DIV_o;
 assign NPU_start_o = EX_start_o && is_npu_o;
-wire is_mem_op_w = mem_wr_en_o || mem_rd_en_o
-                || (mem_ctrl_o[1:0] == 2'b11)      // Zicbom cbo.*
-                || (mem_ctrl_o[2:1] == 2'b11);     // fence.i
-assign mem_req_o = EX_start_o && is_mem_op_w;
+// The start pulse of a memory access, from a register of its own (125 MHz): the
+// access leaves EX on the cycle it starts, so `started` never matters here.
+reg mem_req_q;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) mem_req_q <= 1'b0;
+    else        mem_req_q <= !en && pc_valid_o && is_impl_o && opr_rdy && is_mem_op_w;
+end
+assign mem_req_o = mem_req_q;
+`ifndef SYNTHESIS
+always @(posedge clk) begin
+    if (rst_n && (mem_req_q !== (EX_start_o && is_mem_op_w))) begin
+        $display("Exec: mem_req differs at %0t", $time);
+        $fatal;
+    end
+end
+`endif
 
 // Load/store address + byte mask + rotated store-data =====
 // decode mirrors lsu.v's former lb_inst/lh_inst/.../sw_inst (now computed here, one cycle earlier)
@@ -306,7 +335,7 @@ wire mem_is_sb_w = (mem_ctrl_o[2:0] == 3'b001) & mem_wr_en_o & mem_req_o;
 wire mem_is_sh_w = (mem_ctrl_o[2:0] == 3'b010) & mem_wr_en_o & mem_req_o;
 wire mem_is_sw_w = (mem_ctrl_o[2:0] == 3'b100) & mem_wr_en_o & mem_req_o;
 
-assign mem_addr_o = reg_fwd_data1_o + imm_o;
+assign mem_addr_o = mem_addr_q;
 
 // Fast-path eligibility (plain aligned cacheable ld/st), classified here so
 // MEM.v's dispatch_is_fast is just req_p & this held bit (85 MHz: it selects
@@ -372,7 +401,7 @@ wire ALU_done;
 ALU_top m_ALU(
     .ALU_ctrl(ALU_ctrl_o),
     .a(ALU_src1),
-    .raw_a(shf_fwd1_w),
+    .raw_a(alu_a_q),
     .shamt_i(shamt_w),
     .b(ALU_src2),
     .is_imm_i(ALU_sel2_o),
@@ -392,20 +421,37 @@ BypassUnit m_BypassUnit(
 assign bypass_done = bypass_start;
 
 // Branch Unit =================
-// Branches and jumps always retire in a single EX cycle (started == 0), so
-// feeding current_fwd_data1/2 directly removes the started mux + ALU/LSU fanout.
+// Branches and jumps retire on the cycle they start (started == 0).
 wire Br_done;
+wire br_taken_w, br_lt_w, br_eq_w;
 BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(br_fwd1_w),
-    .reg_rd_data2(br_fwd2_w),
+    .reg_rd_data1(op1_q),
+    .reg_rd_data2(op2_q),
 
-    .br_taken(br_taken_o),
-    .lt_o(br_lt_o),
-    .eq_o(br_eq_o)
+    .br_taken(br_taken_w),
+    .lt_o(br_lt_w),
+    .eq_o(br_eq_w)
 );
+reg br_taken_q, br_lt_q, br_eq_q;     // valid from the third cycle in EX on
+always @(posedge clk) begin
+    br_taken_q <= br_taken_w;
+    br_lt_q    <= br_lt_w;
+    br_eq_q    <= br_eq_w;
+end
+assign br_taken_o = br_taken_q;
+assign br_lt_o    = br_lt_q;
+assign br_eq_o    = br_eq_q;
+`ifndef SYNTHESIS
+always @(posedge clk) begin
+    if (rst_n && Br_start && (br_taken_q !== br_taken_w || br_lt_q !== br_lt_w || br_eq_q !== br_eq_w)) begin
+        $display("Exec: registered branch compare differs at %0t", $time);
+        $fatal;
+    end
+end
+`endif
 assign Br_done = Br_start;
 `ifndef SYNTHESIS
 always @(posedge clk) begin
@@ -448,10 +494,22 @@ assign SYS_done = SYS_start;
 wire MUL_done_w = MUL_done_i && is_mul_o;
 wire DIV_done_w = DIV_done_i && is_div_o;
 
+// Everything but MUL / DIV and the NPU is done on the cycle it starts.
 assign EX_done_o = (!pc_valid_o) | (!is_impl_o) |
+    (EX_start_o & ~is_MUL_DIV_o & ~is_npu_o) | MUL_done_w | DIV_done_w |
+    NPU_done_i;
+`ifndef SYNTHESIS
+wire EX_done_ref = (!pc_valid_o) | (!is_impl_o) |
     ALU_done | Br_done | mem_req_o | MUL_done_w |
     SYS_done | bypass_done | DIV_done_w |
     NPU_done_i;
+always @(posedge clk) begin
+    if (rst_n && (EX_done_o !== EX_done_ref || (EX_start_o && !(pc_valid_o && is_impl_o)))) begin
+        $display("Exec: EX_done %b differs from %b (inst %08x) at %0t", EX_done_o, EX_done_ref, inst_o, $time);
+        $fatal;
+    end
+end
+`endif
 
 endmodule
 
